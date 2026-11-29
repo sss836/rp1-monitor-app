@@ -32,10 +32,13 @@ def test_fake_submit_receipt_lock_review_supersede_and_destination(tmp_path):
     )
     client.upload_result = Mock(side_effect=lambda meta, *args: archive_receipt(meta))
     with closing(FactoryStore(factory)) as store:
-        with pytest.raises(NativePlatformError, match="mfg_session_required"):
+        with pytest.raises(NativePlatformError, match="factory_mfg_only"):
             service.operation("factory_submit", p)
         client.upload_result.assert_not_called()
-        store.set_sn_domain("SN-01", "RD", "op")
+        original_session = client.session()
+        client.session = lambda: {**original_session, "system": "MFG", "user": {**original_session["user"], "system": "MFG"}}
+        plan = {"sn": "SN-01", "in_plan": True, "model": "24轴", "work_order": {"order_no": "test"}}
+        client.call = Mock(return_value=plan)
         first = service.operation("factory_submit", p)["receipt"]
         assert store.sn_domain("SN-01")["locked"]
     ledger = UploadLedger(factory)
@@ -56,6 +59,7 @@ def test_fake_submit_receipt_lock_review_supersede_and_destination(tmp_path):
     client.base_url = url
     assert service.operation("local_reviews")["refreshed"] == 1
     assert ledger.latest()[0]["SN-01"]["reviewer"] == "qa"
+    client.call = Mock(return_value=plan)
     service.operation("factory_submit", dict(p, reason="复核后重提"))
     with private_db(ledger.path) as db:
         assert [r[0] for r in db.execute("SELECT status FROM upload_ledger ORDER BY id")] == [
@@ -75,7 +79,7 @@ def test_simulated_marker_is_refused_even_if_label_changed(tmp_path):
     service = NativePlatformService(tmp_path / "platform")
     client = FakePlatform()
     session = client.session()
-    session["user"]["system"] = "MFG"
+    session["system"] = session["user"]["system"] = "MFG"
     client.session = lambda: session
     client.upload_result = Mock()
     service.client = client

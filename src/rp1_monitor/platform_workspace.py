@@ -65,10 +65,11 @@ class NativePlatformService:
     Budgets describe private disk copies, not memory or measured test exposure.
     Existing source records and exports are never deleted automatically.
     """
-    def __init__(self, state_dir, *, factory_directory=None, max_export_bytes=MAX_EXPORT_BYTES,
+    def __init__(self, state_dir, *, factory_directory=None, accept_simulated_for_testing=False, max_export_bytes=MAX_EXPORT_BYTES,
                  max_pending_bytes=MAX_PENDING_BYTES,
                  max_export_directory_bytes=MAX_EXPORT_DIRECTORY_BYTES, min_free_bytes=MIN_FREE_BYTES):
         self.state_dir = Path(state_dir)
+        self.accept_simulated_for_testing = accept_simulated_for_testing
         self.factory_directory = Path(factory_directory) if factory_directory else self.state_dir / "local-factory"
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         info = self.state_dir.lstat()
@@ -83,6 +84,7 @@ class NativePlatformService:
         self._lock = threading.Lock()
         self._event = None
         self._closed = False
+        self.login_flow = None
         self._initialize()
 
     @contextmanager
@@ -122,6 +124,8 @@ class NativePlatformService:
         event = self._event
         if event is not None:
             event.set()
+        if self.login_flow is not None:
+            self.login_flow.cancel()
         if self.client is not None:
             self.client.cancel_current_request()
 
@@ -177,6 +181,8 @@ class NativePlatformService:
             if self.client:
                 self.client.cancel_event = self._event
             result = self._operation(action, payload)
+            if action in {"login", "desktop_login", "logout", "factory_submit", "retry", "sn_plan_confirm"}:
+                logging.getLogger("rp1.platform").info("platform." + action)
             return {**result, "session": self.session()}
         except BridgeError as exc:
             error = exc if isinstance(exc, NativePlatformError) else NativePlatformError(exc.code, exc.status)
@@ -202,11 +208,33 @@ class NativePlatformService:
         if action == "configure":
             if self.session()["authenticated"]:
                 raise NativePlatformError("logout_before_reconfigure")
-            self.client = PlatformSessionClient(p["url"], ca_file=p.get("ca_file") or None, allow_http=p.get("allow_http", False))
+            self.client = PlatformSessionClient(p["url"], ca_file=p.get("ca_file") or None,
+                                                allow_http=p.get("allow_http", False), system=p.get("system", "RD"),
+                                                workstation_type=p.get("workstation_type"))
             self.client.cancel_event = self._event
             return {"url": self.client.base_url}
         if self.client is None:
             raise NativePlatformError("platform_not_configured")
+        if action == "desktop_login":
+            import webbrowser
+
+            from .feishu_desktop_login import DesktopLoginFlow
+
+            if self.client.system != "MFG":
+                raise NativePlatformError("invalid_login_response")
+            flow = DesktopLoginFlow(self.client.base_url, source_id(p["source_id"]))
+            self.login_flow = flow
+            try:
+                url = flow.start()
+                cancelled(self._event)
+                if not webbrowser.open(url):
+                    raise NativePlatformError("browser_unavailable")
+                code, verifier = flow.wait()
+                self.client.desktop_token_login(code, verifier)
+                return {}
+            finally:
+                flow.cancel()
+                self.login_flow = None
         if action == "login":
             self.client.login(p["username"], p["password"])
             return {}
@@ -220,6 +248,29 @@ class NativePlatformService:
             self.client.logout()
             return {}
         self._require()
+        if action in {"sn_plan", "sn_plan_confirm"}:
+            from .sn_plan import PATH, query_plan, remember_plan
+
+            if self.session().get("system") != "MFG":
+                raise NativePlatformError("sn_plan_invalid")
+            sn, model = p["sn"], p["model"]
+            plan = query_plan(self.client, sn, model)
+            if action == "sn_plan_confirm":
+                if plan != p["plan"]:
+                    raise NativePlatformError("sn_plan_invalid")
+                if not plan["in_plan"]:
+                    reason = (p.get("reason") or "").strip()
+                    name = (p.get("approved_by_name") or "").strip()
+                    if not (reason and name):
+                        raise NativePlatformError("sn_plan_exception_required")
+                    payload = {"sn": sn, "reason": reason, "approved_by_name": name}
+                    key = hashlib.sha256(canonical(payload).encode()).hexdigest()
+                    self.client.call("POST", PATH + "/exceptions", payload=payload, key=key)
+                with closing(self._records_store()) as store:
+                    remember_plan(store, self.client, plan, model, exception=not plan["in_plan"])
+            return {"plan": plan}
+        if self.session().get("system") == "MFG" and (action.startswith("research_") or action in {"setup", "contexts"}):
+            raise NativePlatformError("factory_scope_required")
         if action == "setup":
             if self.session()["user"]["role"] == "FACTORY_REVIEWER":
                 return {"catalog": [], "campaigns": [], "options": {}}
@@ -278,10 +329,18 @@ class NativePlatformService:
         return self.client.call("GET", path + "?" + urlencode(query))
 
     def _factory_box(self, owner, source):
-        directory = self.state_dir / "factory" / uid(owner) / source_id(source)
+        directory = self._factory_directories(owner)[0] / source_id(source)
         return Outbox(directory / "outbox.sqlite")
 
+    def _factory_directories(self, owner):
+        system = self.session().get("system", "RD")
+        site = hashlib.sha256(self.client.base_url.encode()).hexdigest()
+        directory = self.state_dir / system.lower() / site / "factory" / uid(owner)
+        return [directory] if system == "MFG" else [directory, self.state_dir / "factory" / uid(owner)]
+
     def _factory_submit(self, p):
+        if self.session().get("system") != "MFG":
+            raise NativePlatformError("factory_mfg_only")
         owner = self._require("can_submit_factory")
         metadata, raw = result_upload(p["path"], source=p["source_id"], robot_id=p["robot_id"], kind=p["source_kind"],
                                       verified=p.get("verified") is True, completed=p.get("completed") is True,
@@ -324,15 +383,20 @@ class NativePlatformService:
 
     def _check_factory_domain(self, store, sn, raw, metadata):
         from .factory_preview import SIMULATED
+        from .sn_plan import verify_upload
 
-        system = self.session()["user"].get("system", "RD")
-        domain = store.sn_domain(sn)["system"]
-        if domain != system:
-            raise NativePlatformError("mfg_session_required" if domain == "MFG" else "rd_session_required")
-        if system == "MFG" and (metadata["source_kind"] == "simulated"
-                or SIMULATED.search(raw.decode("utf-8-sig"))
-                or (store.sn_identity(sn) or {}).get("source_kind") == "simulated"):
+        system = self.session().get("system")
+        if system != "MFG":
+            raise NativePlatformError("factory_mfg_only")
+        if store.sn_domain(sn)["system"] != system:
+            raise NativePlatformError("sn_domain_mismatch")
+        simulated = (metadata["source_kind"] == "simulated" or SIMULATED.search(raw.decode("utf-8-sig"))
+                     or (store.sn_identity(sn) or {}).get("source_kind") == "simulated")
+        if simulated and not (self.accept_simulated_for_testing and metadata["source_kind"] == "simulated"):
             raise NativePlatformError("simulated_not_accepted")
+        rows = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
+        next(rows)
+        verify_upload(store, self.client, sn, next(rows)[3])
         return system
 
     def _drain_local(self, store, ledger, box, key, system, sn, owner):
@@ -460,15 +524,16 @@ class NativePlatformService:
                 "(SELECT task_id FROM tasks WHERE owner_id=? AND url=? AND status='sent' ORDER BY created_at DESC LIMIT 512)) "
                 "ORDER BY created_at DESC", (owner, self.client.base_url, owner, self.client.base_url),
             )]
-        directory = self.state_dir / "factory" / uid(owner)
-        if directory.exists():
+        if self.session().get("system") == "MFG":
+            result = []
+        for directory in self._factory_directories(owner):
             for path in sorted(directory.glob("*/outbox.sqlite"))[:100]:
                 box = Outbox(path)
                 try:
                     for row in box.db.execute("SELECT * FROM tasks WHERE owner_id=? AND platform_url=?", (owner, self.client.base_url)):
                         meta = json.loads(row[3])
                         receipt = json.loads(row[9]) if row[9] else {}
-                        result.append({"task_id": row[0], "domain": "FACTORY", "status": row[6], "owner_id": owner, "source_id": meta["source_id"],
+                        result.append({"task_id": row[0], "domain": "FACTORY", "status": "upgrade_required" if row[8] == "upload_version_too_old" else row[6], "owner_id": owner, "source_id": meta["source_id"],
                                        "filename": meta["filename"], "sha256": meta["sha256"], "archive_id": receipt.get("id"), "last_error": row[8],
                                        "trace_status": ("sent" if row[13] else "pending") if row[12] else "none", "trace_sha256": row[12]})
                 finally:
@@ -614,6 +679,8 @@ class NativePlatformService:
                     results.append(self._process_research(item["task_id"]))
                 else:
                     self._require("can_submit_factory")
+                    if self.session().get("system") != "MFG":
+                        raise NativePlatformError("factory_mfg_only")
                     box = self._factory_box(item["owner_id"], item["source_id"])
                     try:
                         results.extend(self._retry_factory(box, item["task_id"]))

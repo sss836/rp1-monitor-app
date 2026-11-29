@@ -591,6 +591,10 @@ class FactoryStore:
             CREATE TABLE IF NOT EXISTS calibration_confirmations (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT, sn TEXT NOT NULL,
                 observed_at TEXT NOT NULL, completed INTEGER NOT NULL CHECK(completed IN (0,1)));
+            CREATE TABLE IF NOT EXISTS sn_plan_snapshot (
+            sn TEXT, platform_url TEXT, work_order_no TEXT, model TEXT NOT NULL,
+            checked_at TEXT NOT NULL, checked_by TEXT NOT NULL, exception INTEGER NOT NULL,
+            PRIMARY KEY(sn,platform_url));
             CREATE TABLE IF NOT EXISTS sn_models (
                 sn TEXT PRIMARY KEY, dof INTEGER NOT NULL CHECK(dof IN (24,28)));
             CREATE TABLE IF NOT EXISTS dexhand_checks (

@@ -23,9 +23,9 @@ from PySide6.QtCore import QCoreApplication, QDateTime, QEvent, QPoint, Qt
 from PySide6.QtWidgets import QApplication
 
 from rp1_monitor.desktop_platform import (
+    _WORKERS,
     DEFAULT_PLATFORM_URL,
     SITE_PLATFORM_CA,
-    _WORKERS,
     LazyPlatformService,
     PlatformMonitorWindow,
     platform_link,
@@ -108,6 +108,9 @@ def wait_for(app, predicate, timeout=4):
 def ui(app, tmp_path, monkeypatch):
     for key in ("RP1_PLATFORM_URL", "RP1_PLATFORM_CA", "SSL_CERT_FILE", "SSL_CERT_DIR"):
         monkeypatch.delenv(key, raising=False)
+    from rp1_monitor.platform_settings import PlatformSettings
+
+    PlatformSettings(tmp_path / "station-platform").save(workstation_type="RD")
     service = MockPlatform()
     window = PlatformMonitorWindow("http://127.0.0.1:1", platform_service=service,
                                    factory_directory=tmp_path / "factory")
@@ -261,7 +264,7 @@ def test_fixed_site_ca_and_explicit_overrides(app, ui, monkeypatch, address, ca,
     window.login()
     wait_for(app, lambda: window.platform_worker is None)
     expected_ca = ca or (str(SITE_PLATFORM_CA) if address == DEFAULT_PLATFORM_URL and not system_ca else None)
-    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca})
+    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca, "system": "RD", "workstation_type": "RD"})
     if expected_ca == str(SITE_PLATFORM_CA):
         context = ssl.create_default_context(cafile=expected_ca)
         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
@@ -620,12 +623,16 @@ def test_lazy_service_cancellation_during_construction_prevents_login(app, tmp_p
     release = threading.Event()
     services = []
     class SlowPlatform(MockPlatform):
-        def __init__(self, _state, *, factory_directory=None):
+        def __init__(self, _state, *, factory_directory, accept_simulated_for_testing=False):
+            assert not accept_simulated_for_testing
             assert factory_directory == tmp_path / "factory"
             super().__init__()
             services.append(self)
             created.set()
             assert release.wait(3)
+    from rp1_monitor.platform_settings import PlatformSettings
+
+    PlatformSettings(tmp_path / "platform").save(workstation_type="RD")
     monkeypatch.setattr("rp1_monitor.platform_workspace.NativePlatformService", SlowPlatform)
     window = PlatformMonitorWindow("http://127.0.0.1:1", platform_state_directory=tmp_path / "platform", factory_directory=tmp_path / "factory")
     window.platform_url_edit.setText("https://platform.example:8443")

@@ -52,11 +52,13 @@ _FIELD = re.compile(
     r"""(?ix)(["']?[\w.-]*(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|csrf|sudo|rp1_session)["']?\s*[:=]\s*)"""
     r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer\s+)?[^\s;&,}\]]+)"""
 )
+_PKCE = re.compile(r"""(?i)(["']?(?:desktop_code|code_verifier|verifier|state|code)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s;&,}\]]+)""")
 _BEARER = re.compile(r"(?i)(\bBearer\s+)[^\s,;\"']+")
 _POSTGRES = re.compile(r"(?i)(postgres(?:ql)?(?:\+\w+)?://[^/@\s:]*:)[^@\s]+(@)")
 
 
 def scrub(text):
+    text = _PKCE.sub(lambda m: m[1] + "***", str(text))
     text = _BEARER.sub(r"\1***", str(text))
     text = _POSTGRES.sub(r"\1***\2", text)
     return registry.scrub(_FIELD.sub(lambda m: m[1] + "***", text))

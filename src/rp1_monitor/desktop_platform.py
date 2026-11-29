@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from math import isfinite
 from pathlib import Path
 from threading import Event
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import (
@@ -46,6 +46,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -61,6 +62,7 @@ from PySide6.QtWidgets import (
 from .app_shell import APP_STYLE, AppMonitorWindow
 from .desktop import GridBackground
 from .display_presence import INTERVAL_MS, DisplayPublisher, observation
+from .platform_settings import PlatformSettings
 
 _WORKERS = set()
 DEFAULT_PLATFORM_URL = "https://10.43.17.214:8443"
@@ -75,6 +77,7 @@ _ROLES = {
 }
 _APPROVAL = {"PENDING": "待审核", "APPROVED": "已批准", "REJECTED": "已驳回"}
 _STATES = {
+    "upgrade_required": "需升级后重试",
     "pending": "待处理", "queued": "待处理", "uploading": "上传中",
     "processing": "解析中", "failed": "待处理 · 失败可重试", "sent": "已送达",
     "validating": "平台解析 / 校验中", "blocked": "需核对 · 已隔离（保留原数据）",
@@ -164,7 +167,7 @@ def rows_into(widget, rows):
             widget.setItem(index, column, QTableWidgetItem(str(value if value is not None else "未记录")))
 
 
-def platform_link(base, domain="RESEARCH", archive_id=None, curves=False):
+def platform_link(base, domain="RESEARCH", archive_id=None, curves=False, *, system="RD", sn=None):
     """A user-selected origin and business identifiers, never a native session."""
     parsed = urlsplit(base)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
@@ -172,6 +175,10 @@ def platform_link(base, domain="RESEARCH", archive_id=None, curves=False):
     if parsed.query or parsed.fragment:
         raise ValueError("平台地址不能包含查询参数或片段")
     parsed.port
+    if system == "MFG":
+        if archive_id:
+            return base.rstrip("/") + "/archives/" + quote(str(archive_id), safe="")
+        return base.rstrip("/") + "/units" + ("/" + quote(str(sn), safe="") if sn else "")
     query = {"view": "home", "kind": "whole", "domain": domain}
     if archive_id:
         if domain == "FACTORY":
@@ -210,7 +217,8 @@ class LazyPlatformService:
         if self._service is None:
             from .platform_workspace import NativePlatformService
 
-            self._service = NativePlatformService(self.state_directory, factory_directory=self.factory_directory)
+            self._service = NativePlatformService(self.state_directory, factory_directory=self.factory_directory,
+                                                  accept_simulated_for_testing=os.environ.get("RP1_MFG_TEST_ACCEPT_SIMULATED") == "1")
         try:
             self._check_cancelled()
         except RuntimeError:
@@ -432,16 +440,15 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._deferred_platform_action = None
         self._detail_dialogs = set()
         super().__init__(url, **kwargs)
+        state = platform_state_directory or self.factory_panel.store.directory.parent / "station-platform"
+        self.connection_settings = PlatformSettings(state)
+        self._unlocked = False
+        self.factory_panel.plan_check = self._open_planned_sn
         if platform_service is None:
-            state = platform_state_directory or Path.home() / ".local/share/rp1-monitor/platform"
-            platform_service = LazyPlatformService(state, factory_directory=getattr(getattr(self.factory_panel, "store", None), "directory", None))
+            platform_service = LazyPlatformService(state, factory_directory=self.factory_panel.store.directory)
         self.platform_service = platform_service
-        from .local_records import workstation_type
-
-        self.workstation_type = workstation_type(platform_state_directory or getattr(platform_service, "state_directory", None)
-                                                 or Path.home() / ".local/share/rp1-monitor/platform")
-        if hasattr(self.factory_panel, "store"):
-            self.factory_panel.store.workstation_type = self.workstation_type
+        self.workstation_type = self.connection_settings.values["workstation_type"]
+        self.factory_panel.store.workstation_type = self.workstation_type
         self.display_publisher = DisplayPublisher()
         self.display_timer = QTimer(self)
         self.display_timer.setInterval(INTERVAL_MS)
@@ -498,6 +505,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.session_clock.setInterval(10_000)
         self.session_clock.timeout.connect(self._check_session_expiry)
         self.session_clock.start()
+        self._system_changed()
         self._update_platform_actions()
 
     def _build_header(self):
@@ -514,7 +522,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self.platform_mode.addItem(label, value)
         self.platform_mode.hide()
         self.platform_mode.currentIndexChanged.connect(self._mode_selected)
-        account.addWidget(text("平台账号", "fieldLabel"))
+        self.login_system = combo("登录系统")
+        self.login_system.addItem("量产测试系统", "MFG")
+        self.login_system.addItem("研发可靠性平台", "RD")
+        self.login_system.setCurrentIndex(self.login_system.findData(self.connection_settings.values["workstation_type"]))
+        account.addWidget(self.login_system)
+        self.login_system.currentIndexChanged.connect(self._system_changed)
         self.username_edit = edit("平台用户名", "用户名")
         self.username_edit.setFixedWidth(112)
         account.addWidget(self.username_edit)
@@ -523,6 +536,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.password_edit.returnPressed.connect(self.login)
         account.addWidget(self.password_edit)
         self.login_button = button("登录", self.login, "primary")
+        self.scan_cancel = button("取消扫码", self.cancel_platform_task)
+        self.scan_cancel.hide()
+        account.addWidget(self.scan_cancel)
         self.logout_button = button("退出", self.logout)
         account.addWidget(self.login_button)
         account.addWidget(self.logout_button)
@@ -578,7 +594,6 @@ class PlatformMonitorWindow(AppMonitorWindow):
         introduction = text("与可靠性测试大屏使用同一平台账号。原生会话与浏览器会话各自登录，密码和会话 Cookie 不落盘。")
         introduction.setMinimumHeight(48)
         form.addRow(introduction)
-        form.addRow("工位类型", text(self.workstation_type))
         self.platform_url_edit = edit("平台地址", "https://平台地址:8443")
         self.platform_url_edit.setText(os.environ.get("RP1_PLATFORM_URL", DEFAULT_PLATFORM_URL))
         form.addRow("平台地址", self.platform_url_edit)
@@ -591,6 +606,18 @@ class PlatformMonitorWindow(AppMonitorWindow):
         certificates = Disclosure("证书设置（可选）")
         certificates.body_layout.addLayout(ca_row)
         form.addRow(certificates)
+        self.source_id_edit = edit("上位机编号", "与结果报告工位编号一致")
+        self.source_id_edit.setText(self.factory_panel.store.report_settings()["station_id"]
+                                    or self.connection_settings.values["source_id"])
+        form.addRow("上位机编号", self.source_id_edit)
+        self.station_type = combo("工位类型")
+        self.station_type.addItems(["MFG", "RD"])
+        self.station_type.setCurrentText(self.connection_settings.values["workstation_type"])
+        form.addRow("工位类型", self.station_type)
+        self.unlock_button = button("管理员解锁", self._unlock_station)
+        form.addRow(self.unlock_button)
+        form.addRow(button("设置管理员口令", self._change_unlock_password))
+        form.addRow(button("保存连接设置", self._save_connection))
         self.password_box = QWidget()
         passwords = QFormLayout(self.password_box)
         passwords.setContentsMargins(0, 0, 0, 0)
@@ -978,7 +1005,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.session = deepcopy(value)
         user = value.get("user") or {}
         display = self.display_publisher.session
-        if display and (not self._valid_session() or not value.get("can_submit_research")
+        if display and (not self._valid_session() or not (value.get("can_submit_research") or value.get("can_submit_factory"))
                         or display.owner != str(user.get("id")) or display.generation != value.get("generation")):
             self._stop_display_presence()
         if old_identity != (user.get("id"), user.get("role"), user.get("kind")):
@@ -1013,14 +1040,17 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self._reset_factory_confirmation()
             self._reset_research_confirmation()
         if user:
-            name = user.get("display_name") or user.get("username") or "平台用户"
+            name = user.get("name") or user.get("display_name") or user.get("username") or "平台用户"
             role = _ROLES.get(user.get("role"), user.get("role") or "未知角色")
             try:
                 expiry = datetime.fromisoformat(str(value.get("expires_at") or "").replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
             except ValueError:
                 expiry = "有效期未返回"
             suffix = " · 须先修改密码" if user.get("must_change_password") else ""
-            self.account_label.setText(f"{name} · {role}{suffix}")
+            if value.get("system") == "MFG":
+                self.account_label.setText(f"量产测试系统 · {name} · {role} · 剩余 {self._remaining_session()}")
+            else:
+                self.account_label.setText(f"{name} · {role}{suffix}")
             self.account_label.setToolTip(f"{name} · {role}{suffix}\n平台会话有效期：{expiry}")
         else:
             self.account_label.setText("未登录（本地可用）")
@@ -1049,6 +1079,15 @@ class PlatformMonitorWindow(AppMonitorWindow):
         needs_password = bool(user.get("must_change_password"))
         for widget in (self.platform_url_edit, self.ca_edit, self.ca_button, self.username_edit, self.password_edit, self.login_button):
             widget.setEnabled(idle and not self.session.get("authenticated") and not needs_password)
+        locked = self.connection_settings.values["workstation_type"] == "MFG" and not self._unlocked
+        self.login_system.setEnabled(idle and not user and not locked)
+        self.login_system.setToolTip("量产工位" if locked else "退出后可切换登录系统")
+        self.station_type.setEnabled(idle and not user and not locked)
+        self.unlock_button.setEnabled(idle and not user and locked)
+        scanning = not idle and getattr(self, "_request_action", "") == "login" and self.login_system.currentData() == "MFG"
+        self.scan_cancel.setVisible(scanning)
+        self.scan_cancel.setEnabled(scanning and not self._cancel_requested)
+        self.research_nav.setVisible(self.session.get("system") != "MFG" or not valid)
         self.password_box.setEnabled(idle)
         self.profile_button.setEnabled(idle and bool(user))
         self.logout_button.setEnabled(idle and bool(user))
@@ -1068,7 +1107,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_mode.setEnabled(idle)
         self.screen_button.setEnabled(idle and valid and bool(self._platform_url))
         self.workspace.setEnabled(idle and valid)
-        self.factory_submit_button.setEnabled(idle and valid and bool(self.session.get("can_submit_factory")))
+        self.factory_submit_button.setEnabled(idle and valid and self.session.get("system") != "RD" and bool(self.session.get("can_submit_factory")))
+        self.factory_submit_button.setToolTip("工厂整机结果请登录量产测试系统上传" if self.session.get("system") == "RD" else "")
         self.research_submit_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
         self.records_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
         self.export_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
@@ -1219,10 +1259,77 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self.platform_notice.setText("已请求取消，正在等待后台任务自然结束。已送达的提交须在台账核对，不能假定已撤回。")
             self._update_platform_actions()
 
+    def _system_changed(self, *_args):
+        system = self.login_system.currentData()
+        url, ca = self.connection_settings.connection(system)
+        self.platform_url_edit.setText(url)
+        self.ca_edit.setText(ca)
+        self.username_edit.setVisible(system == "RD")
+        self.password_edit.setVisible(system == "RD")
+        self.password_edit.clear()
+        self.login_button.setText("飞书扫码登录" if system == "MFG" else "登录")
+        self._update_platform_actions()
+
+    def _unlock_station(self):
+        value, ok = QInputDialog.getText(self, "解锁量产工位", "管理员口令", QLineEdit.EchoMode.Password)
+        if ok and self.connection_settings.unlock(value):
+            self._unlocked = True
+            self._update_platform_actions()
+        elif ok:
+            self.platform_notice.setText("管理员口令校验失败。")
+
+    def _change_unlock_password(self):
+        if self.session.get("authenticated"):
+            return
+        old = ""
+        if self.connection_settings.values.get("unlock_hash"):
+            old, ok = QInputDialog.getText(self, "修改管理员口令", "旧口令", QLineEdit.EchoMode.Password)
+            if not ok:
+                return
+        new, ok = QInputDialog.getText(self, "设置管理员口令", "新口令", QLineEdit.EchoMode.Password)
+        if ok:
+            try:
+                self.connection_settings.set_password(new, old)
+            except ValueError as exc:
+                self.platform_notice.setText(str(exc))
+
+    def _save_connection(self):
+        if self.session.get("authenticated") or self.platform_worker is not None:
+            return False
+        system = self.login_system.currentData()
+        station = self.station_type.currentText()
+        if self.connection_settings.values["workstation_type"] == "MFG" and not self._unlocked and (system != "MFG" or station != "MFG"):
+            self.platform_notice.setText("量产工位需要管理员解锁。")
+            return False
+        source = self.source_id_edit.text().strip()
+        if source:
+            from .factory_bridge import BridgeError, source_id
+            try:
+                source_id(source)
+                if self.factory_panel.store.report_settings()["station_id"] != source:
+                    self.factory_panel.store.save_report_edits("", [], source)
+            except (ValueError, BridgeError):
+                self.platform_notice.setText("上位机编号无效，请核对设置。")
+                return False
+        prefix = system.lower()
+        self.connection_settings.save(**{prefix + "_url": self.platform_url_edit.text().strip(),
+                                        prefix + "_ca_file": self.ca_edit.text().strip() or None,
+                                        "workstation_type": station, "source_id": source})
+        self.workstation_type = self.factory_panel.store.workstation_type = station
+        self._update_platform_actions()
+        return True
+
+    def _remaining_session(self):
+        expiry = datetime.fromisoformat(self.session["expires_at"].replace("Z", "+00:00"))
+        minutes = max(0, int((expiry - datetime.now(timezone.utc)).total_seconds() / 60))
+        return f"{minutes // 60:02}:{minutes % 60:02}"
+
     def login(self):
         if self.platform_worker is not None:
             return
-        url = self.platform_url_edit.text().strip().rstrip("/")
+        system = self.login_system.currentData()
+        override = "RP1_MFG_URL" if system == "MFG" else "RP1_PLATFORM_URL"
+        url = (os.environ.get(override) or self.platform_url_edit.text()).strip().rstrip("/")
         try:
             platform_link(url)
         except (ValueError, TypeError):
@@ -1230,20 +1337,34 @@ class PlatformMonitorWindow(AppMonitorWindow):
             return
         username, password = self.username_edit.text().strip(), self.password_edit.text()
         self.password_edit.clear()
-        if not username or not password:
+        if system == "RD" and (not username or not password):
             self.platform_notice.setText("请填写平台账号和密码。")
             return
+        source = self.source_id_edit.text().strip() or self.factory_panel.store.report_settings()["station_id"]
+        if system == "MFG" and not source:
+            self.open_account()
+            self.platform_notice.setText("请在连接设置填写上位机编号，然后扫码登录。")
+            return
+        if not self._save_connection():
+            return
         self._identity_epoch += 1
-        ca = self.ca_edit.text().strip()
+        ca = self.connection_settings.connection(system)[1].strip()
         if not ca and url == DEFAULT_PLATFORM_URL and not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
             ca = str(SITE_PLATFORM_CA)
         self._platform_url = url
 
+        workstation = self.connection_settings.values["workstation_type"]
+
         def operation():
-            self.platform_service.operation("configure", {"url": url, "ca_file": ca or None})
+            self.platform_service.operation("configure", {"url": url, "ca_file": ca or None,
+                                                         "system": system, "workstation_type": workstation})
+            if system == "MFG":
+                return self.platform_service.operation("desktop_login", {"source_id": source})
             return self.platform_service.operation("login", {"username": username, "password": password})
 
         self.request("login", {}, self._login_loaded, local_operation=operation)
+        if system == "MFG":
+            self.platform_notice.setText("请在打开的浏览器中用飞书扫码。")
 
     def _login_loaded(self, _value):
         user = self.session.get("user") or {}
@@ -1255,7 +1376,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self.platform_notice.setText("平台未返回有效会话，请重新登录。")
             return
         self.platform_notice.setText("平台登录成功。可进入研发或工厂流程；本地采集与控制仍沿用原逻辑。")
-        if user.get("role") == "FACTORY_REVIEWER":
+        if self.session.get("system") == "MFG" or user.get("role") == "FACTORY_REVIEWER":
             self.domain = "FACTORY"
         self.account_dialog.hide()
         if not self._first_login_emitted:
@@ -1303,6 +1424,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
                                     current=observation(frame, online=online))
 
     def _logout_loaded(self, _value):
+        if self.workstation_type == "MFG":
+            self._unlocked = False
+            self.login_system.setCurrentIndex(self.login_system.findData("MFG"))
         self._identity_epoch += 1
         self._archives = []
         self._tasks = []
@@ -1319,6 +1443,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
             expired = expiry.tzinfo is None or expiry <= datetime.now(timezone.utc)
         except ValueError:
             expired = True
+        if not expired and self.session.get("system") == "MFG":
+            self._set_session(self.session)
         if expired:
             self._identity_epoch += 1
             if self.platform_worker is not None:
@@ -1343,6 +1469,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self._update_platform_actions()
             return
         if domain not in {"RESEARCH", "FACTORY"}:
+            return
+        if domain == "RESEARCH" and self.session.get("system") == "MFG":
+            self.platform_notice.setText("请登录研发系统。")
             return
         if domain == "RESEARCH" and (self.session.get("user") or {}).get("role") == "FACTORY_REVIEWER":
             self.platform_notice.setText("当前工厂审核账号使用工厂分区，研发数据权限由平台另行确定。")
@@ -1390,12 +1519,54 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
     def _open_link(self, *, domain, archive_id=None, curves=False):
         try:
-            url = platform_link(self._platform_url, domain, archive_id, curves)
+            url = platform_link(self._platform_url, domain, archive_id, curves,
+                                system=self.session.get("system", "RD"), sn=self.factory_panel.sn)
         except (ValueError, TypeError):
             self.platform_notice.setText("平台地址无效，请在平台账号页核对HTTPS地址。")
             return
         QDesktopServices.openUrl(QUrl(url))
         self.statusBar().showMessage("已请求浏览器打开所选平台。请在浏览器中独立登录。", 6000)
+
+    def _open_planned_sn(self, sn, model, opened):
+        store = self.factory_panel.store
+        if self.session.get("system") != "MFG" or not self._valid_session() or store.sn_domain(sn)["system"] == "RD":
+            opened()
+            if not self._valid_session():
+                self.factory_panel.notice.setText("计划未核对，上传前将重新核对。")
+            return
+
+        def checked(value):
+            row = value.get("plan")
+            if row is None:
+                opened()
+                self.factory_panel.notice.setText("计划未核对，上传前将重新核对。")
+                return
+            payload = {"sn": sn, "model": model, "plan": row}
+            if row["in_plan"]:
+                label = f"{sn} · {row['model']} · 工单 {row['work_order']['order_no']}。确认后打开。"
+                if QMessageBox.question(self, "核对量产计划", label) != QMessageBox.StandardButton.Yes:
+                    return
+            else:
+                for label, key in (("班组长姓名", "approved_by_name"), ("原因", "reason")):
+                    val, ok = QInputDialog.getText(self, "该 SN 不在量产计划中", label)
+                    if not ok or not val.strip():
+                        return
+                    payload[key] = val.strip()
+            self._deferred_platform_action = lambda: self.request("sn_plan_confirm", payload, lambda _: opened())
+
+        generation = self.session.get("generation")
+
+        def lookup():
+            from .factory_bridge import BridgeError
+
+            try:
+                return self.platform_service.operation("sn_plan", {"sn": sn, "model": model, "session_generation": generation})
+            except BridgeError as exc:
+                if exc.code not in {"network_error", "request_deadline_exceeded"}:
+                    raise
+                return {"plan": None}
+
+        self.request("sn_plan", {}, checked, local_operation=lookup)
 
     def _source_changed(self, *_args):
         self._source_epoch += 1
@@ -2087,6 +2258,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
     def open_robot_window(self):
         from pydantic import TypeAdapter, ValidationError
+
         from .models import RobotId
 
         args = getattr(self, "_desktop_args", None)
