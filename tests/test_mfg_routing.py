@@ -58,6 +58,9 @@ def test_freeze_retry_version_and_route(tmp_path, monkeypatch, drop_evidence_rep
             assert task["status"] == "upgrade_required"
             assert len(list((svc.state_dir / "mfg").glob("*/factory/*/*/outbox.sqlite"))) == 1
             del app.state.failures[ARCHIVES]
+            # The policy may require an upgrade between queuing the original
+            # trace and sending it. Evidence still represents the original export.
+            monkeypatch.setattr("rp1_monitor.factory_traceability.__version__", "9.9.9+20261231.1")
             with pytest.raises(NativePlatformError, match="upload_version_too_old"):
                 svc.operation("retry", {"task_id": task["task_id"]})
             svc.update_cache = tmp_path / "update-cache"

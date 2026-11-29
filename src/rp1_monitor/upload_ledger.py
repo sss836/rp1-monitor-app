@@ -50,6 +50,8 @@ class UploadLedger:
                 columns = ",".join(r["name"] for r in db.execute("PRAGMA table_info(upload_ledger_u2)"))
                 db.execute(f"INSERT INTO upload_ledger ({columns}) SELECT {columns} FROM upload_ledger_u2")
                 db.execute("UPDATE upload_ledger SET review_state=status WHERE status IN ('pending_review','approved','rejected')")
+            db.execute("""CREATE TABLE IF NOT EXISTS evidence_trace_versions(
+                task_key TEXT PRIMARY KEY, software_version TEXT NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS evidence_tasks(
                 id INTEGER PRIMARY KEY,task_key TEXT NOT NULL,bundle_sha256 TEXT NOT NULL,bundle_bytes INTEGER NOT NULL,
                 manifest_sha256 TEXT NOT NULL,path TEXT NOT NULL,status TEXT NOT NULL,

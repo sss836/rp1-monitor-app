@@ -18,6 +18,7 @@ LOG = logging.getLogger("rp1.platform")
 def submit_evidence(service, store, ledger, task_key, *, resume=False):
     with private_db(ledger.path) as db:
         row = db.execute("SELECT * FROM upload_ledger WHERE task_key=?", (task_key,)).fetchone()
+        version = db.execute("SELECT software_version FROM evidence_trace_versions WHERE task_key=?", (task_key,)).fetchone()
         session = service.session()
         if (not row or not row["archive_id"] or session.get("system") != "MFG" or row["system"] != "MFG"
                 or row["platform_url"] != service.client.base_url or row["account_id"] != session["user"]["id"]
@@ -34,6 +35,7 @@ def submit_evidence(service, store, ledger, task_key, *, resume=False):
         if job is None:
             settings = PlatformSettings(service.state_dir)
             bundle = build_bundle(store, row["sn"], csv_sha256=row["csv_sha256"], trace_sha256=row["trace_sha256"],
+                                  trace_version=version[0] if version else None,
                                   include_segment_sqlite=settings.values.get("include_segment_sqlite") is True,
                                   out_dir=store.directory / "evidence-bundles")
             digest = bundle.bundle_sha256

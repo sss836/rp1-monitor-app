@@ -452,8 +452,15 @@ class NativePlatformService:
         return system
 
     def _drain_local(self, store, ledger, box, key, system, sn, owner):
-        from .upload_ledger import RECEIPT_STATES
+        from .upload_ledger import RECEIPT_STATES, private_db
 
+        # A queued CSV can be retried under newer software. Preserve the producer
+        # version before the acknowledged trace payload is released by the outbox.
+        frozen = box.db.execute("SELECT json_extract(CAST(trace_payload AS TEXT),'$.software_version') FROM tasks WHERE task_key=?",
+                                (key,)).fetchone()
+        if frozen and isinstance(frozen[0], str):
+            with private_db(ledger.path) as db:
+                db.execute("INSERT OR IGNORE INTO evidence_trace_versions VALUES(?,?)", (key, frozen[0]))
         ledger.update(key, "uploading")
         def accept(receipt):
             store.lock_sn_domain(sn, system, owner)

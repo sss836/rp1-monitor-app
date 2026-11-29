@@ -162,7 +162,7 @@ def _details(store, sn, source, include_sqlite):
     return entries
 
 
-def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=False, max_bytes=4 * 1024**3, out_dir):
+def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=False, max_bytes=4 * 1024**3, out_dir, trace_version=None):
     sn = store.validate_sn(sn)
     out_dir = Path(out_dir).absolute()
     if any(p.is_symlink() for p in (out_dir, *out_dir.parents)):
@@ -184,6 +184,8 @@ def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=
             if hashlib.sha256(raw).hexdigest() != csv_sha256:
                 raise ValueError("本地结果与提交版本不符，请重新核实")
             trace = factory_traceability.manifest(db, sn, rows, csv_sha256, summary._rules()["_source_sha256"])
+            if trace_version is not None:
+                trace["software_version"] = trace_version
             source = _source("simulated" if any(row["source_kind"] == "simulated" for row in rows) else
                              (frozen.sn_identity(sn) or {}).get("source_kind"))
             entries = [Entry.memory("trace.json", "trace", source, summary._json(trace).encode(), trace_sha256)]
