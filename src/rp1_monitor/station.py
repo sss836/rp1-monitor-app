@@ -585,6 +585,12 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
     app.state.recorder = recorder
     register_recordings(app, recorder, recording_source, reader, record_control)
 
+    @app.get("/api/v1/station/busy", dependencies=[Depends(reader)])
+    def maintenance_busy():
+        with manager.state_lock:
+            return {"connections": [{"robot_id": robot_id, "busy": connection.deploy_lock.locked()}
+                                    for robot_id, connection in manager.connections.items()]}
+
     @app.get("/api/v1/station/display-presence", dependencies=[Depends(reader)])
     def display_presence():
         from .display_presence import MAX_ROBOTS, active_run, observation

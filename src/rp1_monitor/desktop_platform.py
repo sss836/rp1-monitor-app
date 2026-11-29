@@ -59,6 +59,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import __version__
 from .app_shell import APP_STYLE, AppMonitorWindow
 from .desktop import GridBackground
 from .display_presence import INTERVAL_MS, DisplayPublisher, observation
@@ -203,6 +204,10 @@ class LazyPlatformService:
         self.factory_store = None
         self._cancelled = Event()
         self._closed = False
+
+    @property
+    def update_progress(self):
+        return self._service.update_progress if self._service else None
 
     def begin_request(self):
         if not self._closed:
@@ -506,6 +511,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.session_clock.timeout.connect(self._check_session_expiry)
         self.session_clock.start()
         self._system_changed()
+        from .desktop_software_update import SoftwareUpdateDialog
+
+        self.update_dialog = SoftwareUpdateDialog(self)
         self._update_platform_actions()
 
     def _build_header(self):
@@ -565,6 +573,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         outer.addLayout(layout)
         outer.addLayout(account, 1)
         outer.addWidget(self.screen_button)
+        self.version_button = button(__version__, lambda: self.update_dialog.show())
+        outer.addWidget(self.version_button)
         return frame
 
     def _mode_selected(self):
@@ -1053,6 +1063,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 self.account_label.setText(f"{name} · {role}{suffix}")
             self.account_label.setToolTip(f"{name} · {role}{suffix}\n平台会话有效期：{expiry}")
         else:
+            if hasattr(self, "update_dialog"):
+                self.update_dialog.reset()
             self.account_label.setText("未登录（本地可用）")
             self.account_label.setToolTip("平台会话默认8小时；本地连接、测试、控制与保存独立可用。")
             for field in (self.current_password, self.new_password, self.confirm_password):
@@ -1375,6 +1387,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if self.session.get("system") == "MFG" or user.get("role") == "FACTORY_REVIEWER":
             self.domain = "FACTORY"
         self.account_dialog.hide()
+        self._deferred_platform_action = self.update_dialog.check
         if not self._first_login_emitted:
             self._first_login_emitted = True
             self._emit_first_login_after_finish = True
