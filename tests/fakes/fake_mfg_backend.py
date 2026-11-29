@@ -104,6 +104,8 @@ def fake_mfg_backend():
     @app.post(ARCHIVES)
     async def archive(request: Request):
         meta = dict(request.query_params)
+        if set(meta) != {"source_id", "robot_id", "source_kind", "filename", "size_bytes", "sha256", "verified", "completed", "reason"}:
+            return error(422, "invalid_request")
         raw = await request.body()
         if meta["source_kind"] == "simulated" and not state.accept_simulated:
             return error(422, "simulated_not_accepted")

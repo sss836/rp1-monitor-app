@@ -230,6 +230,10 @@ class PlatformSessionClient(JsonHttpClient):
 
     def upload_result(self, metadata, raw_bytes, idempotency_key):
         from .factory_bridge import PlatformClient
+        # The sidecar digest is private outbox metadata. The MFG CSV route
+        # accepts only the result fields and binds the trace through /trace.
+        if self.system == "MFG":
+            metadata = {name: value for name, value in metadata.items() if name != "trace_sha256"}
         return PlatformClient.upload_result(self, metadata, raw_bytes, idempotency_key)
 
     def upload_trace(self, archive_id, raw_bytes, digest):
