@@ -1242,6 +1242,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         session = getattr(error, "session", None)
         if isinstance(session, dict):
             self._set_session(session)
+        if getattr(error, "status", None) == 426:
+            self.version_button.setStyleSheet("color:#a52625;font-weight:bold")
+            self.version_button.setText(f"{__version__} · 版本过低，暂不能上传")
         message = getattr(error, "message", None)
         if not isinstance(message, str) or not message:
             message = "平台操作未确认成功，请核对配置或刷新台账后重试。"

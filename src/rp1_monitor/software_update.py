@@ -14,6 +14,7 @@ import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request
 
@@ -97,6 +98,16 @@ def package_fields(path):
     return dict(line.split(": ", 1) for line in result.stdout.splitlines())
 
 
+def verify_package_fields(path, release):
+    expected = {"Package": release.product, "Version": release.version, "Architecture": release.architecture}
+    if package_fields(path) != expected:
+        raise ValueError("DEB 包名、版本或架构不符")
+
+
+def release_version(version):
+    return tuple(map(int, re.split(r"[.+]", version)))
+
+
 def digest_file(path):
     digest = hashlib.sha256()
     with ordinary_path(path).open("rb") as stream:
@@ -128,6 +139,8 @@ class UpdateClient:
         if type(available) is not bool or type(allowed) is not bool or available != bool(data["release"]):
             raise ValueError("更新响应无效")
         release = Release(**data["release"]) if available else None
+        if release and release_version(release.version) <= release_version(__version__):
+            raise ValueError("发布版本必须高于当前版本")
         if release and any(getattr(release, key) != val for key, val in target.items()):
             raise ValueError("更新目标与当前工位不符")
         return UpdateCheck(available, release, data["min_supported_version"], allowed)
@@ -139,6 +152,7 @@ class UpdateClient:
         if (folder.name != release.release_id or path.stat().st_size != release.size_bytes
                 or digest_file(path) != release.sha256):
             raise ValueError("缓存内容与清单不符")
+        verify_package_fields(path, release)
         return StagedRelease(release, path, self.cache_root)
 
     def staged(self):
@@ -148,6 +162,10 @@ class UpdateClient:
     def stage(self, release, progress_cb=None, cancel_event=None):
         if not self.session.session()["authenticated"]:
             raise NativePlatformError("login_required")
+        if (release_version(release.version) <= release_version(__version__)
+                or any(getattr(release, key) != value for key, value in host_target().items())):
+            raise ValueError("发布版本或平台与当前工位不符")
+
         def check_cancel():
             if cancel_event and cancel_event.is_set():
                 raise NativePlatformError("cancelled")
@@ -192,15 +210,18 @@ class UpdateClient:
                                 progress_cb(received, release.size_bytes)
                         out.flush()
                         os.fsync(out.fileno())
+                except HTTPError as exc:
+                    exc.close()
+                    if exc.code == 401:
+                        self.session.clear()
+                    raise NativePlatformError("login_required" if exc.code == 401 else f"http_{exc.code}", exc.code) from None
                 finally:
                     deadline.finish()
                     self.session._deadline = None
             check_cancel()
             if received != release.size_bytes or digest.hexdigest() != release.sha256:
                 raise ValueError("下载长度或 SHA256 校验失败")
-            metadata = package_fields(path)
-            if metadata != {"Package": release.product, "Version": release.version, "Architecture": release.architecture}:
-                raise ValueError("DEB 包名、版本或架构不符")
+            verify_package_fields(path, release)
             with (temp / "release.json").open("x") as stream:
                 os.fchmod(stream.fileno(), 0o600)
                 json.dump(asdict(release), stream, ensure_ascii=False)

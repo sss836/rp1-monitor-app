@@ -1,4 +1,5 @@
 import hashlib
+import shutil
 import subprocess
 import threading
 from dataclasses import asdict, replace
@@ -15,6 +16,8 @@ from rp1_monitor.software_update import API, PRODUCT, Release, UpdateClient, hos
 
 
 def inert_package(root, *, product=PRODUCT):
+    if not shutil.which("dpkg-deb"):
+        pytest.skip("dpkg-deb unavailable for the inert package fixture")
     package = root / "test-deb"
     control = package / "DEBIAN/control"
     control.parent.mkdir(parents=True)
@@ -61,7 +64,8 @@ def test_fake_update_check_and_stage(tmp_path):
                              (replace(release, release_id="c" * 32, sha256="f" * 64), ValueError),
                              (replace(release, release_id="d" * 32), ValueError),
                              (replace(release, release_id="e" * 32, size_bytes=len(data) + 2), ValueError),
-                             (replace(release, release_id="1" * 32, architecture="other"), ValueError)]:
+                             (replace(release, release_id="1" * 32, architecture="other"), ValueError),
+                             (replace(release, release_id="2" * 32, version="0.4.8+20261201.1"), ValueError)]:
             with pytest.raises(err):
                 client.stage(altered)
             assert not list(client.cache_root.glob(".tmp-*"))
