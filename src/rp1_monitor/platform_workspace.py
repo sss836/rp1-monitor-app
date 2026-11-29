@@ -179,6 +179,8 @@ class NativePlatformService:
             if self.client:
                 self.client.cancel_event = self._event
             result = self._operation(action, payload)
+            if action in {"login", "desktop_login", "logout", "factory_submit", "retry", "sn_plan_confirm"}:
+                logging.getLogger("rp1.platform").info("platform." + action)
             return {**result, "session": self.session()}
         except BridgeError as exc:
             error = exc if isinstance(exc, NativePlatformError) else NativePlatformError(exc.code, exc.status)
@@ -308,6 +310,8 @@ class NativePlatformService:
                 return submit_evidence(self, store, ledger, row["task_key"], resume=True)
         if action == "local_reviews":
             from .upload_ledger import UploadLedger
+            if not (self.factory_directory / "upload-ledger.sqlite").is_file():
+                return {"refreshed": 0}
             return {"refreshed": UploadLedger(self.factory_directory).refresh_reviews(self.client)}
         if action == "factory_submit":
             return self._factory_submit(p)
@@ -348,6 +352,8 @@ class NativePlatformService:
         return [directory] if system == "MFG" else [directory, self.state_dir / "factory" / uid(owner)]
 
     def _factory_submit(self, p):
+        if self.session().get("system") != "MFG":
+            raise NativePlatformError("factory_mfg_only")
         owner = self._require("can_submit_factory")
         metadata, raw = result_upload(p["path"], source=p["source_id"], robot_id=p["robot_id"], kind=p["source_kind"],
                                       verified=p.get("verified") is True, completed=p.get("completed") is True,
@@ -413,8 +419,12 @@ class NativePlatformService:
         from .upload_ledger import RECEIPT_STATES
 
         ledger.update(key, "uploading")
+        def accept(receipt):
+            store.lock_sn_domain(sn, system, owner)
+            ledger.update(key, RECEIPT_STATES[receipt["status"]], receipt=receipt)
+
         try:
-            receipts = box.drain(self.client, task_key=key)
+            receipts = box.drain(self.client, task_key=key, on_receipt=accept)
         except BridgeError as exc:
             saved = box.db.execute("SELECT receipt FROM tasks WHERE task_key=?", (key,)).fetchone()
             receipt = json.loads(saved[0]) if saved and saved[0] else None
@@ -422,13 +432,10 @@ class NativePlatformService:
                 store.lock_sn_domain(sn, system, owner)
             ledger.update(key, "failed", last_error=exc.code, receipt=receipt)
             raise
-        for ack in receipts:
-            receipt = ack["receipt"]
-            store.lock_sn_domain(sn, system, owner)
-            ledger.update(key, RECEIPT_STATES[receipt["status"]], receipt=receipt)
-            if system == "MFG":
-                from .factory_evidence_upload import submit_evidence
+        if system == "MFG" and receipts:
+            from .factory_evidence_upload import submit_evidence
 
+            for ack in receipts:
                 ack.update(submit_evidence(self, store, ledger, key))
         return receipts
 

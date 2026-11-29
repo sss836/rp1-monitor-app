@@ -102,7 +102,7 @@ class PlatformSessionClient(JsonHttpClient):
             "system": self.system, "mfg_roles": roles if mfg else [],
             "authenticated": bool(self.user), "user": dict(self.user) if self.user else None,
             "expires_at": self.expires_at, "generation": self.generation,
-            "can_submit_factory": ready and (bool({"MFG_ADMIN", "MFG_OPERATOR"}.intersection(roles)) if mfg else role in {"SYSTEM_ADMIN", "TEST_EXECUTOR"}),
+            "can_submit_factory": mfg and ready and bool({"MFG_ADMIN", "MFG_OPERATOR"}.intersection(roles)),
             "can_submit_research": not mfg and ready and role in {"SYSTEM_ADMIN", "TEST_EXECUTOR"},
             "can_review_factory": not mfg and ready and role in {"SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"},
         }
