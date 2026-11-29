@@ -42,9 +42,6 @@ class CollectorManager:
 
     def __init__(self, target, password, known_hosts, *, confirmed_fingerprint=""):
         self.username, self.host = parse_ssh_target(target)
-        from .logging_setup import registry
-
-        registry.add(password)
         self.password = password
         self.known_hosts = Path(known_hosts)
         self.confirmed_fingerprint = confirmed_fingerprint
@@ -194,10 +191,13 @@ class CollectorManager:
                 raise ValueError("当前上位机缺少采集端离线安装包，请选择collector-bundle.zip")
             if not robot_id.strip():
                 raise ValueError("安装或更新前请填写机器人编号")
-        self._connect()
-        if bundle is not None:
-            request.update(self._upload(bundle, robot_id))
-        return self._request(request)
+        from .logging_setup import registry
+
+        with registry.using(self.password):
+            self._connect()
+            if bundle is not None:
+                request.update(self._upload(bundle, robot_id))
+            return self._request(request)
 
     def close(self):
         if self.transport is not None:

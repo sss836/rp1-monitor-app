@@ -148,22 +148,21 @@ class PlatformSessionClient(JsonHttpClient):
         return self.session()
 
     def login(self, username, password):
-        registry.add(password)
-        self.clear()
-        return self._adopt(self.call(
-            "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
-        ))
+        with registry.using(password):
+            self.clear()
+            return self._adopt(self.call(
+                "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
+            ))
 
     def current_me(self):
         return self._adopt(self.call("GET", "/api/v1/auth/me"))
 
     def change_password(self, current_password, new_password):
-        registry.add(current_password)
-        registry.add(new_password)
-        self.call("POST", "/api/v1/auth/change-password", payload={
-            "current_password": current_password, "new_password": new_password,
-        })
-        return self.current_me()
+        with registry.using(current_password, new_password):
+            self.call("POST", "/api/v1/auth/change-password", payload={
+                "current_password": current_password, "new_password": new_password,
+            })
+            return self.current_me()
 
     def logout(self):
         try:

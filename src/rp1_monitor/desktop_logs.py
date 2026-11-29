@@ -31,7 +31,7 @@ from websockets.sync.client import connect
 
 from . import __version__
 from .desktop import Reader
-from .logging_setup import hub, new_incident, registry, scrub, source_for
+from .logging_setup import ErrorThrottle, hub, new_incident, registry, scrub, source_for
 
 COLUMNS = (("时间", "ts"), ("级别", "level"), ("来源", "source"), ("机器人", "robot_id"),
            ("SN", "sn"), ("事件", "event"), ("消息", "message"), ("诊断编号", "incident"))
@@ -46,7 +46,8 @@ def export_bundle(destination, directories, summary, budget=50 * 1024**2):
             "python": platform.python_version(), "status": summary}
     def safe(value):
         if isinstance(value, dict):
-            return {scrub(k): safe(v) for k, v in value.items()}
+            return {scrub(k): ("***" if re.search(r"(?i)(password|passwd|secret|token|api[_-]?key|authorization|cookie|csrf|sudo|database_url)", k)
+                               else safe(v)) for k,v in value.items()}
         if isinstance(value, list):
             return [safe(v) for v in value]
         return DB_URL.sub("***", scrub(value)) if isinstance(value, str) else value
@@ -135,6 +136,7 @@ class StationReader(Reader):
         self.token_file = Path(token_file)
         self.buffer = deque(maxlen=5000)
         self.mutex = threading.Lock()
+        self.throttle = ErrorThrottle()
 
     def take(self):
         with self.mutex:
@@ -159,8 +161,12 @@ class StationReader(Reader):
                         last = row["seq"]
                         with self.mutex:
                             self.buffer.append(row)
-            except Exception:
+            except Exception as exc:
                 if not self.isInterruptionRequested():
+                    count = self.throttle.allow("station_logs", type(exc))
+                    if count is not None:
+                        logging.getLogger("rp1.desktop").warning("desktop.station_logs_failed", exc_info=True,
+                            extra={"incident": new_incident(), "suppressed": count})
                     self.msleep(900)
             finally:
                 self.socket = None
