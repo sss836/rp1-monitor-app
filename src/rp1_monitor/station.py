@@ -684,15 +684,15 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
 
     @app.post("/api/v1/station/connect", dependencies=[Depends(reader)])
     def connect_robot(query: ConnectRequest):
-        registry.add(query.password.get_secret_value())
-        try:
-            return manager.connect(query)
-        except HostKeyRequired as exc:
-            return {"status": "host_key_required", "host": exc.host, "fingerprint": exc.fingerprint}
-        except ValueError as exc:
-            raise failure("connect_robot", "E-STATION-CONNECT", 422, str(exc), query.expected_robot_id) from None
-        except Exception:
-            raise failure("connect_robot", "E-STATION-CONNECT", 503, "连接暂不可用，请检查电脑后台状态后重试", query.expected_robot_id) from None
+        with registry.using(query.password.get_secret_value()):
+            try:
+                return manager.connect(query)
+            except HostKeyRequired as exc:
+                return {"status": "host_key_required", "host": exc.host, "fingerprint": exc.fingerprint}
+            except ValueError as exc:
+                raise failure("connect_robot", "E-STATION-CONNECT", 422, str(exc), query.expected_robot_id) from None
+            except Exception:
+                raise failure("connect_robot", "E-STATION-CONNECT", 503, "连接暂不可用，请检查电脑后台状态后重试", query.expected_robot_id) from None
 
     @app.post("/api/v1/station/disconnect", dependencies=[Depends(reader)])
     def disconnect_robot(query: DisconnectRequest | None = None):
@@ -712,47 +712,43 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
 
     @app.post("/api/v1/station/motor-parameters", dependencies=[Depends(reader)])
     def motor_parameters(query: MotorParameterRequest):
-        if query.sudo_password:
-            registry.add(query.sudo_password.get_secret_value())
-        try:
-            return manager.motor_parameters(query)
-        except (ValueError, OSError) as error:
-            raise failure("motor_parameters", "E-MAINT-PARAM", 409, str(error), query.robot_id) from None
-        except Exception:
-            raise failure("motor_parameters", "E-MAINT-PARAM", 503, "参数操作回执未确认，请重新读取实际值；不会自动重复写入", query.robot_id) from None
+        with registry.using(query.sudo_password.get_secret_value() if query.sudo_password else None):
+            try:
+                return manager.motor_parameters(query)
+            except (ValueError, OSError) as error:
+                raise failure("motor_parameters", "E-MAINT-PARAM", 409, str(error), query.robot_id) from None
+            except Exception:
+                raise failure("motor_parameters", "E-MAINT-PARAM", 503, "参数操作回执未确认，请重新读取实际值；不会自动重复写入", query.robot_id) from None
 
     @app.post("/api/v1/station/motor-firmware", dependencies=[Depends(reader)])
     def motor_firmware(query: MotorFirmwareRequest):
-        if query.sudo_password:
-            registry.add(query.sudo_password.get_secret_value())
-        try:
-            return manager.motor_firmware(query)
-        except (ValueError, OSError) as error:
-            raise failure("motor_firmware", "E-MAINT-FW", 409, str(error), query.robot_id) from None
-        except Exception:
-            raise failure("motor_firmware", "E-MAINT-FW", 503, "固件操作回执未确认，请现场核对电机版本后再决定下一步", query.robot_id) from None
+        with registry.using(query.sudo_password.get_secret_value() if query.sudo_password else None):
+            try:
+                return manager.motor_firmware(query)
+            except (ValueError, OSError) as error:
+                raise failure("motor_firmware", "E-MAINT-FW", 409, str(error), query.robot_id) from None
+            except Exception:
+                raise failure("motor_firmware", "E-MAINT-FW", 503, "固件操作回执未确认，请现场核对电机版本后再决定下一步", query.robot_id) from None
 
     @app.post("/api/v1/station/light-test", dependencies=[Depends(reader)])
     def light_test(query: LightTestRequest):
-        if query.sudo_password:
-            registry.add(query.sudo_password.get_secret_value())
-        try:
-            return manager.light_test(query)
-        except ValueError as error:
-            raise failure("light_test", "E-MAINT-LIGHT", 409, str(error), query.robot_id) from None
-        except Exception:
-            raise failure("light_test", "E-MAINT-LIGHT", 503, "未收到点灯回执，请核对机器人连接后再试", query.robot_id) from None
+        with registry.using(query.sudo_password.get_secret_value() if query.sudo_password else None):
+            try:
+                return manager.light_test(query)
+            except ValueError as error:
+                raise failure("light_test", "E-MAINT-LIGHT", 409, str(error), query.robot_id) from None
+            except Exception:
+                raise failure("light_test", "E-MAINT-LIGHT", 503, "未收到点灯回执，请核对机器人连接后再试", query.robot_id) from None
 
     @app.post("/api/v1/station/bms-recovery", dependencies=[Depends(reader)])
     def bms_recovery(query: BmsRecoveryRequest):
-        if query.sudo_password:
-            registry.add(query.sudo_password.get_secret_value())
-        try:
-            return manager.bms_recovery(query)
-        except ValueError as error:
-            raise failure("bms_recovery", "E-MAINT-BMS", 409, str(error), query.robot_id) from None
-        except Exception:
-            raise failure("bms_recovery", "E-MAINT-BMS", 503, "BMS重启回执未确认，请先读取状态，勿直接重复重启。", query.robot_id) from None
+        with registry.using(query.sudo_password.get_secret_value() if query.sudo_password else None):
+            try:
+                return manager.bms_recovery(query)
+            except ValueError as error:
+                raise failure("bms_recovery", "E-MAINT-BMS", 409, str(error), query.robot_id) from None
+            except Exception:
+                raise failure("bms_recovery", "E-MAINT-BMS", 503, "BMS重启回执未确认，请先读取状态，勿直接重复重启。", query.robot_id) from None
 
     @app.post("/api/v1/station/deploy-launches", dependencies=[Depends(reader)])
     def deploy_launch_disabled():

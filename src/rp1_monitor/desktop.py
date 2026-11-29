@@ -1,6 +1,7 @@
 """Native Qt monitor. Closing the window only closes its read connection."""
 
 import json
+import logging
 import socket
 import time
 from collections import defaultdict, deque
@@ -142,6 +143,10 @@ class Reader(QThread):
         super().__init__()
         self.url = url
         self.socket = None
+        from .logging_setup import ErrorThrottle
+
+        self.error_throttle = ErrorThrottle()
+        self.failure_incident = ""
         self.finished.connect(self._finished)
 
     def _finished(self):
@@ -165,10 +170,17 @@ class Reader(QThread):
                         except TimeoutError:
                             continue
                         self.frame_received.emit(json.loads(raw))
-            except Exception:
+            except Exception as exc:
                 if self.isInterruptionRequested():
                     break
-                self.status.emit("连接中断，正在重连；机器人采集与上位机转发独立运行")
+                from .logging_setup import new_incident
+
+                count = self.error_throttle.allow("preview", type(exc))
+                if count is not None:
+                    self.failure_incident = new_incident()
+                    logging.getLogger("rp1.desktop").warning("desktop.preview_disconnected", exc_info=True,
+                        extra={"incident": self.failure_incident, "suppressed": count})
+                self.status.emit(f"连接中断，正在重连；机器人采集与上位机转发独立运行（诊断编号 {self.failure_incident}）")
                 for _ in range(10):
                     if self.isInterruptionRequested():
                         break
