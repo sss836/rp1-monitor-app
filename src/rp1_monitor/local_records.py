@@ -113,7 +113,9 @@ class RecordSummary:
 class LocalRecordIndex:
     def __init__(self, store, ledger):
         self.store, self.ledger = store, ledger
-        self.path = store.directory / "local-records-cache.sqlite"
+        # V1 used the legacy CSV row IDs and provenance. Its hashes can differ at
+        # the same store generation, including while an older workbench is open.
+        self.path = store.directory / "local-records-cache-v2.sqlite"
         with private_db(self.path) as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS summaries(sn TEXT PRIMARY KEY,generation INTEGER NOT NULL,payload TEXT NOT NULL)"

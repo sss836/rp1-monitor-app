@@ -35,3 +35,27 @@ def test_projection_incremental_dirty_and_resubmit(tmp_path):
         (updated,) = index.list({"model": "28轴", "upload_state": "changed"})
         assert updated.sn == "A" and updated.account == "人" and updated.upload_system == "MFG"
         assert len(index.list({"attention": True})) == 2
+
+
+def test_upgrade_ignores_legacy_digest_at_same_generation(tmp_path):
+    import hashlib
+    import json
+
+    from rp1_monitor.factory_result_summary import build_result_csv
+    from rp1_monitor.upload_ledger import private_db
+
+    with closing(FactoryStore(tmp_path)) as store:
+        sn = "SIM-UPGRADE"
+        store.set_model_dof(sn, 24)
+        store.sn_domain(sn)
+        old_path = tmp_path / "local-records-cache.sqlite"
+        with private_db(old_path) as db:
+            db.execute("CREATE TABLE summaries(sn TEXT PRIMARY KEY,generation INTEGER,payload TEXT)")
+            generation = store.db.execute("SELECT generation FROM record_dirty WHERE sn=?", (sn,)).fetchone()[0]
+            db.execute("INSERT INTO summaries VALUES(?,?,?)", (sn, generation, json.dumps({"current_csv_sha256": "old"})))
+        current = local_records.LocalRecordIndex(store, UploadLedger(tmp_path))
+        current.refresh()
+        result, = current.list({"sn": sn})
+        assert result.current_csv_sha256 == hashlib.sha256(build_result_csv(store, sn)).hexdigest()
+        with private_db(old_path) as db:
+            assert db.execute("SELECT count(*) FROM summaries WHERE sn=?", (sn,)).fetchone()[0] == 1
