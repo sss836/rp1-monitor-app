@@ -181,6 +181,8 @@ class NativePlatformService:
             if self.client:
                 self.client.cancel_event = self._event
             result = self._operation(action, payload)
+            if action in {"login", "desktop_login", "logout", "factory_submit", "retry", "sn_plan_confirm"}:
+                logging.getLogger("rp1.platform").info("platform." + action)
             return {**result, "session": self.session()}
         except BridgeError as exc:
             error = exc if isinstance(exc, NativePlatformError) else NativePlatformError(exc.code, exc.status)
@@ -337,6 +339,8 @@ class NativePlatformService:
         return [directory] if system == "MFG" else [directory, self.state_dir / "factory" / uid(owner)]
 
     def _factory_submit(self, p):
+        if self.session().get("system") != "MFG":
+            raise NativePlatformError("factory_mfg_only")
         owner = self._require("can_submit_factory")
         metadata, raw = result_upload(p["path"], source=p["source_id"], robot_id=p["robot_id"], kind=p["source_kind"],
                                       verified=p.get("verified") is True, completed=p.get("completed") is True,
