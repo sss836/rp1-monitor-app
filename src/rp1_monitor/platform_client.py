@@ -13,6 +13,9 @@ class NativePlatformError(BridgeError):
     def __init__(self, code, status=None):
         super().__init__(code, status)
         messages = {
+            "mfg_session_required": "该 SN 为量产测试，请登录量产系统。",
+            "rd_session_required": "该 SN 为研发测试，请登录研发系统。",
+            "simulated_not_accepted": "量产会话禁止上传模拟来源结果。",
             "cancelled": "操作已取消，已冻结的待传任务仍保留。",
             "login_required": "请先登录平台。",
             "password_change_required": "首次登录必须先修改密码。",

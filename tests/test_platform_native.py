@@ -329,6 +329,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_factory_retry_selected_task_is_exact_and_bulk_skips_blocked(self):
         from test_factory_bridge import archive_receipt, upload
 
+        (self.service.state_dir / "settings.json").write_text('{"workstation_type":"RD"}')
         client = self.service.client
         client.user = {"id": OWNER}
         calls = []

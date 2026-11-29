@@ -190,7 +190,8 @@ def platform_state_path(station_directory):
 class LazyPlatformService:
     """Platform persistence/client creation belongs to explicit background work."""
 
-    def __init__(self, state_directory):
+    def __init__(self, state_directory, factory_directory=None):
+        self.factory_directory = factory_directory
         self.state_directory = state_directory
         self._service = None
         self._cancelled = Event()
@@ -209,7 +210,7 @@ class LazyPlatformService:
         if self._service is None:
             from .platform_workspace import NativePlatformService
 
-            self._service = NativePlatformService(self.state_directory)
+            self._service = NativePlatformService(self.state_directory, factory_directory=self.factory_directory)
         try:
             self._check_cancelled()
         except RuntimeError:
@@ -433,8 +434,14 @@ class PlatformMonitorWindow(AppMonitorWindow):
         super().__init__(url, **kwargs)
         if platform_service is None:
             state = platform_state_directory or Path.home() / ".local/share/rp1-monitor/platform"
-            platform_service = LazyPlatformService(state)
+            platform_service = LazyPlatformService(state, factory_directory=getattr(getattr(self.factory_panel, "store", None), "directory", None))
         self.platform_service = platform_service
+        from .local_records import workstation_type
+
+        self.workstation_type = workstation_type(platform_state_directory or getattr(platform_service, "state_directory", None)
+                                                 or Path.home() / ".local/share/rp1-monitor/platform")
+        if hasattr(self.factory_panel, "store"):
+            self.factory_panel.store.workstation_type = self.workstation_type
         self.display_publisher = DisplayPublisher()
         self.display_timer = QTimer(self)
         self.display_timer.setInterval(INTERVAL_MS)
@@ -571,6 +578,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         introduction = text("与可靠性测试大屏使用同一平台账号。原生会话与浏览器会话各自登录，密码和会话 Cookie 不落盘。")
         introduction.setMinimumHeight(48)
         form.addRow(introduction)
+        form.addRow("工位类型", text(self.workstation_type))
         self.platform_url_edit = edit("平台地址", "https://平台地址:8443")
         self.platform_url_edit.setText(os.environ.get("RP1_PLATFORM_URL", DEFAULT_PLATFORM_URL))
         form.addRow("平台地址", self.platform_url_edit)
@@ -1029,6 +1037,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
             if not self.research_tester.text().strip():
                 self.research_tester.setText(user.get("display_name") or user.get("username") or "")
         self._update_platform_actions()
+        if hasattr(self.factory_panel, "local_records"):
+            self.factory_panel.local_records.session_changed()
 
     def _update_platform_actions(self):
         if not self.platform_ready:
