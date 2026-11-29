@@ -83,6 +83,10 @@ class NativePlatformService:
         self._event = None
         self._closed = False
         self.login_flow = None
+        self.update_check = None
+        self.upload_refused = False
+        self.update_progress = (0, 0)
+        self.update_cache = None
         self._initialize()
 
     @contextmanager
@@ -183,6 +187,8 @@ class NativePlatformService:
                 logging.getLogger("rp1.platform").info("platform." + action)
             return {**result, "session": self.session()}
         except BridgeError as exc:
+            if exc.status == 426:
+                self.upload_refused = True
             error = exc if isinstance(exc, NativePlatformError) else NativePlatformError(exc.code, exc.status)
             logging.getLogger("rp1.platform").exception("platform.operation_failed", extra={"code": error.code, "incident": error.incident})
             error.message += f"（诊断编号 {error.incident}）"
@@ -206,6 +212,8 @@ class NativePlatformService:
         if action == "configure":
             if self.session()["authenticated"]:
                 raise NativePlatformError("logout_before_reconfigure")
+            self.update_check = None
+            self.upload_refused = False
             self.client = PlatformSessionClient(p["url"], ca_file=p.get("ca_file") or None,
                                                 allow_http=p.get("allow_http", False), system=p.get("system", "RD"),
                                                 workstation_type=p.get("workstation_type"))
@@ -246,6 +254,33 @@ class NativePlatformService:
             self.client.logout()
             return {}
         self._require()
+        if action in {"update_check", "update_stage"}:
+            from dataclasses import asdict
+
+            from .software_update import DEFAULT_CACHE, UpdateClient
+
+            client = UpdateClient(self.client, self.update_cache or DEFAULT_CACHE)
+            if action == "update_check":
+                self.update_check = client.check()
+                self.upload_refused = not self.update_check.upload_allowed
+                cached = [asdict(item) for item in client.staged()]
+                manifest = Path(__file__).resolve().parents[2] / "MANIFEST.sha256"
+                return {**asdict(self.update_check), "staged": cached,
+                        "manifest_digest": sha256_file(manifest) if manifest.is_file() else "当前安装未提供",
+                        "checked_at": datetime.now(timezone.utc).isoformat()}
+            release = self.update_check and self.update_check.release
+            if not release or p["release"] != asdict(release):
+                raise NativePlatformError("update_check_required")
+            self.update_progress = (0, release.size_bytes)
+            def progress(done, total):
+                self.update_progress = done, total
+            return asdict(client.stage(release, progress, self._event))
+        if action in {"research_submit", "factory_submit", "retry"} and (
+                self.upload_refused or (self.update_check and not self.update_check.upload_allowed)):
+            error = NativePlatformError("upload_version_too_old", 426)
+            if self.update_check and self.update_check.min_supported_version:
+                error.message = f"当前版本低于最低版本 {self.update_check.min_supported_version}，请先升级。"
+            raise error
         if action in {"sn_plan", "sn_plan_confirm"}:
             from .sn_plan import PATH, query_plan, remember_plan
 

@@ -20,6 +20,11 @@ def submit_input(store, tmp_path):
 def test_freeze_retry_version_and_route(tmp_path, monkeypatch):
     app = fake_mfg_backend()
     add_evidence_routes(app)
+
+    @app.get("/api/v1/hmi/updates/latest")
+    def latest():
+        return {"data": {"release": None, "available": False, "upload_allowed": True, "min_supported_version": None}}
+
     app.state.plans["SYNTHETIC-SN"] = {"in_plan": True, "sn": "SYNTHETIC-SN", "model": "24轴",
                                         "work_order": {"order_no": "SYNTHETIC-WO"}}
     def open_browser(url):
@@ -51,6 +56,10 @@ def test_freeze_retry_version_and_route(tmp_path, monkeypatch):
             assert task["status"] == "upgrade_required"
             assert len(list((svc.state_dir / "mfg").glob("*/factory/*/*/outbox.sqlite"))) == 1
             del app.state.failures[ARCHIVES]
+            with pytest.raises(NativePlatformError, match="upload_version_too_old"):
+                svc.operation("retry", {"task_id": task["task_id"]})
+            svc.update_cache = tmp_path / "update-cache"
+            svc.operation("update_check")
             svc.operation("retry", {"task_id": task["task_id"]})
             assert store.sn_domain(sample)["locked"]
             assert len(app.state.archives) == 1

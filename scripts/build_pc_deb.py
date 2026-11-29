@@ -6,6 +6,7 @@ import hashlib
 import json
 import platform
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "rp1-monitor-app"
-DEFAULT_VERSION = "0.4.5"
+DEFAULT_VERSION = runpy.run_path(str(ROOT / "src/rp1_monitor/__init__.py"))["__version__"]
 APP_ROOT = "/opt/rp1-monitor-app"
 EXTRAS = "desktop,server,station"
 COLLECTOR_CALIBRATION_TOOLS = {
