@@ -31,6 +31,11 @@ def platform_wire():
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            if self.path == "/api/v1/auth/logout":
+                assert self.headers["X-CSRF-Token"] == "synthetic-display-csrf"
+                self.send_response(204)
+                self.end_headers()
+                return
             assert self.path == "/api/v1/auth/login"
             self.rfile.read(int(self.headers["Content-Length"]))
             self.reply(200, {"data": {"user": user, "expires_at": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()}}, login=True)
