@@ -63,13 +63,22 @@ def test_embedded_peer_crash_releases_workbench_marker(tmp_path):
     from rp1_monitor.workbench_activity import WorkbenchPresence
 
     station = tmp_path / "platform"
-    code = ("import sys; from rp1_monitor.workbench_activity import WorkbenchPresence; "
-            "peer=WorkbenchPresence(sys.argv[1]); print('ready',flush=True); sys.stdin.readline()")
+    code = """import sys
+from PySide6.QtWidgets import QApplication
+from rp1_monitor.desktop_platform import PlatformMonitorWindow
+
+app = QApplication([])
+window = PlatformMonitorWindow("http://127.0.0.1:1", platform_state_directory=sys.argv[1], factory_directory=sys.argv[2])
+window.factory_panel.busy = True
+print("ready", flush=True)
+sys.stdin.readline()
+"""
     src = Path(__file__).resolve().parents[1] / "src"
     with closing(WorkbenchPresence(station)) as local:
         assert not local.peer_is_open()
-        with subprocess.Popen([sys.executable, "-c", code, str(station)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              env={**os.environ,"PYTHONPATH":str(src)}, text=True) as child:
+        with subprocess.Popen([sys.executable, "-c", code, str(station), str(tmp_path / "factory")],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                              env={**os.environ, "PYTHONPATH": str(src), "QT_QPA_PLATFORM": "offscreen"}) as child:
             try:
                 assert child.stdout.readline().strip() == "ready"
                 assert local.peer_is_open()
