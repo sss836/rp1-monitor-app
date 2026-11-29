@@ -546,6 +546,11 @@ class FactoryPanel(QScrollArea):
         body.addWidget(self.attachment_note)
         self.item.currentIndexChanged.connect(self.select_item)
         self.work_tabs.addTab(results, "临时结果" if free_test else "测试结果与报告")
+        if not free_test:
+            from .desktop_local_records import LocalRecordsPage
+
+            self.local_records = LocalRecordsPage(self)
+            self.work_tabs.addTab(self.local_records, "本机测试记录")
         layout.addWidget(self.notice)
         layout.addWidget(_text(f"自由测试临时目录：{self.store.directory}" if free_test else
                                f"本地目录：{self.store.directory}"))
@@ -770,6 +775,8 @@ class FactoryPanel(QScrollArea):
         self.activate_sn(sn)
 
     def activate_sn(self, sn):
+        if not self.store.free_test:
+            self.store.sn_domain(sn)
         if not self.result_summary.set_sn(sn):
             self.notice.setText("正在保存或导出当前结果，请完成后再切换SN。")
             return

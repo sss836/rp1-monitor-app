@@ -218,7 +218,10 @@ def test_generated_summary_sidecar_flows_through_native_queue(tmp_path):
     raw = path.read_bytes()
     trace = read_trace(path, raw)
     assert trace and json.loads(trace)["software_version"]
-    service = NativePlatformService(tmp_path / "native")
+    service = NativePlatformService(tmp_path / "native", factory_directory=tmp_path / "local")
+    (service.state_dir / "settings.json").write_text('{"workstation_type":"RD"}')
+    with closing(FactoryStore(tmp_path / "local")) as store:
+        store.set_sn_domain("SN-01","RD","fixture")
     client = FakePlatform()
     client.user = {"id": client.owner}
     calls = []
