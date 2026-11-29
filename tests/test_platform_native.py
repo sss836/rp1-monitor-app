@@ -329,6 +329,17 @@ class WorkspaceTests(unittest.TestCase):
     def test_factory_retry_selected_task_is_exact_and_bulk_skips_blocked(self):
         from test_factory_bridge import archive_receipt, upload
 
+        from unittest.mock import Mock
+
+        from rp1_monitor.factory_store import FactoryStore
+
+        self.service.factory_store = FactoryStore(Path(self.temp.name) / "factory-records")
+        self.addCleanup(self.service.factory_store.close)
+        self.service.factory_store.sn_domain = Mock(return_value={"system": "MFG"})
+        snapshot = self.service.client.session()
+        self.service.client.session = lambda: {**snapshot, "system": "MFG"}
+        self.service.client.call = Mock(return_value={"in_plan": True, "sn": "SN-01", "model": "24轴",
+                                                       "work_order": {"order_no": "SYNTHETIC-WO"}})
         client = self.service.client
         client.user = {"id": OWNER}
         calls = []

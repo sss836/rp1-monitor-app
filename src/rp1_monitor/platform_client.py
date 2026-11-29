@@ -4,6 +4,7 @@ import json
 from datetime import datetime, timezone
 from uuid import UUID
 
+from . import __version__
 from .factory_bridge import MAX_RESPONSE_BUDGET_BYTES, BridgeError, JsonHttpClient, timestamp
 
 
@@ -11,6 +12,17 @@ class NativePlatformError(BridgeError):
     def __init__(self, code, status=None):
         super().__init__(code, status)
         messages = {
+            "password_login_disabled": "请使用飞书扫码登录量产系统。",
+            "review_in_feishu_only": "请在飞书审批中审核。",
+            "simulated_not_accepted": "模拟数据不能上传到量产台账。",
+            "upload_version_too_old": "当前版本过低，任务保留，请先升级上位机后重试。",
+            "sn_domain_mismatch": "请核对 SN 测试性质并登录对应系统。",
+            "idempotency_conflict": "内容与原提交不一致，请重新核实后提交。",
+            "desktop_login_timeout": "扫码登录已超时，请重新登录。",
+            "sn_plan_exception_required": "该 SN 不在量产计划中，请先登记班组长姓名和原因。",
+            "sn_plan_model_mismatch": "计划机型与已选机型不符，请核对实物。",
+            "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
+            "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
             "cancelled": "操作已取消，已冻结的待传任务仍保留。",
             "login_required": "请先登录平台。",
             "password_change_required": "首次登录必须先修改密码。",
@@ -47,10 +59,14 @@ class NativePlatformError(BridgeError):
 
 
 class PlatformSessionClient(JsonHttpClient):
-    def __init__(self, url, *, ca_file=None, allow_http=False, timeout=15):
+    def __init__(self, url, *, ca_file=None, allow_http=False, timeout=15, system="RD", workstation_type=None):
         super().__init__(url, ca_file=ca_file, allow_http=allow_http, timeout=timeout,
                          response_bytes=MAX_RESPONSE_BUDGET_BYTES)
         self._ca_file, self._allow_http = ca_file, allow_http
+        if system not in {"RD", "MFG"}:
+            raise ValueError("未知系统")
+        self.system = system
+        self.workstation_type = workstation_type or system
         self.user = None
         self.expires_at = None
         self.generation = 0
@@ -75,16 +91,19 @@ class PlatformSessionClient(JsonHttpClient):
             self.clear()
         role = self.user.get("role") if self.user else None
         ready = bool(self.user and not self.user.get("must_change_password"))
+        roles = (self.user or {}).get("mfg_roles", [])
+        mfg = self.system == "MFG"
         return {
+            "system": self.system, "mfg_roles": roles if mfg else [],
             "authenticated": bool(self.user), "user": dict(self.user) if self.user else None,
             "expires_at": self.expires_at, "generation": self.generation,
-            "can_submit_factory": ready and role in {"SYSTEM_ADMIN", "TEST_EXECUTOR"},
-            "can_submit_research": ready and role in {"SYSTEM_ADMIN", "TEST_EXECUTOR"},
-            "can_review_factory": ready and role in {"SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"},
+            "can_submit_factory": ready and (bool({"MFG_ADMIN", "MFG_OPERATOR"}.intersection(roles)) if mfg else role in {"SYSTEM_ADMIN", "TEST_EXECUTOR"}),
+            "can_submit_research": not mfg and ready and role in {"SYSTEM_ADMIN", "TEST_EXECUTOR"},
+            "can_review_factory": not mfg and ready and role in {"SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"},
         }
 
     def display_session(self, directory):
-        if not self.session()["can_submit_research"] or not self.csrf():
+        if not self.session()["can_submit_factory" if self.system == "MFG" else "can_submit_research"] or not self.csrf():
             return None
         from .display_presence import DisplaySession
 
@@ -94,7 +113,7 @@ class PlatformSessionClient(JsonHttpClient):
         self.check_cancel()
         if not public and not self.session()["authenticated"]:
             raise NativePlatformError("login_required", 401)
-        headers = {}
+        headers = {"X-RP1-Client-Version": __version__}
         if method not in {"GET", "HEAD"}:
             if not public:
                 if not self.csrf():
@@ -125,6 +144,11 @@ class PlatformSessionClient(JsonHttpClient):
         if not isinstance(user, dict) or not user.get("id") or user.get("kind") != "HUMAN":
             self.clear()
             raise NativePlatformError("invalid_login_response")
+        if self.system == "MFG" and (user.get("system") != "MFG"
+                or not isinstance(user.get("mfg_roles"), list)
+                or not all(isinstance(item, str) for item in user["mfg_roles"])):
+            self.clear()
+            raise NativePlatformError("invalid_login_response")
         try:
             UUID(str(user["id"]))
         except (ValueError, TypeError, AttributeError):
@@ -140,7 +164,16 @@ class PlatformSessionClient(JsonHttpClient):
         self.generation += 1
         return self.session()
 
+    def desktop_token_login(self, code, code_verifier):
+        self.clear()
+        if self.system != "MFG":
+            raise NativePlatformError("invalid_login_response")
+        return self._adopt(self.call("POST", "/api/v1/auth/desktop/token",
+                                     payload={"code": code, "code_verifier": code_verifier}, public=True))
+
     def login(self, username, password):
+        if self.system == "MFG":
+            raise NativePlatformError("password_login_disabled", 410)
         self.clear()
         return self._adopt(self.call(
             "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
@@ -166,7 +199,7 @@ class PlatformSessionClient(JsonHttpClient):
         self.check_cancel()
         if not self.session()["can_submit_factory"]:
             raise NativePlatformError("forbidden", 403)
-        headers = {"Content-Type": content_type, "X-CSRF-Token": self.csrf()}
+        headers = {"X-RP1-Client-Version": __version__, "Content-Type": content_type, "X-CSRF-Token": self.csrf()}
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         try:

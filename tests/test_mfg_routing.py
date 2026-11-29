@@ -1,0 +1,69 @@
+from pathlib import Path
+from urllib.request import urlopen
+
+import pytest
+from fakes.fake_mfg_backend import ARCHIVES, fake_mfg_backend, run_fake
+
+from rp1_monitor.factory_store import FactoryStore
+from rp1_monitor.platform_client import NativePlatformError
+from rp1_monitor.platform_workspace import NativePlatformService
+
+
+def submit_input(store, tmp_path):
+    store.save_report_edits("", [], "SYNTHETIC-PC")
+    store.set_model_dof("SYNTHETIC-SN", 24)
+    path = store.export_result_summary("SYNTHETIC-SN", tmp_path / "exports")
+    return {"path": str(path), "robot_id": "SYNTHETIC", "source_id": "SYNTHETIC-PC", "source_kind": "real",
+            "verified": True, "completed": True, "reason": "合成契约输入，仅测试回执"}
+
+
+def test_freeze_retry_version_and_route(tmp_path, monkeypatch):
+    app = fake_mfg_backend()
+    app.state.plans["SYNTHETIC-SN"] = {"in_plan": True, "sn": "SYNTHETIC-SN", "model": "24轴",
+                                        "work_order": {"order_no": "SYNTHETIC-WO"}}
+    def open_browser(url):
+        with urlopen(url, timeout=3) as reply:
+            return reply.status == 200
+
+    monkeypatch.setattr("webbrowser.open", open_browser)
+    store = FactoryStore(tmp_path / "factory")
+    svc = NativePlatformService(tmp_path / "station-platform")
+    svc.factory_store = store
+    try:
+        with run_fake(app) as url:
+            svc.operation("configure", {"url": url, "allow_http": True, "system": "MFG"})
+            svc.operation("desktop_login", {"source_id": "SYNTHETIC-PC"})
+            sample = "SYNTHETIC-SN"
+            request = {"sn": sample, "model": "24轴"}
+            plan = svc.operation("sn_plan", request)["plan"]
+            svc.operation("sn_plan_confirm", {**request, "plan": plan})
+            params = submit_input(store, tmp_path)
+            store.set_sn_domain(sample, "RD", "fixture")
+            with pytest.raises(NativePlatformError, match="sn_domain_mismatch"):
+                svc.operation("factory_submit", params)
+            store.set_sn_domain(sample, "MFG", "fixture")
+            with pytest.raises(NativePlatformError, match="simulated_not_accepted"):
+                svc.operation("factory_submit", {**params, "source_kind": "simulated"})
+            app.state.failures[ARCHIVES] = (426, "upload_version_too_old")
+            with pytest.raises(NativePlatformError, match="upload_version_too_old"):
+                svc.operation("factory_submit", params)
+            task = svc.operation("tasks")["items"][0]
+            assert task["status"] == "upgrade_required"
+            assert len(list((svc.state_dir / "mfg").glob("*/factory/*/*/outbox.sqlite"))) == 1
+            del app.state.failures[ARCHIVES]
+            svc.operation("retry", {"task_id": task["task_id"]})
+            assert store.sn_domain(sample)["locked"]
+            assert len(app.state.archives) == 1
+            assert any(path.endswith("/trace") for _, path, _ in app.state.calls)
+            assert svc.operation("tasks")["items"][0]["status"] == "sent"
+            import sqlite3
+            with sqlite3.connect(store.directory / "upload-ledger.sqlite") as db:
+                assert db.execute("SELECT status FROM upload_ledger WHERE sn=?", (sample,)).fetchone() == ("pending_review",)
+            svc.client.system = "RD"
+            assert not svc.operation("tasks")["items"]
+            with pytest.raises(NativePlatformError, match="factory_mfg_only|sn_domain_mismatch"):
+                svc.operation("factory_submit", params)
+            assert Path(params["path"]).is_file()
+    finally:
+        svc.close()
+        store.close()

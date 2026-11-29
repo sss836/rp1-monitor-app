@@ -759,8 +759,24 @@ class FactoryPanel(QScrollArea):
             self.notice.setText("这是自由测试的临时编号，请在自由测试窗口打开。")
             return
         try:
+            sn = self.store.validate_sn(sn)
+        except ValueError as exc:
+            self.notice.setText(str(exc))
+            return
+        model = self.model.currentData()
+        known = any(row["sn"] == sn for row in self.store.roster())
+        if known:
+            model = self.store.model_dof(sn)
+        plan_check = getattr(self, "plan_check", None)
+        if plan_check:
+            plan_check(sn, f"{model}轴", lambda: self._open_checked_sn(sn, model))
+        else:
+            self._open_checked_sn(sn, model)
+
+    def _open_checked_sn(self, sn, model):
+        try:
             if sn not in {row["sn"] for row in self.store.roster()}:
-                self.store.set_model_dof(sn, self.model.currentData())
+                self.store.set_model_dof(sn, model)
             rows = self.store.results(sn)
             if not any(row["history"] for row in rows) and not self.store.list_segments(sn):
                 self.store.save_result(sn, 1, "incomplete", "创建SN，待填写测试结果")

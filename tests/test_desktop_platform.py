@@ -108,6 +108,9 @@ def wait_for(app, predicate, timeout=4):
 def ui(app, tmp_path, monkeypatch):
     for key in ("RP1_PLATFORM_URL", "RP1_PLATFORM_CA", "SSL_CERT_FILE", "SSL_CERT_DIR"):
         monkeypatch.delenv(key, raising=False)
+    from rp1_monitor.platform_settings import PlatformSettings
+
+    PlatformSettings(tmp_path / "station-platform").save(workstation_type="RD")
     service = MockPlatform()
     window = PlatformMonitorWindow("http://127.0.0.1:1", platform_service=service,
                                    factory_directory=tmp_path / "factory")
@@ -623,6 +626,9 @@ def test_lazy_service_cancellation_during_construction_prevents_login(app, tmp_p
             services.append(self)
             created.set()
             assert release.wait(3)
+    from rp1_monitor.platform_settings import PlatformSettings
+
+    PlatformSettings(tmp_path / "platform").save(workstation_type="RD")
     monkeypatch.setattr("rp1_monitor.platform_workspace.NativePlatformService", SlowPlatform)
     window = PlatformMonitorWindow("http://127.0.0.1:1", platform_state_directory=tmp_path / "platform", factory_directory=tmp_path / "factory")
     window.platform_url_edit.setText("https://platform.example:8443")
