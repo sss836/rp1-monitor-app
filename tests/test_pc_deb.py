@@ -71,7 +71,12 @@ def test_package_tree_has_only_pc_source_bundled_wheels_docs_and_launchers(pc_so
     assert "Package: rp1-monitor-app\n" in control
     assert "Architecture: amd64\n" in control
     assert f"Version: {builder.DEFAULT_VERSION}\n" in control
-    subprocess.run(["dpkg", "--compare-versions", builder.DEFAULT_VERSION, "gt", "0.4.5"], check=True)
+    if shutil.which("dpkg"):
+        subprocess.run(["dpkg", "--compare-versions", builder.DEFAULT_VERSION, "gt", "0.4.5"], check=True)
+    else:
+        from rp1_monitor.software_update import release_version
+
+        assert release_version(builder.DEFAULT_VERSION) > release_version("0.4.5")
     assert "python3 (>= 3.12), python3 (<< 3.13), python3-venv" in control
     assert "libxcb-cursor0" in control and "libnss3" in control
     assert "postgresql-16" in control

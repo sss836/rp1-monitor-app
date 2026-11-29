@@ -46,12 +46,12 @@ from .desktop_result_summary import ResultSummaryPanel
 from .factory_duration_policy import duration_status
 from .factory_models import FactorySegmentStart
 from .factory_store import (
-    is_free_session,
     BATTERY_SWAP_STAGES,
     FUNCTIONAL_CHECK_NAMES,
     ITEM_NAMES,
     STATUS_NAMES,
     FactoryStore,
+    is_free_session,
 )
 from .factory_test_catalog import (
     BOARD_CASE_CODES,
@@ -1511,7 +1511,9 @@ class FactoryPanel(QScrollArea):
 
     def observe_hand(self, side):
         import threading
+
         from PySide6.QtWidgets import QInputDialog, QProgressDialog
+
         from .dexhand_capture import SIDES
         from .dexhand_transport import observe
 

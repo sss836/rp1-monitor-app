@@ -327,9 +327,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.service.operation("tasks")["items"][0]["status"], "sent")
 
     def test_factory_retry_selected_task_is_exact_and_bulk_skips_blocked(self):
-        from test_factory_bridge import archive_receipt, upload
-
         from unittest.mock import Mock
+
+        from test_factory_bridge import archive_receipt, upload
 
         snapshot = self.service.client.session()
         self.service.client.session = lambda: {**snapshot, "system": "MFG"}

@@ -15,10 +15,12 @@ def test_read_only_blockers_and_idle(monkeypatch):
     factory = Obj(busy=False, board_queue=[], result_summary=Obj(busy=False), _motion_worker=None)
     win = Obj(joint_inspection_panel=joints, factory_panel=factory, motor_maintenance_panel=Obj(busy=True),
               platform_worker=None, station_url=None, station_token_file=None)
+    win.collector_dialog = Obj(worker=worker)
     factory.board_queue.append("fixture")
     workers.append(worker)
-    assert len(preflight(win)) == 8
+    assert len(preflight(win)) == 9
     assert not dialog.shutdown.called and factory.board_queue == ["fixture"]
+    win.collector_dialog.worker = None
     workers.clear()
     factory.board_queue.clear()
     dialog.worker = None

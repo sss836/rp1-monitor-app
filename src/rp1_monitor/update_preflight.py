@@ -14,6 +14,8 @@ class Blocker:
 
 def preflight(window):
     blockers = []
+    if getattr(getattr(window, "collector_dialog", None), "worker", None):
+        blockers.append(Blocker("本机采集端管理任务未完成", "请等待管理操作完成并核对回执。"))
     joints = window.joint_inspection_panel
     for name, label in (("motor_control_dialog", "电机控制或标定检查"), ("postzero_dialog", "标零复查"),
                         ("joint_angle_monitor", "关节角度监控"), ("zero_reference_dialog", "零位参考")):

@@ -23,9 +23,9 @@ from PySide6.QtCore import QCoreApplication, QDateTime, QEvent, QPoint, Qt
 from PySide6.QtWidgets import QApplication
 
 from rp1_monitor.desktop_platform import (
+    _WORKERS,
     DEFAULT_PLATFORM_URL,
     SITE_PLATFORM_CA,
-    _WORKERS,
     LazyPlatformService,
     PlatformMonitorWindow,
     platform_link,

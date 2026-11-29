@@ -265,6 +265,8 @@ class NativePlatformService:
                 self.upload_refused = not self.update_check.upload_allowed
                 cached = [asdict(item) for item in client.staged()]
                 manifest = Path(__file__).resolve().parents[2] / "MANIFEST.sha256"
+                if not manifest.is_file():
+                    manifest = Path("/opt/rp1-monitor-app/source/MANIFEST.sha256")
                 return {**asdict(self.update_check), "staged": cached,
                         "manifest_digest": sha256_file(manifest) if manifest.is_file() else "当前安装未提供",
                         "checked_at": datetime.now(timezone.utc).isoformat()}
@@ -433,7 +435,6 @@ class NativePlatformService:
 
     def _check_factory_domain(self, store, sn, raw, metadata):
         from .factory_preview import SIMULATED
-
         from .sn_plan import verify_upload
 
         system = self.session().get("system")
