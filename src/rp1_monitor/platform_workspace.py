@@ -418,7 +418,6 @@ class NativePlatformService:
 
     def _check_factory_domain(self, store, sn, raw, metadata):
         from .factory_preview import SIMULATED
-
         from .sn_plan import verify_upload
 
         system = self.session().get("system")
