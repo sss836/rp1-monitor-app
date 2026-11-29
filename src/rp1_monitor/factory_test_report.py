@@ -1,15 +1,22 @@
 """A portable, offline report for one formal whole-robot sample."""
 
+import os
+import sqlite3
+import tempfile
 from collections import Counter
 from datetime import datetime
 from html import escape
 from pathlib import Path
-import os
-import sqlite3
-import tempfile
 from uuid import uuid4
 
-from .factory_store import BATTERY_SWAP_STAGES, STATUS_NAMES, _svg, _sync_directory, _verify_file, is_free_session
+from .factory_store import (
+    BATTERY_SWAP_STAGES,
+    STATUS_NAMES,
+    _svg,
+    _sync_directory,
+    _verify_file,
+    is_free_session,
+)
 from .factory_test_catalog import MOTION_CASE_CODES
 
 
