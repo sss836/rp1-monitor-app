@@ -1,9 +1,12 @@
 """Read-only snapshot of ongoing work before a manual software installation."""
 
+import logging
 from dataclasses import dataclass
 
 from .desktop import pending_desktop_workers
 from .factory_bridge import BridgeError, JsonHttpClient, base_url, private_file
+from .logging_setup import new_incident
+from .workbench_activity import legacy_desktop_is_open
 
 
 @dataclass(frozen=True)
@@ -14,6 +17,15 @@ class Blocker:
 
 def preflight(window):
     blockers = []
+    try:
+        presence = getattr(window, "workbench_presence", None)
+        if (presence and presence.peer_is_open()) or legacy_desktop_is_open():
+            blockers.append(Blocker("本机还有其他整机工作台，无法确认其保存或上传状态",
+                                    "请先在其他工作台完成操作并关闭窗口，再重新检查。"))
+    except OSError:
+        incident = new_incident()
+        logging.getLogger("rp1.desktop").exception("update.workbench_state_unavailable", extra={"incident": incident})
+        blockers.append(Blocker(f"无法读取本机其他工作台状态（诊断编号 {incident}）", "请核对本机进程可见性并重新检查。"))
     if getattr(getattr(window, "collector_dialog", None), "worker", None):
         blockers.append(Blocker("本机采集端管理任务未完成", "请等待管理操作完成并核对回执。"))
     joints = window.joint_inspection_panel
