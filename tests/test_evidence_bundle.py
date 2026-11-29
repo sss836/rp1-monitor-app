@@ -61,3 +61,18 @@ def test_symlinked_motor_receipt_rejected(tmp_path):
         destination.symlink_to(src)
         with pytest.raises((OSError, ValueError)):
             build_bundle(store, "TEST", **kwargs, out_dir=tmp_path / "bundles")
+
+
+def test_capture_digest_is_checked_before_packaging(tmp_path):
+    from test_dexhand import replay
+
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        store.set_model_dof("SYN", 28)
+        saved = store.save_dexhand("SYN", "fixture", "simulated", replay())
+        kwargs = exported(store, "SYN", tmp_path / "exports")
+        with store.db:
+            row = store.db.execute("SELECT * FROM dexhand_capture_hashes WHERE capture_id=?", (saved["id"],)).fetchone()
+            assert row["origin"] == "recorded"
+            store.db.execute("UPDATE dexhand_capture_hashes SET sha256=? WHERE capture_id=?", ("f"*64,saved["id"]))
+        with pytest.raises(ValueError, match="SHA256"):
+            build_bundle(store, "SYN", **kwargs, out_dir=tmp_path / "bundles")

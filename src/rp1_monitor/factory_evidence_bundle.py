@@ -113,9 +113,12 @@ def _details(store, sn, source, include_sqlite):
             raise ValueError("标定证据 SHA256 不符")
         entries.append(Entry.memory(f"calibration/{UUID(row['run_id'])}-{row['sequence']}.json",
                                     "calibration_check", _source(record.get("source_kind")), data))
-    for row in sql("SELECT * FROM dexhand_checks WHERE sn=?", (sn,)):
+    for row in sql("""SELECT h.*,d.sha256 FROM dexhand_checks h
+                      LEFT JOIN dexhand_capture_hashes d ON d.capture_id=h.id WHERE h.sn=?""", (sn,)):
+        if not row["sha256"]:
+            raise ValueError("灵巧手捕获摘要缺失")
         entries.append(Entry.memory(f"dexhand/{UUID(row['id'])}.json", "dexhand_capture",
-                                    _source(row["source_kind"]), row["capture"].encode()))
+                                    _source(row["source_kind"]), row["capture"].encode(), row["sha256"]))
     observations = {o["attachment_id"]: o for o in store.soc_observations(sn)}
     for row in sql("SELECT * FROM attachments WHERE sn=?", (sn,)):
         item = json.loads(row["payload"])
