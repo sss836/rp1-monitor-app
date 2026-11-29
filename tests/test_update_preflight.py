@@ -4,7 +4,8 @@ from unittest.mock import Mock
 from rp1_monitor.update_preflight import preflight
 
 
-def test_read_only_blockers_and_idle(monkeypatch):
+def test_read_only_blockers_and_idle(monkeypatch, tmp_path):
+    monkeypatch.setattr("rp1_monitor.workbench_activity.PROCFS", tmp_path)
     workers = []
     monkeypatch.setattr("rp1_monitor.update_preflight.pending_desktop_workers", lambda: workers)
     worker = Obj(isRunning=lambda: True)

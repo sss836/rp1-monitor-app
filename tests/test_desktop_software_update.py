@@ -8,6 +8,9 @@ from test_software_update import inert_package
 def test_update_controls_and_clipboard(ui, tmp_path, monkeypatch):  # noqa: F811
     window, _ = ui
     dialog = window.update_dialog
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    monkeypatch.setattr("rp1_monitor.workbench_activity.PROCFS", proc)
     _, data, release = inert_package(tmp_path)
     dialog.checked({"release": asdict(release), "checked_at": "测试时间", "staged": [],
                     "upload_allowed": False, "manifest_digest": "fixture"})
@@ -33,6 +36,9 @@ def test_second_workbench_process_blocks_copy_and_exit_restores_it(ui, tmp_path,
 
     window, _ = ui
     dialog = window.update_dialog
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    monkeypatch.setattr("rp1_monitor.workbench_activity.PROCFS", proc)
     _, data, release = inert_package(tmp_path)
     root = tmp_path / "cache"
     path = root / "releases" / release.release_id / "package.deb"
@@ -54,6 +60,7 @@ def test_second_workbench_process_blocks_copy_and_exit_restores_it(ui, tmp_path,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
             assert child.stdout.readline().strip() == "ready"
+            (proc / str(child.pid)).symlink_to(f"/proc/{child.pid}", target_is_directory=True)
             dialog.copy_command()
             assert not dialog.copy_button.isEnabled() and "其他工作台" in dialog.status.text()
             assert clipboard.text() == "保持原内容"

@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from .logging_setup import new_incident
 
+PROCFS = Path("/proc")
+
 
 class WorkbenchPresence:
     def __init__(self, station_directory):
@@ -57,7 +59,7 @@ def _desktop_command(args):
 
 
 def legacy_desktop_is_open():
-    for proc in Path("/proc").iterdir():
+    for proc in PROCFS.iterdir():
         if not proc.name.isdecimal() or int(proc.name) == os.getpid():
             continue
         try:
