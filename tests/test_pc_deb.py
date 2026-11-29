@@ -55,9 +55,15 @@ def test_package_tree_has_only_pc_source_bundled_wheels_docs_and_launchers(pc_so
         "build/duplicated.py", "src/rp1_monitor_pc.egg-info/PKG-INFO", "observer.log", "capture.sqlite",
     ):
         file_at(pc_source, name, "do not package this fixture")
+    file_at(pc_source, "MANIFEST.sha256", "stale release manifest")
     stage = builder.prepare_package(pc_source, wheelhouse, tmp_path / "package", builder.DEFAULT_VERSION)
     app = stage / "opt/rp1-monitor-app"
-    assert (app / "source/src/rp1_monitor/desktop_result_summary.py").is_file()
+    source = app / "source"
+    listing = dict(line.split("  ", 1)[::-1] for line in (source / "MANIFEST.sha256").read_text().splitlines())
+    assert listing["src/rp1_monitor/desktop_result_summary.py"] == hashlib.sha256(
+        (source / "src/rp1_monitor/desktop_result_summary.py").read_bytes()
+    ).hexdigest()
+    assert set(listing) == {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file()} - {"MANIFEST.sha256"}
     assert (app / "source/src/rp1_monitor/data/factory-report-rules.json").is_file()
     assert not (app / "source/src/rp1_robot").exists()
     assert not (app / "venv").exists()

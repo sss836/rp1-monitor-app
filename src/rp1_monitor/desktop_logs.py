@@ -41,6 +41,8 @@ DB_URL = re.compile(r"(?i)postgres(?:ql)?(?:\+\w+)?://[^\s\"']+")
 
 def export_bundle(destination, directories, summary, budget=50 * 1024**2):
     manifest = Path(__file__).resolve().parents[2] / "MANIFEST.sha256"
+    if not manifest.is_file():
+        manifest = Path("/opt/rp1-monitor-app/source/MANIFEST.sha256")
     info = {"version": __version__, "manifest_sha256": hashlib.sha256(manifest.read_bytes()).hexdigest()
             if manifest.is_file() else None, "uname": list(platform.uname()),
             "python": platform.python_version(), "status": summary}
