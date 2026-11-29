@@ -222,7 +222,8 @@ class LazyPlatformService:
         if self._service is None:
             from .platform_workspace import NativePlatformService
 
-            self._service = NativePlatformService(self.state_directory, factory_directory=self.factory_directory)
+            self._service = NativePlatformService(self.state_directory, factory_directory=self.factory_directory,
+                                                  accept_simulated_for_testing=os.environ.get("RP1_MFG_TEST_ACCEPT_SIMULATED") == "1")
         try:
             self._check_cancelled()
         except RuntimeError:
@@ -1325,7 +1326,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.connection_settings.save(**{prefix + "_url": self.platform_url_edit.text().strip(),
                                         prefix + "_ca_file": self.ca_edit.text().strip() or None,
                                         "workstation_type": station, "source_id": source})
-        self.factory_panel.store.workstation_type = station
+        self.workstation_type = self.factory_panel.store.workstation_type = station
         self._update_platform_actions()
         return True
 
@@ -1434,6 +1435,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
                                     current=observation(frame, online=online))
 
     def _logout_loaded(self, _value):
+        if self.workstation_type == "MFG":
+            self._unlocked = False
+            self.login_system.setCurrentIndex(self.login_system.findData("MFG"))
         self._identity_epoch += 1
         self._archives = []
         self._tasks = []
