@@ -349,7 +349,7 @@ class NativePlatformService:
             from .upload_ledger import UploadLedger
             if not (self.factory_directory / "upload-ledger.sqlite").is_file():
                 return {"refreshed": 0}
-            return {"refreshed": UploadLedger(self.factory_directory).refresh_reviews(self.client)}
+            return {"refreshed": UploadLedger(self.factory_directory).refresh_reviews(self.client, backfill=p.get("backfill") is True)}
         if action == "factory_submit":
             return self._factory_submit(p)
         if action == "factory_preview":

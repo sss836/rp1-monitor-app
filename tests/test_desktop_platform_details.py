@@ -193,3 +193,18 @@ def test_malformed_raw_fallback_has_bounded_column_and_row_allocation(app):
     assert widget.raw_table.columnCount() == 17
     assert widget.raw_table.rowCount() == 1000
     widget.close()
+
+
+def test_manufacturing_cells_preserve_the_validated_original_column_order(app):
+    archive = synthetic_archive()
+    archive.pop("columns")
+    for row in archive["rows"]:
+        row["cells"] = row.pop("values")
+        row["row_version"] = row.pop("version")
+    original = deepcopy(archive)
+    widget = FactoryArchiveView(archive)
+    assert not widget.schema_error
+    assert widget.rows[0]["fields"]["actual_result"] == "000001.2300"
+    assert widget.original_rows[0]["version"] == archive["rows"][0]["row_version"]
+    assert archive == original
+    widget.close()

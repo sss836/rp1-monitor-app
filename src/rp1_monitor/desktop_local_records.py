@@ -272,15 +272,15 @@ class LocalRecordsPage(QTabWidget):
 
     def refresh(self):
         self.refresh_local()
-        self.refresh_reviews()
+        self.refresh_reviews(backfill=True)
 
-    def refresh_reviews(self):
+    def refresh_reviews(self, *, backfill=False):
         win = self.window()
         if (
             getattr(win, "session", {}).get("authenticated")
             and getattr(win, "platform_worker", None) is None
         ):
-            win.request("local_reviews", {}, lambda _: QTimer.singleShot(0, self.refresh_local))
+            win.request("local_reviews", {"backfill": backfill}, lambda _: QTimer.singleShot(0, self.refresh_local))
         else:
             self.session_changed()
 

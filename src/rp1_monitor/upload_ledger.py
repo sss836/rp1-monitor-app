@@ -138,11 +138,13 @@ class UploadLedger:
             fields = {"last_error": last_error}
             if receipt:
                 review = receipt.get("review") or {}
+                reviewers = review.get("approvers") or []
+                comments = review.get("comments") or []
                 fields.update(
                     archive_id=str(UUID(receipt["id"])),
                     review_revision=receipt["revision"],
-                    reviewer=review.get("reviewer") or review.get("reviewer_name"),
-                    review_comment=review.get("comment") or review.get("reason"),
+                    reviewer="、".join(reviewers) or review.get("reviewer") or review.get("reviewer_name"),
+                    review_comment="；".join(comments) or review.get("comment") or review.get("reason"),
                 )
             if status in RECEIPT_STATES.values():
                 fields["review_state"] = status
@@ -172,15 +174,17 @@ class UploadLedger:
             if not updated.rowcount:
                 raise ValueError("上传台账记录不存在")
 
-    def refresh_reviews(self, client):
+    def refresh_reviews(self, client, *, backfill=False):
         if client is None or not client.session()["authenticated"]:
             return 0
         user = client.session()["user"]
         with private_db(self.path) as db:
             pending = db.execute(
-                """SELECT * FROM upload_ledger WHERE (status='pending_review' OR (status IN ('evidence_uploading','evidence_ready') AND review_state='pending_review'))
-                AND system=? AND platform_url=?""",
-                (user.get("system", "RD"), client.base_url),
+                """SELECT * FROM upload_ledger WHERE (status='pending_review' OR (status IN ('evidence_uploading','evidence_ready') AND review_state='pending_review')
+                OR (? AND COALESCE(reviewer,'')='' AND
+                (status IN ('approved','rejected') OR (status IN ('evidence_uploading','evidence_ready') AND review_state IN ('approved','rejected')))))
+                AND archive_id IS NOT NULL AND system=? AND platform_url=?""",
+                (backfill, user.get("system", "RD"), client.base_url),
             ).fetchall()
         changed = 0
         for row in pending:

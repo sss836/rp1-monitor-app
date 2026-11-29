@@ -49,7 +49,7 @@ def test_fake_submit_receipt_lock_review_supersede_and_destination(tmp_path):
     assert pending["SN-01"]["status"] == "pending_review"
     client.call = Mock(
         return_value=dict(
-            first, status="APPROVED", revision=2, review={"reviewer": "qa", "comment": "已核对"}
+            first, status="APPROVED", revision=2, review={"approvers": ["qa", "qa2"], "comments": ["已核对", "同意"]}
         )
     )
     url = client.base_url
@@ -58,7 +58,13 @@ def test_fake_submit_receipt_lock_review_supersede_and_destination(tmp_path):
     client.call.assert_not_called()
     client.base_url = url
     assert service.operation("local_reviews")["refreshed"] == 1
-    assert ledger.latest()[0]["SN-01"]["reviewer"] == "qa"
+    assert ledger.latest()[0]["SN-01"]["reviewer"] == "qa、qa2"
+    assert ledger.latest()[0]["SN-01"]["review_comment"] == "已核对；同意"
+    with private_db(ledger.path) as db:
+        db.execute("UPDATE upload_ledger SET reviewer=NULL,review_comment=NULL")
+    assert ledger.refresh_reviews(client) == 0
+    assert ledger.refresh_reviews(client, backfill=True) == 1
+    assert ledger.latest()[0]["SN-01"]["reviewer"] == "qa、qa2"
     client.call = Mock(return_value=plan)
     service.operation("factory_submit", dict(p, reason="复核后重提"))
     with private_db(ledger.path) as db:
@@ -71,7 +77,7 @@ def test_fake_submit_receipt_lock_review_supersede_and_destination(tmp_path):
             for r in db.execute(
                 "SELECT to_status FROM upload_ledger_events WHERE ledger_id=1 ORDER BY id"
             )
-        ] == ["queued", "uploading", "pending_review", "approved", "superseded"]
+        ] == ["queued", "uploading", "pending_review", "approved", "approved", "superseded"]
     service.close()
 
 

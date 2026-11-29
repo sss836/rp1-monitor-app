@@ -2157,7 +2157,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
         history.setReadOnly(True)
         history.setMaximumHeight(100)
         history.setAccessibleName("审批历史")
-        history.setPlainText(json.dumps(item.get("review_history", []), ensure_ascii=False, indent=2))
+        reviews = item.get("review_history")
+        if reviews is None:
+            reviews = [item["review"]] if item.get("review") else []
+        history.setPlainText(json.dumps(reviews, ensure_ascii=False, indent=2))
         history_box.body_layout.addWidget(history)
         layout.addWidget(history_box)
         if self.domain == "FACTORY":
