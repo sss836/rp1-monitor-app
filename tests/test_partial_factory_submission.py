@@ -8,7 +8,6 @@ import subprocess
 import tarfile
 from contextlib import closing
 from pathlib import Path
-from urllib.request import urlopen
 from uuid import uuid4
 
 import pytest
@@ -24,22 +23,17 @@ from rp1_monitor.upload_ledger import UploadLedger, private_db
 SN = "SYNTHETIC-SN"
 
 
-def test_partial_csv_trace_evidence_retry_after_retest(tmp_path, monkeypatch):
+def test_partial_csv_trace_evidence_retry_after_retest(tmp_path):
     app = fake_mfg_backend()
     app.state.accept_simulated = True
     app.state.plans[SN] = {"sn": SN, "in_plan": True, "model": "24轴", "work_order": {"order_no": "TEST"}}
     add_evidence_routes(app)
 
-    def browser(url):
-        with urlopen(url, timeout=5) as response:
-            return response.status == 200
-
-    monkeypatch.setattr("webbrowser.open", browser)
     with closing(FactoryStore(tmp_path / "factory")) as store, run_fake(app) as url:
         svc = NativePlatformService(tmp_path / "pc", factory_directory=store.directory, accept_simulated_for_testing=True)
         try:
             svc.operation("configure", {"url": url, "system": "MFG", "allow_http": True})
-            svc.operation("desktop_login", {"source_id": "SYNTHETIC-PC"})
+            svc.operation("login", {**app.state.account, "workstation": "SYNTHETIC-PC"})
             plan = svc.operation("sn_plan", {"sn": SN, "model": "24轴"})["plan"]
             svc.operation("sn_plan_confirm", {"sn": SN, "model": "24轴", "plan": plan})
             store.set_sn_domain(SN, "MFG", "fixture")

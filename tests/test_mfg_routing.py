@@ -1,5 +1,4 @@
 from pathlib import Path
-from urllib.request import urlopen
 
 import pytest
 from fakes.fake_mfg_backend import ARCHIVES, add_evidence_routes, fake_mfg_backend, run_fake
@@ -29,17 +28,12 @@ def test_freeze_retry_version_and_route(tmp_path, monkeypatch, drop_evidence_rep
 
     app.state.plans["SYNTHETIC-SN"] = {"in_plan": True, "sn": "SYNTHETIC-SN", "model": "24轴",
                                         "work_order": {"order_no": "SYNTHETIC-WO"}}
-    def open_browser(url):
-        with urlopen(url, timeout=3) as reply:
-            return reply.status == 200
-
-    monkeypatch.setattr("webbrowser.open", open_browser)
     store = FactoryStore(tmp_path / "factory")
     svc = NativePlatformService(tmp_path / "station-platform", factory_directory=store.directory)
     try:
         with run_fake(app) as url:
             svc.operation("configure", {"url": url, "allow_http": True, "system": "MFG"})
-            svc.operation("desktop_login", {"source_id": "SYNTHETIC-PC"})
+            svc.operation("login", {**app.state.account, "workstation": "SYNTHETIC-PC"})
             sample = "SYNTHETIC-SN"
             request = {"sn": sample, "model": "24轴"}
             plan = svc.operation("sn_plan", request)["plan"]

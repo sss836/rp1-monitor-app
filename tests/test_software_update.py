@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 import pytest
 from fakes.fake_mfg_backend import fake_mfg_backend, run_fake
 from starlette.responses import RedirectResponse, Response, StreamingResponse
-from test_platform_client_mfg import authenticate
 
 from rp1_monitor.factory_bridge import BridgeError
 from rp1_monitor.platform_client import PlatformSessionClient
@@ -52,7 +51,7 @@ def test_fake_update_check_and_stage(tmp_path):
 
     with run_fake(app) as url:
         session = PlatformSessionClient(url, allow_http=True, system="MFG")
-        authenticate(session)
+        session.login(**app.state.account)
         client = UpdateClient(session, tmp_path / "cache")
         assert client.check().release == release
         result.update(available=False, release=None, upload_allowed=False, min_supported_version="9.0")

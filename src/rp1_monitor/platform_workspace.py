@@ -79,10 +79,10 @@ class NativePlatformService:
         self.exporter = ResearchRecordingExporter(self.state_dir / "exports", max_export_bytes=max_export_bytes,
                                                   max_directory_bytes=max_export_directory_bytes, min_free_bytes=min_free_bytes)
         self.client = None
+        self._last_client_generation = 0
         self._lock = threading.Lock()
         self._event = None
         self._closed = False
-        self.login_flow = None
         self.update_check = None
         self.upload_refused = False
         self.update_progress = (0, 0)
@@ -126,8 +126,6 @@ class NativePlatformService:
         event = self._event
         if event is not None:
             event.set()
-        if self.login_flow is not None:
-            self.login_flow.cancel()
         if self.client is not None:
             self.client.cancel_current_request()
 
@@ -183,7 +181,7 @@ class NativePlatformService:
             if self.client:
                 self.client.cancel_event = self._event
             result = self._operation(action, payload)
-            if action in {"login", "desktop_login", "logout", "factory_submit", "retry", "sn_plan_confirm"}:
+            if action in {"login", "logout", "factory_submit", "retry", "sn_plan_confirm"}:
                 logging.getLogger("rp1.platform").info("platform." + action)
             return {**result, "session": self.session()}
         except BridgeError as exc:
@@ -214,35 +212,25 @@ class NativePlatformService:
                 raise NativePlatformError("logout_before_reconfigure")
             self.update_check = None
             self.upload_refused = False
-            self.client = PlatformSessionClient(p["url"], ca_file=p.get("ca_file") or None,
-                                                allow_http=p.get("allow_http", False), system=p.get("system", "RD"),
-                                                workstation_type=p.get("workstation_type"))
+            if self.client:
+                self.client.clear()
+                self._last_client_generation = self.client.generation
+                self.client = None
+            client = PlatformSessionClient(
+                p["url"], ca_file=p.get("ca_file") or None, allow_http=p.get("allow_http", False),
+                system=p.get("system", "RD"), workstation_type=p.get("workstation_type"),
+            )
+            client.generation = self._last_client_generation + 1
+            self.client = client
             self.client.cancel_event = self._event
             return {"url": self.client.base_url}
         if self.client is None:
             raise NativePlatformError("platform_not_configured")
-        if action == "desktop_login":
-            import webbrowser
-
-            from .feishu_desktop_login import DesktopLoginFlow
-
-            if self.client.system != "MFG":
-                raise NativePlatformError("invalid_login_response")
-            flow = DesktopLoginFlow(self.client.base_url, source_id(p["source_id"]))
-            self.login_flow = flow
-            try:
-                url = flow.start()
-                cancelled(self._event)
-                if not webbrowser.open(url):
-                    raise NativePlatformError("browser_unavailable")
-                code, verifier = flow.wait()
-                self.client.desktop_token_login(code, verifier)
-                return {}
-            finally:
-                flow.cancel()
-                self.login_flow = None
         if action == "login":
-            self.client.login(p["username"], p["password"])
+            if self.client.system == "MFG":
+                self.client.login(p["username"], p["password"], workstation=p.get("workstation"))
+            else:
+                self.client.login(p["username"], p["password"])
             return {}
         if action == "profile":
             self.client.current_me()
