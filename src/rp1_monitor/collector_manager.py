@@ -152,8 +152,14 @@ class CollectorManager:
                     raise ValueError("SSH操作超时，机器人最终状态未知；请刷新状态后再操作")
                 time.sleep(0.02)
             code = channel.recv_exit_status()
+            import logging
+
+            from .logging_setup import scrub
+
+            detail = scrub(raw_err.decode("utf-8", errors="replace")).strip()[-1600:]
+            if detail:
+                logging.getLogger("rp1.collector").warning("collector.remote_stderr", extra={"detail": detail})
             if code:
-                detail = raw_err.decode("utf-8", errors="replace").strip()[-1600:]
                 raise ValueError("采集端操作未完成：" + (detail or f"远程退出码{code}"))
             try:
                 result = json.loads(raw_out)
@@ -185,10 +191,13 @@ class CollectorManager:
                 raise ValueError("当前上位机缺少采集端离线安装包，请选择collector-bundle.zip")
             if not robot_id.strip():
                 raise ValueError("安装或更新前请填写机器人编号")
-        self._connect()
-        if bundle is not None:
-            request.update(self._upload(bundle, robot_id))
-        return self._request(request)
+        from .logging_setup import registry
+
+        with registry.using(self.password):
+            self._connect()
+            if bundle is not None:
+                request.update(self._upload(bundle, robot_id))
+            return self._request(request)
 
     def close(self):
         if self.transport is not None:

@@ -20,6 +20,9 @@ PC_COMMANDS = {
 
 
 def main():
+    from .logging_setup import cli_log_dir, configure
+
+    configure("cli", cli_log_dir())
     run_cli(allowed_commands=PC_COMMANDS)
 
 

@@ -198,10 +198,10 @@ def platform_state_path(station_directory):
 class LazyPlatformService:
     """Platform persistence/client creation belongs to explicit background work."""
 
-    def __init__(self, state_directory):
+    def __init__(self, state_directory, factory_directory=None):
+        self.factory_directory = factory_directory
         self.state_directory = state_directory
         self._service = None
-        self.factory_store = None
         self._cancelled = Event()
         self._closed = False
 
@@ -222,8 +222,7 @@ class LazyPlatformService:
         if self._service is None:
             from .platform_workspace import NativePlatformService
 
-            self._service = NativePlatformService(self.state_directory)
-            self._service.factory_store = self.factory_store
+            self._service = NativePlatformService(self.state_directory, factory_directory=self.factory_directory)
         try:
             self._check_cancelled()
         except RuntimeError:
@@ -448,12 +447,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
         state = platform_state_directory or self.factory_panel.store.directory.parent / "station-platform"
         self.connection_settings = PlatformSettings(state)
         self._unlocked = False
-        self._opening_plan = None
         self.factory_panel.plan_check = self._open_planned_sn
         if platform_service is None:
-            platform_service = LazyPlatformService(state)
-            platform_service.factory_store = self.factory_panel.store
+            platform_service = LazyPlatformService(state, factory_directory=self.factory_panel.store.directory)
         self.platform_service = platform_service
+        self.workstation_type = self.connection_settings.values["workstation_type"]
+        self.factory_panel.store.workstation_type = self.workstation_type
         self.display_publisher = DisplayPublisher()
         self.display_timer = QTimer(self)
         self.display_timer.setInterval(INTERVAL_MS)
@@ -1079,6 +1078,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
             if not self.research_tester.text().strip():
                 self.research_tester.setText(user.get("display_name") or user.get("username") or "")
         self._update_platform_actions()
+        if hasattr(self.factory_panel, "local_records"):
+            self.factory_panel.local_records.session_changed()
 
     def _update_platform_actions(self):
         if not self.platform_ready:

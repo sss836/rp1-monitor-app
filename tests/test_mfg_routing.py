@@ -27,8 +27,7 @@ def test_freeze_retry_version_and_route(tmp_path, monkeypatch):
 
     monkeypatch.setattr("webbrowser.open", open_browser)
     store = FactoryStore(tmp_path / "factory")
-    svc = NativePlatformService(tmp_path / "station-platform")
-    svc.factory_store = store
+    svc = NativePlatformService(tmp_path / "station-platform", factory_directory=store.directory)
     try:
         with run_fake(app) as url:
             svc.operation("configure", {"url": url, "allow_http": True, "system": "MFG"})
