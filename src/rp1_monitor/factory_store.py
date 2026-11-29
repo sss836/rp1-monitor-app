@@ -601,6 +601,8 @@ class FactoryStore:
                 id TEXT PRIMARY KEY, sn TEXT NOT NULL, robot_id TEXT NOT NULL,
                 source_kind TEXT NOT NULL, side TEXT NOT NULL, summary TEXT NOT NULL, capture TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS dexhand_sn ON dexhand_checks(sn);
+            CREATE TABLE IF NOT EXISTS dexhand_capture_hashes (
+                capture_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, origin TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS estop_pairing_checks (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT, sn TEXT NOT NULL,
                 observed_at TEXT NOT NULL, payload TEXT NOT NULL);
@@ -615,6 +617,13 @@ class FactoryStore:
             CREATE TRIGGER IF NOT EXISTS soc_observations_no_delete BEFORE DELETE ON soc_observations
                 BEGIN SELECT RAISE(ABORT, 'SOC observations are append-only'); END;
         """)
+        with self.db:
+            pending = self.db.execute("""SELECT h.id,h.capture FROM dexhand_checks h
+                LEFT JOIN dexhand_capture_hashes d ON d.capture_id=h.id WHERE d.capture_id IS NULL""")
+            for capture in pending:
+                self.db.execute("INSERT OR IGNORE INTO dexhand_capture_hashes VALUES(?,?,'existing_at_upgrade')",
+                                (capture["id"], hashlib.sha256(capture["capture"].encode()).hexdigest()))
+
         from .factory_result_summary import initialize
 
         initialize(self)
@@ -865,8 +874,11 @@ class FactoryStore:
             if self.model_dof(sn) != 28:
                 raise ValueError("灵巧手项目仅适用于28轴")
             self._check_identity(sn, robot_id, source_kind)
+            raw = _json(capture)
             self.db.execute("INSERT INTO dexhand_checks VALUES(?,?,?,?,?,?,?)",
-                            (identifier, sn, robot_id, source_kind, capture["side"], _json(summary), _json(capture)))
+                            (identifier, sn, robot_id, source_kind, capture["side"], _json(summary), raw))
+            self.db.execute("INSERT INTO dexhand_capture_hashes VALUES(?,?,'recorded')",
+                            (identifier, hashlib.sha256(raw.encode()).hexdigest()))
         return summary
 
     @staticmethod

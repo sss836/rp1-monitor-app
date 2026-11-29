@@ -180,7 +180,7 @@ class LocalRecordIndex:
             row = uploads.get(s.sn)
             if row:
                 s.upload_state = row["status"]
-                s.review_state = (
+                s.review_state = row.get("review_state") or (
                     row["status"]
                     if row["status"] in {"approved", "rejected", "pending_review"}
                     else ""

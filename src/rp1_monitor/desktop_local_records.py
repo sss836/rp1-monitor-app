@@ -32,6 +32,8 @@ from .logging_setup import new_incident
 from .upload_ledger import UploadLedger
 
 STATES = {
+    "evidence_uploading": "证据未上传完成，可重试",
+    "evidence_ready": "证据已上传",
     "unsubmitted": "未上传",
     "queued": "排队中",
     "uploading": "上传中",
@@ -194,6 +196,7 @@ class LocalRecordsPage(QTabWidget):
             ("核实并上传", self.submit_one),
             ("重新提交", self.submit_one),
             ("批量核实上传", self.batch),
+            ("重试证据上传", self.retry_evidence),
             ("在平台中打开", self.open_platform),
             ("修改测试性质", self.set_domain),
         ):
@@ -345,6 +348,13 @@ class LocalRecordsPage(QTabWidget):
         if len(selected) == 1:
             return selected[0]
         self.status.setText("请先选择一条 SN 记录")
+
+    def retry_evidence(self):
+        if row := self.single():
+            def finished(value):
+                self.status.setText(value.get("message") or "证据已上传")
+                QTimer.singleShot(0, self.refresh_local)
+            self.window().request("retry_evidence", {"sn": row.sn}, finished)
 
     def open_result(self):
         if r := self.single():

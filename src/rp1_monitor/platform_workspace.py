@@ -9,7 +9,6 @@ import os
 import sqlite3
 import stat
 import threading
-import time
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,7 +39,6 @@ CONTEXT_KEYS = {"campaign_id", "cycle_id", "segment_id", "asset_id", "configurat
 VERIFY_KEYS = {"tester", "station_id", "verdict", "notes", "declared_started_at", "declared_ended_at", "declared_active_seconds", "declared_completed_cycles", "declared_exception_count", "discrepancy_reason"}
 CHUNK_BYTES = 4 * 1024**2
 MAX_PENDING_BYTES = 64 * 1024**3
-READY_WAIT_SECONDS = 45
 
 
 def uid(value):
@@ -279,7 +277,7 @@ class NativePlatformService:
             def progress(done, total):
                 self.update_progress = done, total
             return asdict(client.stage(release, progress, self._event))
-        if action in {"research_submit", "factory_submit", "retry"} and (
+        if action in {"research_submit", "factory_submit", "retry", "retry_evidence"} and (
                 self.upload_refused or (self.update_check and not self.update_check.upload_allowed)):
             error = NativePlatformError("upload_version_too_old", 426)
             if self.update_check and self.update_check.min_supported_version:
@@ -332,6 +330,21 @@ class NativePlatformService:
             archive = self.client.call("POST", f"/api/v1/factory/robot-result-archives/{archive_id}/review",
                                        payload=review, key="native-review-" + fingerprint)
             return {"archive": archive}
+        if action == "retry_evidence":
+            from .factory_evidence_upload import submit_evidence
+            from .local_records import domain_guard
+            from .upload_ledger import UploadLedger
+
+            self._require("can_submit_factory")
+            if self.session().get("system") != "MFG":
+                raise NativePlatformError("factory_mfg_only")
+            with closing(self._records_store()) as store, domain_guard(store, p["sn"]):
+                ledger = UploadLedger(store.directory)
+                latest, _ = ledger.latest()
+                row = latest.get(p["sn"])
+                if not row:
+                    raise NativePlatformError("task_owner_or_destination_mismatch")
+                return submit_evidence(self, store, ledger, row["task_key"], resume=True)
         if action == "local_reviews":
             from .upload_ledger import UploadLedger
             if not (self.factory_directory / "upload-ledger.sqlite").is_file():
@@ -404,7 +417,9 @@ class NativePlatformService:
                                  "owner_id": owner, "filename": metadata["filename"], "sha256": metadata["sha256"],
                                  "archive_id": receipt.get("id") if receipt else None,
                                  "trace_status": ("sent" if receipt else "pending") if digest else "none",
-                                 "trace_sha256": digest}, "receipt": receipt}
+                                 "trace_sha256": digest}, "receipt": receipt,
+                        **{k: v for r in receipts if r["task_key"] == key for k, v in r.items()
+                           if k in {"evidence_status", "evidence_sha256", "message", "incident"}}}
 
     def _records_store(self):
         from .factory_store import FactoryStore
@@ -437,8 +452,15 @@ class NativePlatformService:
         return system
 
     def _drain_local(self, store, ledger, box, key, system, sn, owner):
-        from .upload_ledger import RECEIPT_STATES
+        from .upload_ledger import RECEIPT_STATES, private_db
 
+        # A queued CSV can be retried under newer software. Preserve the producer
+        # version before the acknowledged trace payload is released by the outbox.
+        frozen = box.db.execute("SELECT json_extract(CAST(trace_payload AS TEXT),'$.software_version') FROM tasks WHERE task_key=?",
+                                (key,)).fetchone()
+        if frozen and isinstance(frozen[0], str):
+            with private_db(ledger.path) as db:
+                db.execute("INSERT OR IGNORE INTO evidence_trace_versions VALUES(?,?)", (key, frozen[0]))
         ledger.update(key, "uploading")
         def accept(receipt):
             store.lock_sn_domain(sn, system, owner)
@@ -453,6 +475,11 @@ class NativePlatformService:
                 store.lock_sn_domain(sn, system, owner)
             ledger.update(key, "failed", last_error=exc.code, receipt=receipt)
             raise
+        if system == "MFG" and receipts:
+            from .factory_evidence_upload import submit_evidence
+
+            for ack in receipts:
+                ack.update(submit_evidence(self, store, ledger, key))
         return receipts
 
     def _retry_factory(self, box, key):
@@ -638,38 +665,21 @@ class NativePlatformService:
                 self._update(task_id, archive_id=archive_id, metadata=canonical(meta))
             self._check_archive(detail, meta, owner)
             if detail.get("submission_status") not in {"PENDING", "APPROVED"}:
-                with path.open("rb") as file:
-                    offset = int(detail["received_bytes"])
-                    if not 0 <= offset <= meta["size_bytes"]:
-                        raise NativePlatformError("invalid_archive_offset")
-                    file.seek(offset)
-                    while offset < meta["size_bytes"]:
-                        self._require("can_submit_research")
-                        chunk = file.read(min(CHUNK_BYTES, meta["size_bytes"] - offset))
-                        if not chunk:
-                            raise NativePlatformError("export_evidence_changed")
-                        detail = self.client.call("PUT", f"/api/v1/archives/{archive_id}/content?offset={offset}", body=chunk, key=f"{task_id}:chunk:{offset}")
-                        self._check_archive(detail, meta, owner)
-                        expected = offset + len(chunk)
-                        if detail.get("received_bytes") != expected:
-                            raise NativePlatformError("invalid_archive_offset")
-                        offset = expected
-                        self._update(task_id, status="uploading", last_error="")
-                if detail.get("upload_state") != "COMPLETE":
-                    detail = self.client.call("POST", f"/api/v1/archives/{archive_id}/complete", payload={}, key=task_id + ":complete")
-                    self._check_archive(detail, meta, owner)
-                self._update(task_id, status="validating", last_error="")
-                until = time.monotonic() + READY_WAIT_SECONDS
-                while detail.get("processing_state") != "READY":
+                from .chunked_upload import ChunkedUploader
+
+                def validate(value):
                     self._require("can_submit_research")
-                    if detail.get("processing_state") == "FAILED":
-                        raise NativePlatformError("archive_processing_failed")
-                    if time.monotonic() >= until:
-                        return {"task": {**self._task(row), "archive_id": archive_id, "status": "validating"}, "archive": detail}
-                    if self._event.wait(0.5):
-                        raise NativePlatformError("cancelled")
-                    detail = self.client.call("GET", f"/api/v1/archives/{archive_id}")
-                    self._check_archive(detail, meta, owner)
+                    self._check_archive(value, meta, owner)
+
+                uploader = ChunkedUploader(self.client, chunk_bytes=CHUNK_BYTES)
+                detail = uploader.transfer(
+                    f"/api/v1/archives/{archive_id}", detail, path, meta["sha256"], task_id, self._event,
+                    processing_key="processing_state", validate=validate,
+                    progress_cb=lambda *_: self._update(task_id, status="uploading", last_error=""),
+                    on_validating=lambda: self._update(task_id, status="validating", last_error=""),
+                )
+                if detail.get("processing_state") != "READY":
+                    return {"task": {**self._task(row), "archive_id": archive_id, "status": "validating"}, "archive": detail}
                 frozen = meta.get("intake")
                 if not (frozen and int(detail.get("submission_revision") or 0) > frozen["expected_submission_revision"]):
                     if frozen is None:

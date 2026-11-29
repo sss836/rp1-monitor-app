@@ -98,3 +98,32 @@ def test_simulated_marker_is_refused_even_if_label_changed(tmp_path):
             ),
         )
     client.upload_result.assert_not_called()
+
+
+def test_historical_ledger_migration_and_superseded_evidence(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "upload-ledger.sqlite"
+    with private_db(path) as db:
+        db.executescript("""
+            CREATE TABLE upload_ledger(id INTEGER PRIMARY KEY,sn TEXT,system TEXT,platform_url TEXT,account_id TEXT,
+                account_name TEXT,source_id TEXT,csv_sha256 TEXT,trace_sha256 TEXT,evidence_sha256 TEXT,task_key TEXT,
+                archive_id TEXT,status TEXT CHECK(status IN ('queued','pending_review','superseded')),
+                review_revision INTEGER,reviewer TEXT,review_comment TEXT,submitted_at TEXT,updated_at TEXT,last_error TEXT);
+            CREATE TRIGGER ledger_no_delete BEFORE DELETE ON upload_ledger
+                BEGIN SELECT RAISE(ABORT,'retain submission history'); END;
+            INSERT INTO upload_ledger(id,sn,system,platform_url,account_id,account_name,source_id,csv_sha256,
+                task_key,status,submitted_at,updated_at)
+                VALUES(7,'fixture','MFG','url','user','name','pc','sha','old-key','pending_review','one','two');
+        """)
+    ledger = UploadLedger(tmp_path)
+    assert ledger.latest()[0]["fixture"]["review_state"] == "pending_review"
+    with private_db(path) as db:
+        db.execute("""INSERT INTO evidence_tasks(task_key,bundle_sha256,bundle_bytes,manifest_sha256,path,status)
+                      VALUES('old-key','digest',8,'manifest','/fixture','uploading')""")
+    ledger.enqueue("fixture", "MFG", "url", {"id": "user"}, {"source_id": "pc", "sha256": "next"}, "new-key")
+    with private_db(path) as db:
+        assert db.execute("SELECT status FROM evidence_tasks WHERE task_key='old-key'").fetchone()[0] == "superseded"
+        assert db.execute("SELECT status FROM upload_ledger_u2 WHERE id=7").fetchone()[0] == "pending_review"
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("DELETE FROM upload_ledger WHERE id=7")
