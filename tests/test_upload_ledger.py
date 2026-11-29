@@ -78,6 +78,11 @@ def test_fake_submit_receipt_lock_review_supersede_and_destination(tmp_path):
                 "SELECT to_status FROM upload_ledger_events WHERE ledger_id=1 ORDER BY id"
             )
         ] == ["queued", "uploading", "pending_review", "approved", "approved", "superseded"]
+    latest, _ = ledger.latest()
+    new = latest["SN-01"]
+    client.call = Mock(return_value={"id": new["archive_id"], "sha256": new["csv_sha256"], "revision": 3, "status": "SUPERSEDED"})
+    assert ledger.refresh_reviews(client) == 1
+    assert ledger.latest()[0]["SN-01"]["status"] == "superseded"
     service.close()
 
 

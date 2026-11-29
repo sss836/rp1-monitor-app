@@ -9,7 +9,16 @@ from uuid import UUID
 
 from .factory_traceability import now
 
-RECEIPT_STATES = {"PENDING": "pending_review", "APPROVED": "approved", "REJECTED": "rejected"}
+RECEIPT_STATES = {"PENDING": "pending_review", "APPROVED": "approved", "REJECTED": "rejected",
+                  "SUPERSEDED": "superseded"}
+
+
+def review_text(value, separator):
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return separator.join(part for part in value if isinstance(part, str) and part)
+    return ""
 
 
 @contextmanager
@@ -138,17 +147,19 @@ class UploadLedger:
             fields = {"last_error": last_error}
             if receipt:
                 review = receipt.get("review") or {}
-                reviewers = review.get("approvers") or []
-                comments = review.get("comments") or []
+                reviewers = review_text(review.get("approvers"), "、")
+                comments = review_text(review.get("comments"), "；")
                 fields.update(
                     archive_id=str(UUID(receipt["id"])),
                     review_revision=receipt["revision"],
-                    reviewer="、".join(reviewers) or review.get("reviewer") or review.get("reviewer_name"),
-                    review_comment="；".join(comments) or review.get("comment") or review.get("reason"),
+                    reviewer=reviewers or review.get("reviewer") or review.get("reviewer_name"),
+                    review_comment=comments or review.get("comment") or review.get("reason"),
                 )
             if status in RECEIPT_STATES.values():
                 fields["review_state"] = status
-                if row["status"] in {"evidence_uploading", "evidence_ready"}:
+                if status == "superseded":
+                    db.execute("UPDATE evidence_tasks SET status='superseded' WHERE task_key=?", (key,))
+                elif row["status"] in {"evidence_uploading", "evidence_ready"}:
                     status = row["status"]
                     fields["last_error"] = row["last_error"]
             if row["status"] != status or any(row[k] != v for k, v in fields.items()):
