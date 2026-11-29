@@ -128,7 +128,7 @@ def _local_report_only(url):
     raise ValueError("整机报告仅使用内嵌数据")
 
 
-def export_test_report(store, sn, output_dir, *, file_format="html"):
+def export_test_report(store, sn, output_dir, *, file_format="html", generated=None):
     if file_format not in ("html", "pdf"):
         raise ValueError("报告格式须为 HTML 或 PDF")
     sn = store.validate_sn(sn)
@@ -142,7 +142,7 @@ def export_test_report(store, sn, output_dir, *, file_format="html"):
         segments = store.list_segments(sn)
         history = _result_history(store.db, sn)
         identity = store.sn_identity(sn) or {}
-    generated = datetime.now().astimezone()
+    generated = generated or datetime.now().astimezone()
     projects = [r for r in rows if r["level"] == "项目"]
     totals = Counter(r["verdict"] for r in projects)
     simulated = (identity.get("source_kind") == "simulated" or

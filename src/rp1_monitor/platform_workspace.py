@@ -8,7 +8,6 @@ import os
 import sqlite3
 import stat
 import threading
-import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,7 +38,6 @@ CONTEXT_KEYS = {"campaign_id", "cycle_id", "segment_id", "asset_id", "configurat
 VERIFY_KEYS = {"tester", "station_id", "verdict", "notes", "declared_started_at", "declared_ended_at", "declared_active_seconds", "declared_completed_cycles", "declared_exception_count", "discrepancy_reason"}
 CHUNK_BYTES = 4 * 1024**2
 MAX_PENDING_BYTES = 64 * 1024**3
-READY_WAIT_SECONDS = 45
 
 
 def uid(value):
@@ -534,38 +532,21 @@ class NativePlatformService:
                 self._update(task_id, archive_id=archive_id, metadata=canonical(meta))
             self._check_archive(detail, meta, owner)
             if detail.get("submission_status") not in {"PENDING", "APPROVED"}:
-                with path.open("rb") as file:
-                    offset = int(detail["received_bytes"])
-                    if not 0 <= offset <= meta["size_bytes"]:
-                        raise NativePlatformError("invalid_archive_offset")
-                    file.seek(offset)
-                    while offset < meta["size_bytes"]:
-                        self._require("can_submit_research")
-                        chunk = file.read(min(CHUNK_BYTES, meta["size_bytes"] - offset))
-                        if not chunk:
-                            raise NativePlatformError("export_evidence_changed")
-                        detail = self.client.call("PUT", f"/api/v1/archives/{archive_id}/content?offset={offset}", body=chunk, key=f"{task_id}:chunk:{offset}")
-                        self._check_archive(detail, meta, owner)
-                        expected = offset + len(chunk)
-                        if detail.get("received_bytes") != expected:
-                            raise NativePlatformError("invalid_archive_offset")
-                        offset = expected
-                        self._update(task_id, status="uploading", last_error="")
-                if detail.get("upload_state") != "COMPLETE":
-                    detail = self.client.call("POST", f"/api/v1/archives/{archive_id}/complete", payload={}, key=task_id + ":complete")
-                    self._check_archive(detail, meta, owner)
-                self._update(task_id, status="validating", last_error="")
-                until = time.monotonic() + READY_WAIT_SECONDS
-                while detail.get("processing_state") != "READY":
+                from .chunked_upload import ChunkedUploader
+
+                def validate(value):
                     self._require("can_submit_research")
-                    if detail.get("processing_state") == "FAILED":
-                        raise NativePlatformError("archive_processing_failed")
-                    if time.monotonic() >= until:
-                        return {"task": {**self._task(row), "archive_id": archive_id, "status": "validating"}, "archive": detail}
-                    if self._event.wait(0.5):
-                        raise NativePlatformError("cancelled")
-                    detail = self.client.call("GET", f"/api/v1/archives/{archive_id}")
-                    self._check_archive(detail, meta, owner)
+                    self._check_archive(value, meta, owner)
+
+                uploader = ChunkedUploader(self.client, chunk_bytes=CHUNK_BYTES)
+                detail = uploader.transfer(
+                    f"/api/v1/archives/{archive_id}", detail, path, meta["sha256"], task_id, self._event,
+                    processing_key="processing_state", validate=validate,
+                    progress_cb=lambda *_: self._update(task_id, status="uploading", last_error=""),
+                    on_validating=lambda: self._update(task_id, status="validating", last_error=""),
+                )
+                if detail.get("processing_state") != "READY":
+                    return {"task": {**self._task(row), "archive_id": archive_id, "status": "validating"}, "archive": detail}
                 frozen = meta.get("intake")
                 if not (frozen and int(detail.get("submission_revision") or 0) > frozen["expected_submission_revision"]):
                     if frozen is None:
