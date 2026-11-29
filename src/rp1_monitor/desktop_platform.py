@@ -2258,6 +2258,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
     def open_robot_window(self):
         from pydantic import TypeAdapter, ValidationError
+
         from .models import RobotId
 
         args = getattr(self, "_desktop_args", None)
