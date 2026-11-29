@@ -4,7 +4,8 @@ from unittest.mock import Mock
 from rp1_monitor.update_preflight import preflight
 
 
-def test_read_only_blockers_and_idle(monkeypatch):
+def test_read_only_blockers_and_idle(monkeypatch, tmp_path):
+    monkeypatch.setattr("rp1_monitor.workbench_activity.PROCFS", tmp_path)
     workers = []
     monkeypatch.setattr("rp1_monitor.update_preflight.pending_desktop_workers", lambda: workers)
     worker = Obj(isRunning=lambda: True)
@@ -50,3 +51,29 @@ def test_station_busy_endpoint_reads_maintenance_lock(tmp_path):
             lock.acquire()
         assert client.get(path, headers=headers).json() == {"connections": [{"robot_id": "fixture", "busy": busy}]}
         assert lock.locked() == busy
+
+
+def test_embedded_peer_crash_releases_workbench_marker(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from contextlib import closing
+    from pathlib import Path
+
+    from rp1_monitor.workbench_activity import WorkbenchPresence
+
+    station = tmp_path / "platform"
+    code = ("import sys; from rp1_monitor.workbench_activity import WorkbenchPresence; "
+            "peer=WorkbenchPresence(sys.argv[1]); print('ready',flush=True); sys.stdin.readline()")
+    src = Path(__file__).resolve().parents[1] / "src"
+    with closing(WorkbenchPresence(station)) as local:
+        assert not local.peer_is_open()
+        with subprocess.Popen([sys.executable, "-c", code, str(station)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env={**os.environ,"PYTHONPATH":str(src)}, text=True) as child:
+            try:
+                assert child.stdout.readline().strip() == "ready"
+                assert local.peer_is_open()
+            finally:
+                child.kill()
+                child.wait(timeout=5)
+        assert not local.peer_is_open()
