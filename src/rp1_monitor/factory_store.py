@@ -535,7 +535,8 @@ class FactoryStore:
 
     validate_sn = staticmethod(_sn)
 
-    def __init__(self, directory, *, free_test=False):
+    def __init__(self, directory, *, free_test=False, workstation_type="MFG"):
+        self.workstation_type = workstation_type
         self.free_test = free_test
         self.directory = Path(directory).expanduser().resolve()
         if free_test:
@@ -590,12 +591,18 @@ class FactoryStore:
             CREATE TABLE IF NOT EXISTS calibration_confirmations (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT, sn TEXT NOT NULL,
                 observed_at TEXT NOT NULL, completed INTEGER NOT NULL CHECK(completed IN (0,1)));
+            CREATE TABLE IF NOT EXISTS sn_plan_snapshot (
+            sn TEXT, platform_url TEXT, work_order_no TEXT, model TEXT NOT NULL,
+            checked_at TEXT NOT NULL, checked_by TEXT NOT NULL, exception INTEGER NOT NULL,
+            PRIMARY KEY(sn,platform_url));
             CREATE TABLE IF NOT EXISTS sn_models (
                 sn TEXT PRIMARY KEY, dof INTEGER NOT NULL CHECK(dof IN (24,28)));
             CREATE TABLE IF NOT EXISTS dexhand_checks (
                 id TEXT PRIMARY KEY, sn TEXT NOT NULL, robot_id TEXT NOT NULL,
                 source_kind TEXT NOT NULL, side TEXT NOT NULL, summary TEXT NOT NULL, capture TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS dexhand_sn ON dexhand_checks(sn);
+            CREATE TABLE IF NOT EXISTS dexhand_capture_hashes (
+                capture_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, origin TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS estop_pairing_checks (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT, sn TEXT NOT NULL,
                 observed_at TEXT NOT NULL, payload TEXT NOT NULL);
@@ -610,9 +617,63 @@ class FactoryStore:
             CREATE TRIGGER IF NOT EXISTS soc_observations_no_delete BEFORE DELETE ON soc_observations
                 BEGIN SELECT RAISE(ABORT, 'SOC observations are append-only'); END;
         """)
+        with self.db:
+            pending = self.db.execute("""SELECT h.id,h.capture FROM dexhand_checks h
+                LEFT JOIN dexhand_capture_hashes d ON d.capture_id=h.id WHERE d.capture_id IS NULL""")
+            for capture in pending:
+                self.db.execute("INSERT OR IGNORE INTO dexhand_capture_hashes VALUES(?,?,'existing_at_upgrade')",
+                                (capture["id"], hashlib.sha256(capture["capture"].encode()).hexdigest()))
+
         from .factory_result_summary import initialize
 
         initialize(self)
+        from .local_records import initialize_index
+
+        initialize_index(self)
+
+    def sn_domain(self, sn):
+        from .factory_traceability import now
+
+        sn = _sn(sn)
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM sn_domain WHERE sn=?", (sn,)).fetchone()
+            if row is None:
+                at = now()
+                added = self.db.execute("INSERT OR IGNORE INTO sn_domain VALUES(?,?,0,?,?)",
+                                        (sn,self.workstation_type,at,"workstation"))
+                if added.rowcount:
+                    self.db.execute("INSERT INTO sn_domain_history(sn,at,actor,system,locked) VALUES(?,?,?, ?,0)",
+                                    (sn,at,"workstation",self.workstation_type))
+                row = self.db.execute("SELECT * FROM sn_domain WHERE sn=?", (sn,)).fetchone()
+            return dict(row)
+
+    def _change_sn_domain(self, sn, system, actor, *, lock):
+        from .factory_traceability import now
+
+        sn = _sn(sn)
+        if system not in {"MFG","RD"} or not isinstance(actor,str) or not actor.strip():
+            raise ValueError("请核对测试性质和操作人")
+        self.sn_domain(sn)
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute("SELECT * FROM sn_domain WHERE sn=?", (sn,)).fetchone()
+            if row["system"] != system and (row["locked"] or lock):
+                raise ValueError("该 SN 的测试性质已锁定或与回执不一致")
+            if row["system"] != system or lock and not row["locked"]:
+                at = now()
+                self.db.execute("UPDATE sn_domain SET system=?,locked=?,set_at=?,set_by=? WHERE sn=?",
+                                (system,int(lock),at,actor,sn))
+                self.db.execute("INSERT INTO sn_domain_history(sn,at,actor,previous,system,locked) VALUES(?,?,?,?,?,?)",
+                                (sn,at,actor,row["system"],system,int(lock)))
+
+    def set_sn_domain(self, sn, system, actor):
+        from .local_records import domain_guard
+
+        with domain_guard(self,_sn(sn)):
+            self._change_sn_domain(sn,system,actor,lock=False)
+
+    def lock_sn_domain(self, sn, system, actor):
+        self._change_sn_domain(sn,system,actor,lock=True)
 
     def report_rows(self, sn):
         from .factory_result_summary import report_rows
@@ -813,8 +874,11 @@ class FactoryStore:
             if self.model_dof(sn) != 28:
                 raise ValueError("灵巧手项目仅适用于28轴")
             self._check_identity(sn, robot_id, source_kind)
+            raw = _json(capture)
             self.db.execute("INSERT INTO dexhand_checks VALUES(?,?,?,?,?,?,?)",
-                            (identifier, sn, robot_id, source_kind, capture["side"], _json(summary), _json(capture)))
+                            (identifier, sn, robot_id, source_kind, capture["side"], _json(summary), raw))
+            self.db.execute("INSERT INTO dexhand_capture_hashes VALUES(?,?,'recorded')",
+                            (identifier, hashlib.sha256(raw.encode()).hexdigest()))
         return summary
 
     @staticmethod

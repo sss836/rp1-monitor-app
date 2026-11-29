@@ -3,6 +3,7 @@
 import fcntl
 import hmac
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -26,9 +27,17 @@ from sqlalchemy import select
 
 from .backend import BackendSettings, create_app
 from .cli import private_write
+from .logging_setup import add_database_secret, configure, new_incident, registry, scrub
 from .models import DeviceRegistration, PreviewFrame, RobotId
 from .relay import RelaySettings, create_relay_app, read_json
-from .ssh_transport import HostKeyRequired, SshTunnel, check_host_key, fingerprint, parse_ssh_target, station_host_file
+from .ssh_transport import (
+    HostKeyRequired,
+    SshTunnel,
+    check_host_key,
+    fingerprint,
+    parse_ssh_target,
+    station_host_file,
+)
 from .storage import robots, token_digest
 
 DEFAULT_PORT = 18980
@@ -546,6 +555,8 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
     directory = prepare_state(directory)
     viewer = (directory / "viewer-token.txt").read_text().strip()
     control = (directory / "station-token.txt").read_text().strip()
+    registry.add(viewer)
+    registry.add(control)
     central_url = f"http://127.0.0.1:{port}"
 
     def reader(request: Request, authorization: Annotated[str | None, Header()] = None):
@@ -562,6 +573,7 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         database_url = database_file.read_text().strip().replace("postgresql://", "postgresql+psycopg://", 1)
         if not database_url.startswith(("postgresql://", "postgresql+psycopg://")):
             raise ValueError("长期历史库只接受PostgreSQL连接")
+    add_database_secret(database_url)
     from .fleet_recordings import FleetRecorder
     from .recording_api import register_recordings
 
@@ -569,6 +581,9 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         database_url=database_url, initialize=not database_file.exists(),
         device_config=directory / "devices.json", viewer_token=viewer, database_managed=True,
     ), read_dependency=reader)
+    from .station_logs import register_logs
+
+    register_logs(app, reader, viewer, port)
     manager = StationManager(directory, central_url, app.state.store, tunnel_factory)
     app.state.station = manager
     recording_source = manager.recording_source
@@ -584,6 +599,12 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
     recorder = FleetRecorder(app.state.store, directory, recording_source, recording_roster)
     app.state.recorder = recorder
     register_recordings(app, recorder, recording_source, reader, record_control)
+
+    @app.get("/api/v1/station/busy", dependencies=[Depends(reader)])
+    def maintenance_busy():
+        with manager.state_lock:
+            return {"connections": [{"robot_id": robot_id, "busy": connection.deploy_lock.locked()}
+                                    for robot_id, connection in manager.connections.items()]}
 
     @app.get("/api/v1/station/display-presence", dependencies=[Depends(reader)])
     def display_presence():
@@ -658,16 +679,26 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
     def state(robot_id: RobotId | None = None):
         return {**manager.status(robot_id), "recording": recorder.state(robot_id)}
 
+    def failure(action, code, status, message, robot_id=""):
+        incident = new_incident()
+        logging.getLogger("rp1.station").log(
+            logging.ERROR if status >= 500 else logging.WARNING,
+            f"station.{action}_failed", exc_info=True,
+            extra={"code": code, "incident": incident, "robot_id": robot_id or ""},
+        )
+        return HTTPException(status, f"{scrub(message)}（诊断编号 {incident}）")
+
     @app.post("/api/v1/station/connect", dependencies=[Depends(reader)])
     def connect_robot(query: ConnectRequest):
-        try:
-            return manager.connect(query)
-        except HostKeyRequired as exc:
-            return {"status": "host_key_required", "host": exc.host, "fingerprint": exc.fingerprint}
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
-        except Exception:
-            raise HTTPException(503, "连接暂不可用，请检查电脑后台状态后重试") from None
+        with registry.using(query.password.get_secret_value()):
+            try:
+                return manager.connect(query)
+            except HostKeyRequired as exc:
+                return {"status": "host_key_required", "host": exc.host, "fingerprint": exc.fingerprint}
+            except ValueError as exc:
+                raise failure("connect_robot", "E-STATION-CONNECT", 422, str(exc), query.expected_robot_id) from None
+            except Exception:
+                raise failure("connect_robot", "E-STATION-CONNECT", 503, "连接暂不可用，请检查电脑后台状态后重试", query.expected_robot_id) from None
 
     @app.post("/api/v1/station/disconnect", dependencies=[Depends(reader)])
     def disconnect_robot(query: DisconnectRequest | None = None):
@@ -675,7 +706,7 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         try:
             manager.disconnect(robot_id)
         except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise failure("disconnect_robot", "E-STATION-DISCONNECT", 422, str(exc), robot_id) from None
         return manager.status(robot_id)
 
     @app.get("/api/v1/station/deploy-connection", dependencies=[Depends(reader)])
@@ -683,43 +714,47 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         try:
             return manager.deploy_connection(robot_id, relay_url)
         except ValueError as error:
-            raise HTTPException(409, str(error)) from None
+            raise failure("deploy_connection", "E-STATION-BIND", 409, str(error), robot_id) from None
 
     @app.post("/api/v1/station/motor-parameters", dependencies=[Depends(reader)])
     def motor_parameters(query: MotorParameterRequest):
-        try:
-            return manager.motor_parameters(query)
-        except (ValueError, OSError) as error:
-            raise HTTPException(409, str(error)) from None
-        except Exception:
-            raise HTTPException(503, "参数操作回执未确认，请重新读取实际值；不会自动重复写入") from None
+        with registry.using(query.sudo_password.get_secret_value() if query.sudo_password else None):
+            try:
+                return manager.motor_parameters(query)
+            except (ValueError, OSError) as error:
+                raise failure("motor_parameters", "E-MAINT-PARAM", 409, str(error), query.robot_id) from None
+            except Exception:
+                raise failure("motor_parameters", "E-MAINT-PARAM", 503, "参数操作回执未确认，请重新读取实际值；不会自动重复写入", query.robot_id) from None
 
     @app.post("/api/v1/station/motor-firmware", dependencies=[Depends(reader)])
     def motor_firmware(query: MotorFirmwareRequest):
-        try:
-            return manager.motor_firmware(query)
-        except (ValueError, OSError) as error:
-            raise HTTPException(409, str(error)) from None
-        except Exception:
-            raise HTTPException(503, "固件操作回执未确认，请现场核对电机版本后再决定下一步") from None
+        with registry.using(query.sudo_password.get_secret_value() if query.sudo_password else None):
+            try:
+                return manager.motor_firmware(query)
+            except (ValueError, OSError) as error:
+                raise failure("motor_firmware", "E-MAINT-FW", 409, str(error), query.robot_id) from None
+            except Exception:
+                raise failure("motor_firmware", "E-MAINT-FW", 503, "固件操作回执未确认，请现场核对电机版本后再决定下一步", query.robot_id) from None
 
     @app.post("/api/v1/station/light-test", dependencies=[Depends(reader)])
     def light_test(query: LightTestRequest):
-        try:
-            return manager.light_test(query)
-        except ValueError as error:
-            raise HTTPException(409, str(error)) from None
-        except Exception:
-            raise HTTPException(503, "未收到点灯回执，请核对机器人连接后再试") from None
+        with registry.using(query.sudo_password.get_secret_value() if query.sudo_password else None):
+            try:
+                return manager.light_test(query)
+            except ValueError as error:
+                raise failure("light_test", "E-MAINT-LIGHT", 409, str(error), query.robot_id) from None
+            except Exception:
+                raise failure("light_test", "E-MAINT-LIGHT", 503, "未收到点灯回执，请核对机器人连接后再试", query.robot_id) from None
 
     @app.post("/api/v1/station/bms-recovery", dependencies=[Depends(reader)])
     def bms_recovery(query: BmsRecoveryRequest):
-        try:
-            return manager.bms_recovery(query)
-        except ValueError as error:
-            raise HTTPException(409, str(error)) from None
-        except Exception:
-            raise HTTPException(503, "BMS重启回执未确认，请先读取状态，勿直接重复重启。") from None
+        with registry.using(query.sudo_password.get_secret_value() if query.sudo_password else None):
+            try:
+                return manager.bms_recovery(query)
+            except ValueError as error:
+                raise failure("bms_recovery", "E-MAINT-BMS", 409, str(error), query.robot_id) from None
+            except Exception:
+                raise failure("bms_recovery", "E-MAINT-BMS", 503, "BMS重启回执未确认，请先读取状态，勿直接重复重启。", query.robot_id) from None
 
     @app.post("/api/v1/station/deploy-launches", dependencies=[Depends(reader)])
     def deploy_launch_disabled():
@@ -737,7 +772,16 @@ def run_station(directory, port):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("该快捷连接后台已运行，请勿重复启动") from None
+        configure("station", directory / "logs")
         uvicorn.run(create_station_app(directory, port), host="127.0.0.1", port=port, access_log=False)
+
+
+def rotate_startup_log(path, limit=20 * 1024 * 1024, backups=5):
+    if path.exists() and path.stat().st_size >= limit:
+        for index in range(backups, 0, -1):
+            source = path if index == 1 else path.with_suffix(f".log.{index - 1}")
+            if source.exists():
+                source.replace(path.with_suffix(f".log.{index}"))
 
 
 def ensure_station(directory, port=DEFAULT_PORT):
@@ -757,6 +801,7 @@ def ensure_station(directory, port=DEFAULT_PORT):
 
     if ready():
         return url, directory / "viewer-token.txt"
+    rotate_startup_log(directory / "station.log")
     with (directory / "station.log").open("ab") as log:
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         process = subprocess.Popen(

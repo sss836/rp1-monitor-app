@@ -46,12 +46,12 @@ from .desktop_result_summary import ResultSummaryPanel
 from .factory_duration_policy import duration_status
 from .factory_models import FactorySegmentStart
 from .factory_store import (
-    is_free_session,
     BATTERY_SWAP_STAGES,
     FUNCTIONAL_CHECK_NAMES,
     ITEM_NAMES,
     STATUS_NAMES,
     FactoryStore,
+    is_free_session,
 )
 from .factory_test_catalog import (
     BOARD_CASE_CODES,
@@ -546,6 +546,11 @@ class FactoryPanel(QScrollArea):
         body.addWidget(self.attachment_note)
         self.item.currentIndexChanged.connect(self.select_item)
         self.work_tabs.addTab(results, "临时结果" if free_test else "测试结果与报告")
+        if not free_test:
+            from .desktop_local_records import LocalRecordsPage
+
+            self.local_records = LocalRecordsPage(self)
+            self.work_tabs.addTab(self.local_records, "本机测试记录")
         layout.addWidget(self.notice)
         layout.addWidget(_text(f"自由测试临时目录：{self.store.directory}" if free_test else
                                f"本地目录：{self.store.directory}"))
@@ -759,8 +764,24 @@ class FactoryPanel(QScrollArea):
             self.notice.setText("这是自由测试的临时编号，请在自由测试窗口打开。")
             return
         try:
+            sn = self.store.validate_sn(sn)
+        except ValueError as exc:
+            self.notice.setText(str(exc))
+            return
+        model = self.model.currentData()
+        known = any(row["sn"] == sn for row in self.store.roster())
+        if known:
+            model = self.store.model_dof(sn)
+        plan_check = getattr(self, "plan_check", None)
+        if plan_check:
+            plan_check(sn, f"{model}轴", lambda: self._open_checked_sn(sn, model))
+        else:
+            self._open_checked_sn(sn, model)
+
+    def _open_checked_sn(self, sn, model):
+        try:
             if sn not in {row["sn"] for row in self.store.roster()}:
-                self.store.set_model_dof(sn, self.model.currentData())
+                self.store.set_model_dof(sn, model)
             rows = self.store.results(sn)
             if not any(row["history"] for row in rows) and not self.store.list_segments(sn):
                 self.store.save_result(sn, 1, "incomplete", "创建SN，待填写测试结果")
@@ -770,6 +791,8 @@ class FactoryPanel(QScrollArea):
         self.activate_sn(sn)
 
     def activate_sn(self, sn):
+        if not self.store.free_test:
+            self.store.sn_domain(sn)
         if not self.result_summary.set_sn(sn):
             self.notice.setText("正在保存或导出当前结果，请完成后再切换SN。")
             return
@@ -1488,7 +1511,9 @@ class FactoryPanel(QScrollArea):
 
     def observe_hand(self, side):
         import threading
+
         from PySide6.QtWidgets import QInputDialog, QProgressDialog
+
         from .dexhand_capture import SIDES
         from .dexhand_transport import observe
 

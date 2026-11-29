@@ -1,6 +1,7 @@
 """Native Qt monitor. Closing the window only closes its read connection."""
 
 import json
+import logging
 import socket
 import time
 from collections import defaultdict, deque
@@ -142,6 +143,10 @@ class Reader(QThread):
         super().__init__()
         self.url = url
         self.socket = None
+        from .logging_setup import ErrorThrottle
+
+        self.error_throttle = ErrorThrottle()
+        self.failure_incident = ""
         self.finished.connect(self._finished)
 
     def _finished(self):
@@ -165,10 +170,17 @@ class Reader(QThread):
                         except TimeoutError:
                             continue
                         self.frame_received.emit(json.loads(raw))
-            except Exception:
+            except Exception as exc:
                 if self.isInterruptionRequested():
                     break
-                self.status.emit("连接中断，正在重连；机器人采集与上位机转发独立运行")
+                from .logging_setup import new_incident
+
+                count = self.error_throttle.allow("preview", type(exc))
+                if count is not None:
+                    self.failure_incident = new_incident()
+                    logging.getLogger("rp1.desktop").warning("desktop.preview_disconnected", exc_info=True,
+                        extra={"incident": self.failure_incident, "suppressed": count})
+                self.status.emit(f"连接中断，正在重连；机器人采集与上位机转发独立运行（诊断编号 {self.failure_incident}）")
                 for _ in range(10):
                     if self.isInterruptionRequested():
                         break
@@ -1662,6 +1674,8 @@ class MonitorWindow(QMainWindow):
             event.ignore()
             return
         if not self._close_connections_stopped:
+            if hasattr(self, "logs_panel"):
+                self.logs_panel.shutdown()
             self.disconnect_source()
             self.setEnabled(False)
             for timer in self.findChildren(QTimer):
@@ -1682,6 +1696,9 @@ def run(args):
     from .desktop_diagnostics import desktop_failure_diagnostics
 
     station_directory = Path(getattr(args, "station_dir", None) or "runtime/station")
+    from .logging_setup import configure
+
+    configure("desktop", station_directory.parent / "logs")
     # Logging must not occupy an uninitialized station before its ownership check.
     diagnostic_directory = station_directory.with_name(station_directory.name + "-desktop-diagnostics")
     with desktop_failure_diagnostics(station_directory, directory=diagnostic_directory):
@@ -1718,6 +1735,7 @@ def _run_desktop(args):
     app.exec()
     # Normal close has already drained these asynchronously. Keep the safety net
     # for a direct QApplication.quit(), which bypasses the window's closeEvent.
+    window.logs_panel.shutdown()
     window.finish_platform_workers()
     window._closing = True
     window.disconnect_source()

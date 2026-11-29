@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import UUID, uuid4, uuid5
 
+from . import __version__
 from .factory_bridge import (
     ROBOT_PATTERN,
     BridgeError,
@@ -132,6 +133,7 @@ def asset_bindings(raw, origin):
 
 class DisplaySession:
     def __init__(self, source, directory, *, ca_file, allow_http):
+        self.workstation_type = getattr(source, "workstation_type", "RD") if getattr(source, "system", "RD") == "MFG" else None
         self.owner = str(source.user["id"])
         self.generation = source.generation
         self.expires_at = timestamp(source.expires_at)
@@ -163,9 +165,12 @@ class DisplaySession:
     def send(self, rows):
         if not self.valid():
             return False
+        payload = {"station_name": self.station_name, "robots": rows}
+        if self.workstation_type:
+            payload.update(software_version=__version__, workstation_type=self.workstation_type)
         self.transport.request("PUT", CENTRAL_PATH + self.installation,
-            body=json.dumps({"station_name": self.station_name, "robots": rows}, ensure_ascii=False).encode(),
-            headers={"Content-Type": "application/json", "X-CSRF-Token": self.csrf}, cancel_event=self.cancelled)
+            body=json.dumps(payload, ensure_ascii=False).encode(),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": self.csrf, "X-RP1-Client-Version": __version__}, cancel_event=self.cancelled)
         return True
 
 

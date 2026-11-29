@@ -1,13 +1,15 @@
 """Serialized native platform operations; no Qt, robot control or source writes."""
 
+import csv
 import hashlib
+import io
 import json
+import logging
 import os
 import sqlite3
 import stat
 import threading
-import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -37,7 +39,6 @@ CONTEXT_KEYS = {"campaign_id", "cycle_id", "segment_id", "asset_id", "configurat
 VERIFY_KEYS = {"tester", "station_id", "verdict", "notes", "declared_started_at", "declared_ended_at", "declared_active_seconds", "declared_completed_cycles", "declared_exception_count", "discrepancy_reason"}
 CHUNK_BYTES = 4 * 1024**2
 MAX_PENDING_BYTES = 64 * 1024**3
-READY_WAIT_SECONDS = 45
 
 
 def uid(value):
@@ -62,10 +63,12 @@ class NativePlatformService:
     Budgets describe private disk copies, not memory or measured test exposure.
     Existing source records and exports are never deleted automatically.
     """
-    def __init__(self, state_dir, *, max_export_bytes=MAX_EXPORT_BYTES,
+    def __init__(self, state_dir, *, factory_directory=None, accept_simulated_for_testing=False, max_export_bytes=MAX_EXPORT_BYTES,
                  max_pending_bytes=MAX_PENDING_BYTES,
                  max_export_directory_bytes=MAX_EXPORT_DIRECTORY_BYTES, min_free_bytes=MIN_FREE_BYTES):
         self.state_dir = Path(state_dir)
+        self.accept_simulated_for_testing = accept_simulated_for_testing
+        self.factory_directory = Path(factory_directory) if factory_directory else self.state_dir / "local-factory"
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         info = self.state_dir.lstat()
         if self.state_dir.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -79,6 +82,11 @@ class NativePlatformService:
         self._lock = threading.Lock()
         self._event = None
         self._closed = False
+        self.login_flow = None
+        self.update_check = None
+        self.upload_refused = False
+        self.update_progress = (0, 0)
+        self.update_cache = None
         self._initialize()
 
     @contextmanager
@@ -118,6 +126,8 @@ class NativePlatformService:
         event = self._event
         if event is not None:
             event.set()
+        if self.login_flow is not None:
+            self.login_flow.cancel()
         if self.client is not None:
             self.client.cancel_current_request()
 
@@ -173,13 +183,21 @@ class NativePlatformService:
             if self.client:
                 self.client.cancel_event = self._event
             result = self._operation(action, payload)
+            if action in {"login", "desktop_login", "logout", "factory_submit", "retry", "sn_plan_confirm"}:
+                logging.getLogger("rp1.platform").info("platform." + action)
             return {**result, "session": self.session()}
         except BridgeError as exc:
+            if exc.status == 426:
+                self.upload_refused = True
             error = exc if isinstance(exc, NativePlatformError) else NativePlatformError(exc.code, exc.status)
+            logging.getLogger("rp1.platform").exception("platform.operation_failed", extra={"code": error.code, "incident": error.incident})
+            error.message += f"（诊断编号 {error.incident}）"
             error.session = self.session()
             raise error from None
         except Exception:
             error = NativePlatformError("local_operation_failed")
+            logging.getLogger("rp1.platform").exception("platform.operation_failed", extra={"code": error.code, "incident": error.incident})
+            error.message += f"（诊断编号 {error.incident}）"
             error.session = self.session()
             raise error from None
         finally:
@@ -194,11 +212,35 @@ class NativePlatformService:
         if action == "configure":
             if self.session()["authenticated"]:
                 raise NativePlatformError("logout_before_reconfigure")
-            self.client = PlatformSessionClient(p["url"], ca_file=p.get("ca_file") or None, allow_http=p.get("allow_http", False))
+            self.update_check = None
+            self.upload_refused = False
+            self.client = PlatformSessionClient(p["url"], ca_file=p.get("ca_file") or None,
+                                                allow_http=p.get("allow_http", False), system=p.get("system", "RD"),
+                                                workstation_type=p.get("workstation_type"))
             self.client.cancel_event = self._event
             return {"url": self.client.base_url}
         if self.client is None:
             raise NativePlatformError("platform_not_configured")
+        if action == "desktop_login":
+            import webbrowser
+
+            from .feishu_desktop_login import DesktopLoginFlow
+
+            if self.client.system != "MFG":
+                raise NativePlatformError("invalid_login_response")
+            flow = DesktopLoginFlow(self.client.base_url, source_id(p["source_id"]))
+            self.login_flow = flow
+            try:
+                url = flow.start()
+                cancelled(self._event)
+                if not webbrowser.open(url):
+                    raise NativePlatformError("browser_unavailable")
+                code, verifier = flow.wait()
+                self.client.desktop_token_login(code, verifier)
+                return {}
+            finally:
+                flow.cancel()
+                self.login_flow = None
         if action == "login":
             self.client.login(p["username"], p["password"])
             return {}
@@ -212,6 +254,58 @@ class NativePlatformService:
             self.client.logout()
             return {}
         self._require()
+        if action in {"update_check", "update_stage"}:
+            from dataclasses import asdict
+
+            from .software_update import DEFAULT_CACHE, UpdateClient
+
+            client = UpdateClient(self.client, self.update_cache or DEFAULT_CACHE)
+            if action == "update_check":
+                self.update_check = client.check()
+                self.upload_refused = not self.update_check.upload_allowed
+                cached = [asdict(item) for item in client.staged()]
+                manifest = Path(__file__).resolve().parents[2] / "MANIFEST.sha256"
+                if not manifest.is_file():
+                    manifest = Path("/opt/rp1-monitor-app/source/MANIFEST.sha256")
+                return {**asdict(self.update_check), "staged": cached,
+                        "manifest_digest": sha256_file(manifest) if manifest.is_file() else "当前安装未提供",
+                        "checked_at": datetime.now(timezone.utc).isoformat()}
+            release = self.update_check and self.update_check.release
+            if not release or p["release"] != asdict(release):
+                raise NativePlatformError("update_check_required")
+            self.update_progress = (0, release.size_bytes)
+            def progress(done, total):
+                self.update_progress = done, total
+            return asdict(client.stage(release, progress, self._event))
+        if action in {"research_submit", "factory_submit", "retry", "retry_evidence"} and (
+                self.upload_refused or (self.update_check and not self.update_check.upload_allowed)):
+            error = NativePlatformError("upload_version_too_old", 426)
+            if self.update_check and self.update_check.min_supported_version:
+                error.message = f"当前版本低于最低版本 {self.update_check.min_supported_version}，请先升级。"
+            raise error
+        if action in {"sn_plan", "sn_plan_confirm"}:
+            from .sn_plan import PATH, query_plan, remember_plan
+
+            if self.session().get("system") != "MFG":
+                raise NativePlatformError("sn_plan_invalid")
+            sn, model = p["sn"], p["model"]
+            plan = query_plan(self.client, sn, model)
+            if action == "sn_plan_confirm":
+                if plan != p["plan"]:
+                    raise NativePlatformError("sn_plan_invalid")
+                if not plan["in_plan"]:
+                    reason = (p.get("reason") or "").strip()
+                    name = (p.get("approved_by_name") or "").strip()
+                    if not (reason and name):
+                        raise NativePlatformError("sn_plan_exception_required")
+                    payload = {"sn": sn, "reason": reason, "approved_by_name": name}
+                    key = hashlib.sha256(canonical(payload).encode()).hexdigest()
+                    self.client.call("POST", PATH + "/exceptions", payload=payload, key=key)
+                with closing(self._records_store()) as store:
+                    remember_plan(store, self.client, plan, model, exception=not plan["in_plan"])
+            return {"plan": plan}
+        if self.session().get("system") == "MFG" and (action.startswith("research_") or action in {"setup", "contexts"}):
+            raise NativePlatformError("factory_scope_required")
         if action == "setup":
             if self.session()["user"]["role"] == "FACTORY_REVIEWER":
                 return {"catalog": [], "campaigns": [], "options": {}}
@@ -236,6 +330,26 @@ class NativePlatformService:
             archive = self.client.call("POST", f"/api/v1/factory/robot-result-archives/{archive_id}/review",
                                        payload=review, key="native-review-" + fingerprint)
             return {"archive": archive}
+        if action == "retry_evidence":
+            from .factory_evidence_upload import submit_evidence
+            from .local_records import domain_guard
+            from .upload_ledger import UploadLedger
+
+            self._require("can_submit_factory")
+            if self.session().get("system") != "MFG":
+                raise NativePlatformError("factory_mfg_only")
+            with closing(self._records_store()) as store, domain_guard(store, p["sn"]):
+                ledger = UploadLedger(store.directory)
+                latest, _ = ledger.latest()
+                row = latest.get(p["sn"])
+                if not row:
+                    raise NativePlatformError("task_owner_or_destination_mismatch")
+                return submit_evidence(self, store, ledger, row["task_key"], resume=True)
+        if action == "local_reviews":
+            from .upload_ledger import UploadLedger
+            if not (self.factory_directory / "upload-ledger.sqlite").is_file():
+                return {"refreshed": 0}
+            return {"refreshed": UploadLedger(self.factory_directory).refresh_reviews(self.client, backfill=p.get("backfill") is True)}
         if action == "factory_submit":
             return self._factory_submit(p)
         if action == "factory_preview":
@@ -265,10 +379,18 @@ class NativePlatformService:
         return self.client.call("GET", path + "?" + urlencode(query))
 
     def _factory_box(self, owner, source):
-        directory = self.state_dir / "factory" / uid(owner) / source_id(source)
+        directory = self._factory_directories(owner)[0] / source_id(source)
         return Outbox(directory / "outbox.sqlite")
 
+    def _factory_directories(self, owner):
+        system = self.session().get("system", "RD")
+        site = hashlib.sha256(self.client.base_url.encode()).hexdigest()
+        directory = self.state_dir / system.lower() / site / "factory" / uid(owner)
+        return [directory] if system == "MFG" else [directory, self.state_dir / "factory" / uid(owner)]
+
     def _factory_submit(self, p):
+        if self.session().get("system") != "MFG":
+            raise NativePlatformError("factory_mfg_only")
         owner = self._require("can_submit_factory")
         metadata, raw = result_upload(p["path"], source=p["source_id"], robot_id=p["robot_id"], kind=p["source_kind"],
                                       verified=p.get("verified") is True, completed=p.get("completed") is True,
@@ -276,19 +398,102 @@ class NativePlatformService:
         if p.get("expected_sha256") is not None and p["expected_sha256"] != metadata["sha256"]:
             raise NativePlatformError("factory_csv_changed_since_preview")
         cancelled(self._event)
-        box = self._factory_box(owner, metadata["source_id"])
-        try:
-            from .factory_trace_upload import read_trace
+        from .factory_trace_upload import read_trace
+        from .local_records import domain_guard
+        from .upload_ledger import UploadLedger
 
-            key = box.enqueue(self.client.base_url, owner, metadata, raw, trace_raw=read_trace(p["path"], raw))
-            receipts = box.drain(self.client, source=metadata["source_id"], task_key=key)
-            receipt = next((item["receipt"] for item in receipts if item["task_key"] == key), None)
-            trace_hash = box.db.execute("SELECT trace_sha256 FROM tasks WHERE task_key=?", (key,)).fetchone()[0]
-            return {"task": {"task_id": key, "domain": "FACTORY", "status": "sent" if receipt else "pending", "owner_id": owner,
-                             "filename": metadata["filename"], "sha256": metadata["sha256"], "archive_id": receipt.get("id") if receipt else None,
-                             "trace_status": ("sent" if receipt else "pending") if trace_hash else "none", "trace_sha256": trace_hash}, "receipt": receipt}
-        finally:
-            box.close()
+        sn = self._csv_sn(raw)
+        with closing(self._records_store()) as store, domain_guard(store, sn):
+            system = self._check_factory_domain(store, sn, raw, metadata)
+            with closing(self._factory_box(owner, metadata["source_id"])) as box:
+                trace = read_trace(p["path"], raw)
+                key = box.enqueue(self.client.base_url, owner, metadata, raw, trace_raw=trace)
+                digest = hashlib.sha256(trace).hexdigest() if trace else None
+                ledger = UploadLedger(store.directory)
+                ledger.enqueue(sn, system, self.client.base_url, self.session()["user"], metadata, key, digest)
+                receipts = self._drain_local(store, ledger, box, key, system, sn, owner)
+                receipt = next((r["receipt"] for r in receipts if r["task_key"] == key), None)
+                return {"task": {"task_id": key, "domain": "FACTORY", "status": "sent" if receipt else "pending",
+                                 "owner_id": owner, "filename": metadata["filename"], "sha256": metadata["sha256"],
+                                 "archive_id": receipt.get("id") if receipt else None,
+                                 "trace_status": ("sent" if receipt else "pending") if digest else "none",
+                                 "trace_sha256": digest}, "receipt": receipt,
+                        **{k: v for r in receipts if r["task_key"] == key for k, v in r.items()
+                           if k in {"evidence_status", "evidence_sha256", "message", "incident"}}}
+
+    def _records_store(self):
+        from .factory_store import FactoryStore
+        from .local_records import workstation_type
+
+        return FactoryStore(self.factory_directory, workstation_type=workstation_type(self.state_dir))
+
+    @staticmethod
+    def _csv_sn(raw):
+        reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+        next(reader)
+        return next(reader)[2]
+
+    def _check_factory_domain(self, store, sn, raw, metadata):
+        from .factory_preview import SIMULATED
+        from .sn_plan import verify_upload
+
+        system = self.session().get("system")
+        if system != "MFG":
+            raise NativePlatformError("factory_mfg_only")
+        if store.sn_domain(sn)["system"] != system:
+            raise NativePlatformError("sn_domain_mismatch")
+        simulated = (metadata["source_kind"] == "simulated" or SIMULATED.search(raw.decode("utf-8-sig"))
+                     or (store.sn_identity(sn) or {}).get("source_kind") == "simulated")
+        if simulated and not (self.accept_simulated_for_testing and metadata["source_kind"] == "simulated"):
+            raise NativePlatformError("simulated_not_accepted")
+        rows = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
+        next(rows)
+        verify_upload(store, self.client, sn, next(rows)[3])
+        return system
+
+    def _drain_local(self, store, ledger, box, key, system, sn, owner):
+        from .upload_ledger import RECEIPT_STATES, private_db
+
+        # A queued CSV can be retried under newer software. Preserve the producer
+        # version before the acknowledged trace payload is released by the outbox.
+        frozen = box.db.execute("SELECT json_extract(CAST(trace_payload AS TEXT),'$.software_version') FROM tasks WHERE task_key=?",
+                                (key,)).fetchone()
+        if frozen and isinstance(frozen[0], str):
+            with private_db(ledger.path) as db:
+                db.execute("INSERT OR IGNORE INTO evidence_trace_versions VALUES(?,?)", (key, frozen[0]))
+        ledger.update(key, "uploading")
+        def accept(receipt):
+            store.lock_sn_domain(sn, system, owner)
+            ledger.update(key, RECEIPT_STATES[receipt["status"]], receipt=receipt)
+
+        try:
+            receipts = box.drain(self.client, task_key=key, on_receipt=accept)
+        except BridgeError as exc:
+            saved = box.db.execute("SELECT receipt FROM tasks WHERE task_key=?", (key,)).fetchone()
+            receipt = json.loads(saved[0]) if saved and saved[0] else None
+            if receipt:
+                store.lock_sn_domain(sn, system, owner)
+            ledger.update(key, "failed", last_error=exc.code, receipt=receipt)
+            raise
+        if system == "MFG" and receipts:
+            from .factory_evidence_upload import submit_evidence
+
+            for ack in receipts:
+                ack.update(submit_evidence(self, store, ledger, key))
+        return receipts
+
+    def _retry_factory(self, box, key):
+        from .local_records import domain_guard
+        from .upload_ledger import UploadLedger
+
+        item = box.db.execute("SELECT metadata,payload,trace_sha256,owner_id FROM tasks WHERE task_key=?", (key,)).fetchone()
+        meta, raw, trace, owner = item
+        sn, meta = self._csv_sn(raw), json.loads(meta)
+        with closing(self._records_store()) as store, domain_guard(store, sn):
+            system = self._check_factory_domain(store, sn, raw, meta)
+            ledger = UploadLedger(store.directory)
+            ledger.enqueue(sn, system, self.client.base_url, self.session()["user"], meta, key, trace)
+            return self._drain_local(store, ledger, box, key, system, sn, owner)
 
     def _export(self, export_id):
         folder = self.state_dir / "exports" / uid(export_id)
@@ -383,15 +588,16 @@ class NativePlatformService:
                 "(SELECT task_id FROM tasks WHERE owner_id=? AND url=? AND status='sent' ORDER BY created_at DESC LIMIT 512)) "
                 "ORDER BY created_at DESC", (owner, self.client.base_url, owner, self.client.base_url),
             )]
-        directory = self.state_dir / "factory" / uid(owner)
-        if directory.exists():
+        if self.session().get("system") == "MFG":
+            result = []
+        for directory in self._factory_directories(owner):
             for path in sorted(directory.glob("*/outbox.sqlite"))[:100]:
                 box = Outbox(path)
                 try:
                     for row in box.db.execute("SELECT * FROM tasks WHERE owner_id=? AND platform_url=?", (owner, self.client.base_url)):
                         meta = json.loads(row[3])
                         receipt = json.loads(row[9]) if row[9] else {}
-                        result.append({"task_id": row[0], "domain": "FACTORY", "status": row[6], "owner_id": owner, "source_id": meta["source_id"],
+                        result.append({"task_id": row[0], "domain": "FACTORY", "status": "upgrade_required" if row[8] == "upload_version_too_old" else row[6], "owner_id": owner, "source_id": meta["source_id"],
                                        "filename": meta["filename"], "sha256": meta["sha256"], "archive_id": receipt.get("id"), "last_error": row[8],
                                        "trace_status": ("sent" if row[13] else "pending") if row[12] else "none", "trace_sha256": row[12]})
                 finally:
@@ -459,38 +665,21 @@ class NativePlatformService:
                 self._update(task_id, archive_id=archive_id, metadata=canonical(meta))
             self._check_archive(detail, meta, owner)
             if detail.get("submission_status") not in {"PENDING", "APPROVED"}:
-                with path.open("rb") as file:
-                    offset = int(detail["received_bytes"])
-                    if not 0 <= offset <= meta["size_bytes"]:
-                        raise NativePlatformError("invalid_archive_offset")
-                    file.seek(offset)
-                    while offset < meta["size_bytes"]:
-                        self._require("can_submit_research")
-                        chunk = file.read(min(CHUNK_BYTES, meta["size_bytes"] - offset))
-                        if not chunk:
-                            raise NativePlatformError("export_evidence_changed")
-                        detail = self.client.call("PUT", f"/api/v1/archives/{archive_id}/content?offset={offset}", body=chunk, key=f"{task_id}:chunk:{offset}")
-                        self._check_archive(detail, meta, owner)
-                        expected = offset + len(chunk)
-                        if detail.get("received_bytes") != expected:
-                            raise NativePlatformError("invalid_archive_offset")
-                        offset = expected
-                        self._update(task_id, status="uploading", last_error="")
-                if detail.get("upload_state") != "COMPLETE":
-                    detail = self.client.call("POST", f"/api/v1/archives/{archive_id}/complete", payload={}, key=task_id + ":complete")
-                    self._check_archive(detail, meta, owner)
-                self._update(task_id, status="validating", last_error="")
-                until = time.monotonic() + READY_WAIT_SECONDS
-                while detail.get("processing_state") != "READY":
+                from .chunked_upload import ChunkedUploader
+
+                def validate(value):
                     self._require("can_submit_research")
-                    if detail.get("processing_state") == "FAILED":
-                        raise NativePlatformError("archive_processing_failed")
-                    if time.monotonic() >= until:
-                        return {"task": {**self._task(row), "archive_id": archive_id, "status": "validating"}, "archive": detail}
-                    if self._event.wait(0.5):
-                        raise NativePlatformError("cancelled")
-                    detail = self.client.call("GET", f"/api/v1/archives/{archive_id}")
-                    self._check_archive(detail, meta, owner)
+                    self._check_archive(value, meta, owner)
+
+                uploader = ChunkedUploader(self.client, chunk_bytes=CHUNK_BYTES)
+                detail = uploader.transfer(
+                    f"/api/v1/archives/{archive_id}", detail, path, meta["sha256"], task_id, self._event,
+                    processing_key="processing_state", validate=validate,
+                    progress_cb=lambda *_: self._update(task_id, status="uploading", last_error=""),
+                    on_validating=lambda: self._update(task_id, status="validating", last_error=""),
+                )
+                if detail.get("processing_state") != "READY":
+                    return {"task": {**self._task(row), "archive_id": archive_id, "status": "validating"}, "archive": detail}
                 frozen = meta.get("intake")
                 if not (frozen and int(detail.get("submission_revision") or 0) > frozen["expected_submission_revision"]):
                     if frozen is None:
@@ -537,9 +726,11 @@ class NativePlatformService:
                     results.append(self._process_research(item["task_id"]))
                 else:
                     self._require("can_submit_factory")
+                    if self.session().get("system") != "MFG":
+                        raise NativePlatformError("factory_mfg_only")
                     box = self._factory_box(item["owner_id"], item["source_id"])
                     try:
-                        results.extend(box.drain(self.client, source=item["source_id"], task_key=item["task_id"]))
+                        results.extend(self._retry_factory(box, item["task_id"]))
                     finally:
                         box.close()
             except BridgeError as exc:

@@ -6,6 +6,7 @@ import hashlib
 import json
 import platform
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "rp1-monitor-app"
-DEFAULT_VERSION = "0.4.5"
+DEFAULT_VERSION = runpy.run_path(str(ROOT / "src/rp1_monitor/__init__.py"))["__version__"]
 APP_ROOT = "/opt/rp1-monitor-app"
 EXTRAS = "desktop,server,station"
 COLLECTOR_CALIBRATION_TOOLS = {
@@ -196,7 +197,15 @@ def prepare_package(source, wheelhouse, stage, version):
     app = stage / APP_ROOT.lstrip("/")
     app.mkdir(parents=True)
     # pip wheel may create build/ and *.egg-info in the exported project.
-    shutil.copytree(source, app / "source", ignore=SOURCE_IGNORE)
+    packaged_source = app / "source"
+    shutil.copytree(source, packaged_source, ignore=SOURCE_IGNORE)
+    manifest = packaged_source / "MANIFEST.sha256"
+    with manifest.open("w", encoding="utf-8") as listing:
+        for path in sorted(packaged_source.rglob("*")):
+            if path.is_file() and path != manifest:
+                with path.open("rb") as stream:
+                    checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+                listing.write(f"{checksum}  {path.relative_to(packaged_source).as_posix()}\n")
     shutil.copyfile(ROOT / "scripts/setup_local_postgres.sh", app / "setup_local_postgres.sh")
     destination = app / "wheelhouse"
     destination.mkdir()

@@ -76,6 +76,14 @@ class FactoryArchiveView(QWidget):
         self._raw_built = False
         rules = _rules()
         expected = {column["title"]: column["field"] for column in rules["columns"]}
+        # Manufacturing archives keep the validated CSV cells in original column order.
+        if "columns" not in archive and isinstance(self.original_rows, list) and self.original_rows and all(
+            isinstance(row, dict) and "cells" in row and "row_version" in row for row in self.original_rows
+        ):
+            self.columns = list(expected)
+            self.original_rows = [
+                {**row, "values": row["cells"], "version": row["row_version"]} for row in self.original_rows
+            ]
         self.schema_error = ""
         if (not isinstance(self.columns, list) or len(self.columns) != len(expected)
                 or not all(isinstance(column, str) for column in self.columns)

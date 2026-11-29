@@ -55,9 +55,15 @@ def test_package_tree_has_only_pc_source_bundled_wheels_docs_and_launchers(pc_so
         "build/duplicated.py", "src/rp1_monitor_pc.egg-info/PKG-INFO", "observer.log", "capture.sqlite",
     ):
         file_at(pc_source, name, "do not package this fixture")
+    file_at(pc_source, "MANIFEST.sha256", "stale release manifest")
     stage = builder.prepare_package(pc_source, wheelhouse, tmp_path / "package", builder.DEFAULT_VERSION)
     app = stage / "opt/rp1-monitor-app"
-    assert (app / "source/src/rp1_monitor/desktop_result_summary.py").is_file()
+    source = app / "source"
+    listing = dict(line.split("  ", 1)[::-1] for line in (source / "MANIFEST.sha256").read_text().splitlines())
+    assert listing["src/rp1_monitor/desktop_result_summary.py"] == hashlib.sha256(
+        (source / "src/rp1_monitor/desktop_result_summary.py").read_bytes()
+    ).hexdigest()
+    assert set(listing) == {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file()} - {"MANIFEST.sha256"}
     assert (app / "source/src/rp1_monitor/data/factory-report-rules.json").is_file()
     assert not (app / "source/src/rp1_robot").exists()
     assert not (app / "venv").exists()
@@ -70,7 +76,13 @@ def test_package_tree_has_only_pc_source_bundled_wheels_docs_and_launchers(pc_so
     control = (stage / "DEBIAN/control").read_text()
     assert "Package: rp1-monitor-app\n" in control
     assert "Architecture: amd64\n" in control
-    assert "Version: 0.4.5\n" in control
+    assert f"Version: {builder.DEFAULT_VERSION}\n" in control
+    if shutil.which("dpkg"):
+        subprocess.run(["dpkg", "--compare-versions", builder.DEFAULT_VERSION, "gt", "0.4.5"], check=True)
+    else:
+        from rp1_monitor.software_update import release_version
+
+        assert release_version(builder.DEFAULT_VERSION) > release_version("0.4.5")
     assert "python3 (>= 3.12), python3 (<< 3.13), python3-venv" in control
     assert "libxcb-cursor0" in control and "libnss3" in control
     assert "postgresql-16" in control
