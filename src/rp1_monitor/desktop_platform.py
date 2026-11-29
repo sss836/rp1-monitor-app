@@ -59,6 +59,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import __version__
 from .app_shell import APP_STYLE, AppMonitorWindow
 from .desktop import GridBackground
 from .display_presence import INTERVAL_MS, DisplayPublisher, observation
@@ -203,6 +204,10 @@ class LazyPlatformService:
         self._service = None
         self._cancelled = Event()
         self._closed = False
+
+    @property
+    def update_progress(self):
+        return self._service.update_progress if self._service else None
 
     def begin_request(self):
         if not self._closed:
@@ -441,6 +446,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._detail_dialogs = set()
         super().__init__(url, **kwargs)
         state = platform_state_directory or self.factory_panel.store.directory.parent / "station-platform"
+        from .workbench_activity import WorkbenchPresence
+
+        self.workbench_presence = WorkbenchPresence(state)
         self.connection_settings = PlatformSettings(state)
         self._unlocked = False
         self.factory_panel.plan_check = self._open_planned_sn
@@ -506,6 +514,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.session_clock.timeout.connect(self._check_session_expiry)
         self.session_clock.start()
         self._system_changed()
+        from .desktop_software_update import SoftwareUpdateDialog
+
+        self.update_dialog = SoftwareUpdateDialog(self)
         self._update_platform_actions()
 
     def _build_header(self):
@@ -565,6 +576,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         outer.addLayout(layout)
         outer.addLayout(account, 1)
         outer.addWidget(self.screen_button)
+        self.version_button = button(__version__, lambda: self.update_dialog.show())
+        outer.addWidget(self.version_button)
         return frame
 
     def _mode_selected(self):
@@ -1053,6 +1066,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 self.account_label.setText(f"{name} · {role}{suffix}")
             self.account_label.setToolTip(f"{name} · {role}{suffix}\n平台会话有效期：{expiry}")
         else:
+            if hasattr(self, "update_dialog"):
+                self.update_dialog.reset()
             self.account_label.setText("未登录（本地可用）")
             self.account_label.setToolTip("平台会话默认8小时；本地连接、测试、控制与保存独立可用。")
             for field in (self.current_password, self.new_password, self.confirm_password):
@@ -1230,6 +1245,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         session = getattr(error, "session", None)
         if isinstance(session, dict):
             self._set_session(session)
+        if getattr(error, "status", None) == 426:
+            self.version_button.setStyleSheet("color:#a52625;font-weight:bold")
+            self.version_button.setText(f"{__version__} · 版本过低，暂不能上传")
         message = getattr(error, "message", None)
         if not isinstance(message, str) or not message:
             message = "平台操作未确认成功，请核对配置或刷新台账后重试。"
@@ -1379,6 +1397,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if self.session.get("system") == "MFG" or user.get("role") == "FACTORY_REVIEWER":
             self.domain = "FACTORY"
         self.account_dialog.hide()
+        self._deferred_platform_action = self.update_dialog.check
         if not self._first_login_emitted:
             self._first_login_emitted = True
             self._emit_first_login_after_finish = True
@@ -2233,6 +2252,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self.platform_service.close()
             self._platform_closed = True
         super().closeEvent(event)
+        if event.isAccepted():
+            self.workbench_presence.close()
 
     def finish_platform_workers(self):
         """Safety net after the Qt event loop, including direct QApplication.quit()."""
@@ -2243,6 +2264,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
             worker.requestInterruption()
             worker.wait()
         self.platform_service.close()
+        self.workbench_presence.close()
 
     def on_frame(self, frame):
         if getattr(self, "platform_ready", False):
