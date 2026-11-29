@@ -454,6 +454,8 @@ class FactoryWorkbench(QWidget):
                     verdict = "不适用"
             simulated = "simulated" in str(row.get("source_kind", "")).lower()
             text = "未测" if verdict == "未测试" else verdict
+            if row.get("robot_summary"):
+                text += " · 机器人"
             if simulated:
                 text += " · 模拟"
             color = colors.get(verdict, "#7b899e")

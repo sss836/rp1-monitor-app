@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -14,7 +14,9 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -75,18 +77,74 @@ def progress(record):
 class BatchVerification(QDialog):
     def __init__(self, entries, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("逐项核实批量提交")
+        single = len(entries) == 1
+        self.setWindowTitle("上传整机测试结果" if single else "逐项核实批量提交")
         layout = QVBoxLayout(self)
         self.entries = entries
+        self.case_codes = []
         self.checks, self.robots, self.sources = [], [], []
-        self.list = table(
-            ["样品 SN", "机型", "进度", "不通过项目", "冻结 SHA256", "机器人", "来源", "逐项核实"]
-        )
-        fill(
-            self.list,
-            [(r.sn, r.model, progress(r), "、".join(r.failures), p["sha256"]) for r, p in entries],
-        )
-        layout.addWidget(self.list)
+        if single:
+            record, preview = entries[0]
+            layout.addWidget(QLabel(f"{record.sn} · {record.model} · {progress(record)}"))
+            form = QFormLayout()
+            layout.addLayout(form)
+            scope = QHBoxLayout()
+            scope.addWidget(QLabel("勾选要更新的项目。所选项目的全部子项（含未测试）随项目提交。"))
+            scope.addStretch()
+            for label, slot in (("全选", self.select_all), ("清空", self.clear_cases)):
+                button = QPushButton(label)
+                button.clicked.connect(slot)
+                scope.addWidget(button)
+            layout.addLayout(scope)
+            cases = [project for project in preview["projects"] if project["present"]]
+            self.details = table(["上传项目", "本次结论", "实际测试结果"])
+            self.details.setRowCount(len(cases))
+            for i, case in enumerate(cases):
+                rows = [preview["rows"][j] for j in case["row_indices"]]
+                parent = next((r for r in rows if r["level"] == "项目"), None)
+                verdict = parent["verdict"] if parent else "见子项"
+                actual = parent["actual_result"] if parent else ""
+                code = case["case_code"]
+                children = len(case["child_indices"])
+                label = f"{code}  {case['name']}" + (
+                    f"（含 {children} 个子项）" if children else ""
+                )
+                item = QTableWidgetItem(label)
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                tested = any(r["verdict"] not in {"未测试", "不适用"} for r in rows)
+                item.setCheckState(Qt.CheckState.Checked if tested else Qt.CheckState.Unchecked)
+                self.case_codes.append(code)
+                self.details.setItem(i, 0, item)
+                self.details.setItem(i, 1, QTableWidgetItem(verdict))
+                result = QTableWidgetItem(actual)
+                result.setToolTip(actual)
+                self.details.setItem(i, 2, result)
+            self.details.resizeColumnsToContents()
+            self.details.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            layout.addWidget(self.details)
+            self.selected_count = QLabel()
+            layout.addWidget(self.selected_count)
+        else:
+            self.list = table(
+                [
+                    "样品 SN",
+                    "机型",
+                    "进度",
+                    "不通过项目",
+                    "冻结 SHA256",
+                    "机器人",
+                    "来源",
+                    "逐项核实",
+                ]
+            )
+            fill(
+                self.list,
+                [
+                    (r.sn, r.model, progress(r), "、".join(r.failures), p["sha256"])
+                    for r, p in entries
+                ],
+            )
+            layout.addWidget(self.list)
         for i, (r, p) in enumerate(entries):
             robot = QLineEdit(r.robot_id)
             robot.setReadOnly(bool(r.robot_id))
@@ -96,7 +154,7 @@ class BatchVerification(QDialog):
             known = (
                 "simulated"
                 if p["simulated_marker"] or r.source_kind == "simulated"
-                else ("real" if r.source_kind in {"ros2", "socketcan"} else "")
+                else ("real" if r.source_kind in {"real", "ros2", "socketcan"} else "")
             )
             source.setCurrentIndex(source.findData(known))
             source.setEnabled(not known)
@@ -104,27 +162,69 @@ class BatchVerification(QDialog):
             self.checks.append(check)
             self.robots.append(robot)
             self.sources.append(source)
-            for j, field in enumerate((robot, source, check), start=5):
-                self.list.setCellWidget(i, j, field)
+            if single:
+                form.addRow("机器人编号", robot)
+                form.addRow("数据来源", source)
+                layout.addWidget(check)
+            else:
+                for j, field in enumerate((robot, source, check), start=5):
+                    self.list.setCellWidget(i, j, field)
             check.toggled.connect(self.validate)
             robot.textChanged.connect(self.validate)
             source.currentIndexChanged.connect(self.validate)
+        if not single:
+            self.list.resizeColumnsToContents()
         self.reason = QLineEdit()
-        self.reason.setPlaceholderText("统一提交说明（每个 SN 分别保存）")
+        if single:
+            self.reason.setText("提交本次整机测试结果")
+            self.reason.setAccessibleName("提交说明")
+        else:
+            self.reason.setPlaceholderText("统一提交说明（每个 SN 分别保存）")
         layout.addWidget(self.reason)
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
         self.buttons.accepted.connect(self.accept)
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setText("确认上传")
         self.buttons.rejected.connect(self.reject)
         self.reason.textChanged.connect(self.validate)
         layout.addWidget(self.buttons)
-        self.resize(960, 420)
+        if single:
+            self.details.itemChanged.connect(self.validate)
+        self.resize(840 if single else 960, 580 if single else 420)
         self.validate()
 
+    def select_all(self):
+        self.set_all_cases(Qt.CheckState.Checked)
+
+    def clear_cases(self):
+        self.set_all_cases(Qt.CheckState.Unchecked)
+
+    def set_all_cases(self, state):
+        self.details.blockSignals(True)
+        try:
+            for row in range(len(self.case_codes)):
+                self.details.item(row, 0).setCheckState(state)
+        finally:
+            self.details.blockSignals(False)
+        self.validate()
+
+    def selected_cases(self):
+        return [
+            code
+            for i, code in enumerate(self.case_codes)
+            if self.details.item(i, 0).checkState() == Qt.CheckState.Checked
+        ]
+
     def validate(self, *_):
+        selected = self.selected_cases()
+        if len(self.entries) == 1:
+            self.selected_count.setText(
+                f"已选 {len(selected)} / {len(self.case_codes)} 项。最新报告保留其他项目上次上传的结果。"
+            )
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
             bool(self.entries and self.reason.text().strip())
+            and (len(self.entries) != 1 or bool(selected))
             and all(
                 c.isChecked() and r.text().strip() and s.currentData()
                 for c, r, s in zip(self.checks, self.robots, self.sources)
@@ -144,6 +244,11 @@ class BatchVerification(QDialog):
                 reason=self.reason.text().strip(),
                 verified=c.isChecked(),
                 completed=c.isChecked(),
+                **(
+                    {"selected_cases": self.selected_cases()}
+                    if len(self.entries) == 1 and len(self.selected_cases()) < len(self.case_codes)
+                    else {}
+                ),
             )
             for (_, p), r, s, c in zip(self.entries, self.robots, self.sources, self.checks)
         ]
@@ -193,8 +298,7 @@ class LocalRecordsPage(QTabWidget):
             ("刷新", self.refresh),
             ("打开结果页", self.open_result),
             ("导出", self.export),
-            ("核实并上传", self.submit_one),
-            ("重新提交", self.submit_one),
+            ("上传结果", self.submit_one),
             ("批量核实上传", self.batch),
             ("重试证据上传", self.retry_evidence),
             ("在平台中打开", self.open_platform),
@@ -280,7 +384,11 @@ class LocalRecordsPage(QTabWidget):
             getattr(win, "session", {}).get("authenticated")
             and getattr(win, "platform_worker", None) is None
         ):
-            win.request("local_reviews", {"backfill": backfill}, lambda _: QTimer.singleShot(0, self.refresh_local))
+            win.request(
+                "local_reviews",
+                {"backfill": backfill},
+                lambda _: QTimer.singleShot(0, self.refresh_local),
+            )
         else:
             self.session_changed()
 
@@ -310,7 +418,8 @@ class LocalRecordsPage(QTabWidget):
                     r.sn,
                     r.model,
                     r.system + (" 🔒" if r.locked else ""),
-                    (r.robot_id or "未知") + (" · simulated（模拟）" if r.source_kind == "simulated" else ""),
+                    (r.robot_id or "未知")
+                    + (" · simulated（模拟）" if r.source_kind == "simulated" else ""),
                     r.last_tested_at,
                     progress(r),
                     "是" if r.edited else "否",
@@ -324,9 +433,22 @@ class LocalRecordsPage(QTabWidget):
             ],
         )
         for i, r in enumerate(rows):
-            self.grid.item(i, 7).setToolTip("最近导出 SHA256：" + r.last_export.get("sha256", "尚未导出"))
-            self.grid.item(i, 8).setToolTip("本机最终版 SHA256：" + r.current_csv_sha256)
-            self.grid.item(i, 9).setToolTip(" · ".join(filter(None, (r.reviewer, r.review_comment))))
+            self.grid.item(i, 7).setToolTip(
+                "最近导出 SHA256：" + r.last_export.get("sha256", "尚未导出")
+            )
+            scope = getattr(r, "selected_cases", None)
+            if scope:
+                self.grid.item(i, 8).setText(
+                    f"{STATES.get(r.upload_state, r.upload_state)} · 最近选传 {len(scope)} 项"
+                )
+            self.grid.item(i, 8).setToolTip(
+                ("最近上传项目：" + "、".join(scope) + "\n" if scope else "")
+                + "本机整份结果 SHA256："
+                + r.current_csv_sha256
+            )
+            self.grid.item(i, 9).setToolTip(
+                " · ".join(filter(None, (r.reviewer, r.review_comment)))
+            )
             for j, state in (
                 (8, r.upload_state),
                 (9, r.review_state),
@@ -351,9 +473,11 @@ class LocalRecordsPage(QTabWidget):
 
     def retry_evidence(self):
         if row := self.single():
+
             def finished(value):
                 self.status.setText(value.get("message") or "证据已上传")
                 QTimer.singleShot(0, self.refresh_local)
+
             self.window().request("retry_evidence", {"sn": row.sn}, finished)
 
     def open_result(self):
@@ -392,19 +516,14 @@ class LocalRecordsPage(QTabWidget):
             )
 
     def submit_one(self):
-        if r := self.single():
-            win = self.window()
-            if hasattr(win, "_local_exported"):
-                self.panel._job(
-                    lambda: self.panel.store.export_result_summary(
-                        r.sn, self.panel.result_summary.export_directory
-                    ),
-                    win._local_exported,
-                )
+        if row := self.single():
+            self.submit_rows([row])
 
     def batch(self):
+        self.submit_rows(self.selected())
+
+    def submit_rows(self, rows):
         win = self.window()
-        rows = self.selected()
         if not rows or not getattr(win, "session", {}).get("can_submit_factory"):
             self.status.setText("请选择记录并登录具备提交权限的平台账号")
             return
@@ -438,8 +557,11 @@ class LocalRecordsPage(QTabWidget):
 
         def confirm(result):
             entries, errors = result
+            if not entries:
+                self.status.setText("\n".join(errors))
+                return
             dialog = BatchVerification(entries, self)
-            if not entries or dialog.exec() != QDialog.DialogCode.Accepted:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
                 self.status.setText("\n".join(errors) or "已取消")
                 return
             payloads = dialog.payloads()
@@ -448,10 +570,18 @@ class LocalRecordsPage(QTabWidget):
                 messages = list(errors)
                 for (r, _), payload in zip(entries, payloads):
                     try:
-                        win.platform_service.operation(
+                        result = win.platform_service.operation(
                             "factory_submit", dict(payload, session_generation=generation)
                         )
-                        messages.append(r.sn + "：已提交")
+                        receipt = result.get("receipt") or {}
+                        if receipt.get("id"):
+                            message = f"平台已接收 · 归档 {receipt['id']}"
+                            if result.get("evidence_status") == "evidence_uploading":
+                                message += " · 证据待补传"
+                        else:
+                            message = "已进入本机待传队列，等待平台回执"
+                        scope = "、".join(payload.get("selected_cases", [])) or "全部项目"
+                        messages.append(f"{payload['robot_id']} · {r.sn} · {scope}：{message}")
                     except Exception as exc:
                         incident = getattr(exc, "incident", None) or new_incident()
                         logging.getLogger("rp1.platform").exception(
@@ -461,12 +591,18 @@ class LocalRecordsPage(QTabWidget):
                         messages.append(f"{r.sn}：{detail}")
                 return {"summary": "\n".join(messages)}
 
-            win.request(
+            def finished(value):
+                self.status.setText(value["summary"])
+                QTimer.singleShot(0, self.refresh_local)
+
+            started = win.request(
                 "batch_factory_submit",
                 {},
-                lambda v: self.status.setText(v["summary"]),
+                finished,
                 local_operation=send,
             )
+            if started is False:
+                self.status.setText("平台正忙，待当前任务结束后再上传。")
 
         self.panel._job(prepare, confirm)
 

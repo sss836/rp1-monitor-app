@@ -79,6 +79,7 @@ _ROLES = {
 _APPROVAL = {"PENDING": "待审核", "APPROVED": "已批准", "REJECTED": "已驳回"}
 _STATES = {
     "upgrade_required": "需升级后重试",
+    "evidence_uploading": "证据待补传", "superseded": "已被后续提交取代",
     "pending": "待处理", "queued": "待处理", "uploading": "上传中",
     "processing": "解析中", "failed": "待处理 · 失败可重试", "sent": "已送达",
     "validating": "平台解析 / 校验中", "blocked": "需核对 · 已隔离（保留原数据）",
@@ -501,7 +502,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_stack.setCurrentWidget(self.local_workbench)
         summary = getattr(self.factory_panel, "result_summary", None)
         if summary:
-            summary.exported.connect(self._local_exported)
+            summary.exported.connect(self._report_exported)
         if hasattr(self.factory_panel, "sn_changed"):
             self.factory_panel.sn_changed.connect(self._source_changed)
         for field in (self.factory_source, self.factory_robot):
@@ -1503,12 +1504,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._archives = []
         self._next_cursor = None
         rows_into(self.results_table, [])
-        self.domain_heading.setText("研发测试" if domain == "RESEARCH" else "工厂测试")
-        self.domain_description.setText("从已有记录建立可追溯的测试结果" if domain == "RESEARCH" else "逐项核对本次整机测试，再提交结果")
+        self.domain_heading.setText("研发测试" if domain == "RESEARCH" else "工厂平台")
+        self.domain_description.setText("从已有记录建立可追溯的测试结果" if domain == "RESEARCH" else "查看已归档的测试结果、待传任务，或导入已有 CSV")
+        self.workspace_tabs.setTabText(0, "本次测试" if domain == "RESEARCH" else "导入结果 CSV")
         self.domain_forms.setCurrentIndex(0 if domain == "RESEARCH" else 1)
         self.platform_stack.setCurrentWidget(self.workspace)
         permission = "can_submit_factory" if domain == "FACTORY" else "can_submit_research"
-        self.workspace_tabs.setCurrentIndex(0 if self.session.get(permission) else 1)
+        self.workspace_tabs.setCurrentIndex(0 if domain == "RESEARCH" and self.session.get(permission) else 1)
         self._prefill_factory_identity()
         self._update_platform_actions()
 
@@ -1701,6 +1703,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 self.factory_robot_selector.blockSignals(True)
                 self.factory_robot_selector.setCurrentIndex(index)
                 self.factory_robot_selector.blockSignals(False)
+
+    @Slot(str)
+    def _report_exported(self, path):
+        if self.session.get("system") == "MFG":
+            self.factory_panel.notice.setText(f"已导出 {Path(path).name}。可在「本机测试记录」选择 SN 上传。")
+            return
+        self._local_exported(path)
 
     @Slot(str)
     def _local_exported(self, path):
@@ -2200,7 +2209,19 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
     def _tasks_loaded(self, value):
         self._tasks = value.get("items", [])
-        rows_into(self.tasks_table, [("工厂" if row.get("domain") == "FACTORY" else "研发", row.get("filename") or row.get("sha256"), _STATES.get(row.get("status"), row.get("status")), row.get("archive_id") or "尚未确认送达", "；".join(filter(None, (row.get("last_error"), {"none": "未关联追溯清单", "pending": "追溯清单待补传", "sent": "追溯清单已关联"}.get(row.get("trace_status", "none"), "") if row.get("domain") == "FACTORY" else "")))) for row in self._tasks])
+        rows = []
+        for task in self._tasks:
+            factory = task.get("domain") == "FACTORY"
+            details = [task.get("last_error")]
+            if factory:
+                scope = task.get("selected_cases")
+                details.append(("本次选传：" + "、".join(scope)) if scope else "全部项目")
+                details.append({"none": "未关联追溯清单", "pending": "追溯清单待补传",
+                                "sent": "追溯清单已关联"}.get(task.get("trace_status", "none")))
+            rows.append(("工厂" if factory else "研发", task.get("filename") or task.get("sha256"),
+                         _STATES.get(task.get("status"), task.get("status")), task.get("archive_id") or "尚未确认送达",
+                         "；".join(filter(None, details))))
+        rows_into(self.tasks_table, rows)
         self.platform_notice.setText("已读取当前平台账号的本机提交任务。传输状态不等于审批通过。")
 
     def retry_task(self):

@@ -1,6 +1,7 @@
 """Native SSH lifecycle controls for the robot's independent telemetry collector."""
 
 import json
+import logging
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -19,12 +20,13 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .logging_setup import new_incident, registry, scrub
 from .ssh_transport import HostKeyRequired
 
 _WORKERS = set()
 _MANAGED_ROOT = "~/.local/share/rp1-collector-managed"
 _UPLOAD_ROOT = "~/.cache/rp1-collector-upload"
-_LABELS = {"status": "刷新状态", "install": "安装采集端", "update": "更新采集端",
+_LABELS = {"status": "刷新状态", "install": "安装采集端", "update": "更新采集端", "set_sample_sn": "登记或修改样品 SN",
            "start": "启动采集端", "stop": "停止采集端", "uninstall": "卸载并清除机器人数据"}
 
 
@@ -40,12 +42,14 @@ class CollectorWorker(QThread):
     failed = Signal(str)
     host_key_required = Signal(str, str)
 
-    def __init__(self, target, password, known_hosts, confirmed_fingerprint, action, bundle, robot_id):
+    def __init__(self, target, password, known_hosts, confirmed_fingerprint, action, bundle, robot_id,
+                 **sample_fields):
         # A pending operation must survive the owner widget until finished.
         super().__init__()
         self.target, self.password = target, password
         self.known_hosts, self.confirmed_fingerprint = known_hosts, confirmed_fingerprint
         self.action, self.bundle, self.robot_id = action, bundle, robot_id
+        self.sample_fields = sample_fields
 
     def run(self):
         manager = None
@@ -55,17 +59,23 @@ class CollectorWorker(QThread):
             manager = CollectorManager(self.target, self.password, self.known_hosts,
                                        confirmed_fingerprint=self.confirmed_fingerprint)
             result = manager.run(self.action, bundle_path=self.bundle, robot_id=self.robot_id,
-                                 confirm_delete=self.action == "uninstall")
+                                 confirm_delete=self.action == "uninstall", **self.sample_fields)
             if not isinstance(result, dict):
                 raise ValueError("机器人采集端返回格式无效；请刷新状态核对实际结果")
             self.completed.emit(result)
         except HostKeyRequired as error:
             self.host_key_required.emit(error.host, error.fingerprint)
         except Exception as error:
-            detail = str(error)
-            if self.password:
-                detail = detail.replace(self.password, "[已隐藏]")
-            self.failed.emit(detail or "操作未完成；请刷新状态核对机器人")
+            incident = new_incident()
+            with registry.using(self.password):
+                detail = scrub(str(error))
+                if self.password:
+                    detail = detail.replace(self.password, "[已隐藏]")
+                logging.getLogger("rp1.collector").error(
+                    "collector.operation_failed", extra={"incident": incident},
+                    exc_info=(type(error), ValueError(detail), error.__traceback__),
+                )
+                self.failed.emit(f"{detail or '请刷新状态核对机器人'}（诊断编号 {incident}）")
         finally:
             try:
                 if manager is not None:
@@ -109,7 +119,15 @@ class CollectorDialog(QDialog):
         self.robot_id.setPlaceholderText("机器人编号；安装时必填")
         self.robot_id.setAccessibleName("采集端机器人编号")
         form.addRow("采集端机器人编号", self.robot_id)
-        form.addRow("", label("刷新状态可读取已安装编号；测试样品编号在整机测试中填写。"))
+        self.sample_sn = QLineEdit()
+        self.sample_sn.setPlaceholderText("安装时填写；刷新状态可读取已登记的 SN")
+        self.sample_sn.setAccessibleName("采集端样品 SN")
+        self.save_sn_button = QPushButton(_LABELS["set_sample_sn"] + "…")
+        self.save_sn_button.clicked.connect(lambda: self.request("set_sample_sn"))
+        sn_row = QHBoxLayout()
+        sn_row.addWidget(self.sample_sn, 1)
+        sn_row.addWidget(self.save_sn_button)
+        form.addRow("样品 SN", sn_row)
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.setPlaceholderText("仅当前窗口使用，关闭后清除，不保存")
@@ -166,6 +184,7 @@ class CollectorDialog(QDialog):
         body.addLayout(close_row)
         self.target.textChanged.connect(self.target_changed)
         self.robot_id.textChanged.connect(lambda: setattr(self, "snapshot", None))
+        self.robot_id.textEdited.connect(self.sample_sn.clear)
 
     def target_changed(self):
         self.snapshot = None
@@ -175,6 +194,7 @@ class CollectorDialog(QDialog):
         self.trust_label.hide()
         self.password.clear()
         self.robot_id.clear()
+        self.sample_sn.clear()
         self.fingerprint_label.setText("SSH目标已变更；请核对新机器人编号并重新输入密码。")
         self.status.setText("SSH目标已变更，原机器人状态已清除。")
         self.log.clear()
@@ -189,7 +209,8 @@ class CollectorDialog(QDialog):
         robot_id = self.robot_id.text().strip() or "以已安装配置为准"
         descriptions = {
             "install": "创建独立采集目录、虚拟环境和配置，安装离线依赖。安装后由你点击启动。",
-            "update": "更新受管采集程序和独立依赖，保留已有配置及测试数据。运行中的采集端须先停止。",
+            "update": "更新受管采集程序和独立依赖，沿用机器人上已登记的样品 SN、配置及测试数据。运行中的采集端须先停止。",
+            "set_sample_sn": "后续保存的整机结果将归入新 SN。原样品的结果仍按原 SN 查询。",
             "start": "在机器人后台启动采集，监听 8891；关闭 SSH 后继续运行。本操作不设置开机自启。",
             "stop": "停止本工具管理的采集进程，记录暂时中断；已有文件保留。",
             "uninstall": "停止本工具管理的采集进程，并删除机器人上本工具的程序、配置、缓存、日志和全部测试数据。此操作不可恢复；电脑中已接收的结果保留。",
@@ -202,10 +223,17 @@ class CollectorDialog(QDialog):
                   + "\n\n本入口仅管理采集端。卸载同时清理已识别且编号匹配的旧采集安装；不会根据目录名称猜测归属。")
         if action in {"install", "update"}:
             detail += "\n离线包：" + (self.bundle.text().strip() or "随上位机交付的默认包")
+        if action == "install":
+            detail += "\n样品 SN：" + self.sample_sn.text().strip()
+        if action == "set_sample_sn":
+            old = self.snapshot.get("sample_sn") or "未登记"
+            detail = (f"SSH：{target}\n机器人编号：{robot_id}\n原样品 SN：{old}\n"
+                      f"新样品 SN：{self.sample_sn.text().strip()}\n\n{descriptions[action]}")
         box = QMessageBox(QMessageBox.Icon.Warning if action == "uninstall" else QMessageBox.Icon.Question,
                           _LABELS[action], detail,
                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, self)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        box.setTextFormat(Qt.TextFormat.PlainText)
         return box.exec() == QMessageBox.StandardButton.Yes
 
     def request(self, action):
@@ -217,6 +245,22 @@ class CollectorDialog(QDialog):
         if action != "status" and not self.robot_id.text().strip():
             self.status.setText("请填写这台机器人的编号，或先刷新状态读取已安装配置。")
             return
+        sample_fields = {}
+        if action in {"install", "set_sample_sn"}:
+            sample_sn = self.sample_sn.text().strip()
+            if not sample_sn:
+                self.status.setText("请填写样品 SN。")
+                return
+            sample_fields["sample_sn"] = sample_sn
+            if action == "set_sample_sn":
+                if (not self.snapshot or "sample_sn" not in self.snapshot or
+                        self.snapshot.get("robot_id") != self.robot_id.text().strip()):
+                    self.status.setText("请先刷新状态，核对已安装的机器人编号和原样品 SN。")
+                    return
+                if self.snapshot["sample_sn"] == sample_sn:
+                    self.status.setText("该样品 SN 已登记。")
+                    return
+                sample_fields["expected_sample_sn"] = self.snapshot["sample_sn"]
         if action == "uninstall" and (not self.snapshot or
                                       self.snapshot.get("robot_id") != self.robot_id.text().strip()):
             self.status.setText("卸载前请先刷新状态，核对本机器人编号和将删除的实际目录。")
@@ -232,7 +276,7 @@ class CollectorDialog(QDialog):
             return
         worker = CollectorWorker(self.target.text().strip(), self.password.text(), self.known_hosts,
                                  self.fingerprint if self.trust.isChecked() else "", action,
-                                 Path(bundle) if bundle else None, self.robot_id.text().strip())
+                                 Path(bundle) if bundle else None, self.robot_id.text().strip(), **sample_fields)
         self.worker = worker
         self.operation_succeeded = False
         _WORKERS.add(worker)
@@ -250,13 +294,19 @@ class CollectorDialog(QDialog):
         self.log.appendPlainText(json.dumps(result, ensure_ascii=False, indent=2))
         if result.get("robot_id") and not self.robot_id.text().strip():
             self.robot_id.setText(str(result["robot_id"]))
+        if "deleted_paths" in result:
+            self.sample_sn.clear()
+        elif result.get("robot_id") == self.robot_id.text().strip() and "sample_sn" in result:
+            self.sample_sn.setText(result["sample_sn"] or "")
         self.snapshot = result
         if "installed" in result:
-            installed = "已安装" if result["installed"] else "未安装"
-            running = "运行中" if result.get("running") else "未运行"
+            legacy = result.get("legacy_installations", [])
+            installed = "已安装" if result["installed"] else ("检测到旧安装" if legacy else "未安装")
+            running = "运行中" if result.get("running") or (not result["installed"] and any(item["running"] for item in legacy)) else "未运行"
             build = str(result.get("bundle_sha256") or "")[:12]
             version = str(result.get("version") or "未知") + (f" / {build}" if build else "")
-            self.status.setText(f"{installed} · {running} · 版本 {version} · "
+            sample = " · 样品 SN " + (result.get("sample_sn") or "未登记") if "sample_sn" in result else ""
+            self.status.setText(f"{installed} · {running} · 版本 {version}{sample} · "
                                 + str(result.get("message", "操作回执已收到，请按状态继续。")))
         else:
             self.status.setText(str(result.get("message", "操作回执已收到，请刷新状态核对。")))
@@ -288,7 +338,7 @@ class CollectorDialog(QDialog):
         self.set_busy(False)
 
     def set_busy(self, busy):
-        for widget in (self.target, self.robot_id, self.password, self.bundle, self.browse,
+        for widget in (self.target, self.robot_id, self.sample_sn, self.save_sn_button, self.password, self.bundle, self.browse,
                        self.trust, self.close_button, *self.buttons.values()):
             widget.setEnabled(not busy)
         self.progress.setRange(0, 0 if busy else 1)

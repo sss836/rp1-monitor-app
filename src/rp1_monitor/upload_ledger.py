@@ -1,5 +1,6 @@
 """Durable local submission history; each status transition is retained."""
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -55,6 +56,10 @@ class UploadLedger:
                   status TEXT NOT NULL CHECK(status IN ('queued','uploading','pending_review','approved','rejected','failed','superseded','evidence_uploading','evidence_ready')),
                   review_revision INTEGER, reviewer TEXT, review_comment TEXT,
                   submitted_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_error TEXT, review_state TEXT)""")
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(upload_ledger)")}
+            for name in ("selected_cases", "original_csv_sha256"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE upload_ledger ADD COLUMN {name} TEXT")
             if migrate:
                 columns = ",".join(r["name"] for r in db.execute("PRAGMA table_info(upload_ledger_u2)"))
                 db.execute(f"INSERT INTO upload_ledger ({columns}) SELECT {columns} FROM upload_ledger_u2")
@@ -89,13 +94,23 @@ class UploadLedger:
             previous = db.execute(
                 "SELECT * FROM upload_ledger WHERE sn=? AND status!='superseded'", (sn,)
             ).fetchall()
+            cases = meta.get("selected_cases")
             for row in previous:
+                if cases:
+                    prior = json.loads(row["selected_cases"]) if row["selected_cases"] else None
+                    # A partial receipt cannot replace other already archived cases.
+                    # Prevent an older overlapping pending task later restoring stale rows.
+                    if row["archive_id"]:
+                        if not prior or not set(prior).issubset(cases):
+                            continue
+                    elif prior and set(prior).isdisjoint(cases):
+                        continue
                 self._transition(db, row, "superseded", detail=task_key)
                 db.execute("UPDATE evidence_tasks SET status='superseded' WHERE task_key=?", (row["task_key"],))
             ledger_id = db.execute(
                 """INSERT INTO upload_ledger(sn,system,platform_url,account_id,account_name,
-                source_id,csv_sha256,trace_sha256,task_key,status,submitted_at,updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?)""",
+                source_id,csv_sha256,trace_sha256,task_key,status,submitted_at,updated_at,selected_cases,original_csv_sha256)
+                VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
                 (
                     sn,
                     system,
@@ -108,19 +123,34 @@ class UploadLedger:
                     task_key,
                     at,
                     at,
+                    json.dumps(cases) if cases else None,
+                    meta.get("original_csv_sha256"),
                 ),
             ).lastrowid
+            frozen = meta.get("frozen_evidence")
+            if frozen:
+                sha = frozen["bundle_sha256"]
+                path = self.path.parent / "evidence-bundles" / f"{hashlib.sha256(sn.encode()).hexdigest()}-{sha}.tar"
+                db.execute("""INSERT INTO evidence_tasks(task_key,bundle_sha256,bundle_bytes,manifest_sha256,path,status)
+                    VALUES(?,?,?,?,?,'uploading')""", (task_key, sha, frozen["bundle_bytes"], frozen["manifest_sha256"], str(path)))
             db.execute(
                 """INSERT INTO upload_ledger_events(ledger_id,at,to_status,detail) VALUES(?,?,'queued',?)""",
                 (
                     ledger_id,
                     at,
                     json.dumps(
-                        {k: meta.get(k) for k in ("verified", "completed", "reason")},
+                        {k: meta[k] for k in ("verified", "completed", "reason", "selected_cases", "original_csv_sha256") if k in meta},
                         ensure_ascii=False,
                     ),
                 ),
             )
+
+    def mark_superseded_outbox(self, box, sn):
+        """Reconcile after a crash or after a newer choice replaced a queued task."""
+        with private_db(self.path) as db, box.db:
+            box.db.executemany("""UPDATE tasks SET status='superseded' WHERE task_key=?
+                                  AND status IN ('pending','blocked')""",
+                               db.execute("SELECT task_key FROM upload_ledger WHERE sn=? AND status='superseded'", (sn,)))
 
     @staticmethod
     def _transition(db, row, status, detail=None, **fields):

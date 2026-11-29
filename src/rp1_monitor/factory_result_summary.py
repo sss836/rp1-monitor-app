@@ -669,7 +669,7 @@ def _motion_row(store, row, segments, summaries, conclusion, *, stunt=False):
                        for record in measured], relevant]
 
 
-def report_rows(store, sn):
+def report_rows(store, sn, *, include_robot_inputs=False):
     sn = store.validate_sn(sn)
     with store.lock:
         board = store.board_snapshot(sn)
@@ -683,7 +683,7 @@ def report_rows(store, sn):
         check = calibration or angle_check or zero_check
         dof = model["dof"] if model else check["report"]["dof"] if check else 24
         identity = board or (segments[0] if segments else soc[0] if soc else None)
-        binding = {key: identity[key] for key in ("robot_id", "source_kind")} if identity else None
+        binding = {key: identity[key] for key in ("robot_id", "source_kind")} if identity else store.sn_identity(sn)
         summaries = {segment["segment_id"]: _motion_summary(store, segment) for segment in segments}
         conclusions = {entry["item"]: json.loads(entry["payload"]) for entry in store.db.execute(
             "SELECT item,payload FROM results WHERE sn=? ORDER BY rowid", (sn,))}
@@ -813,6 +813,11 @@ def report_rows(store, sn):
         if dof == 28:
             by_key["SYS-011"].update(verdict="不适用", actual_result="本SN本地机型为28轴，UFO特技不适用。")
         edits = {entry["row_key"]: entry for entry in store.db.execute("SELECT row_key,source_token,fields FROM report_edits WHERE sn=?", (sn,))}
+        from .robot_result_sync import project_row, source_clocks
+
+        cached = {entry[0]: json.loads(entry[1]) for entry in store.db.execute(
+            "SELECT row_key,payload FROM robot_result_cache WHERE sn=?", (sn,))}
+        clocks = source_clocks(store, sn) if cached or include_robot_inputs else None
         pending_transaction = store.db.in_transaction
         for row in rows:
             inputs = row.pop("_inputs")
@@ -859,8 +864,24 @@ def report_rows(store, sn):
                     if fields.get("criterion") == former_rule:
                         fields["criterion"] = current_rule
                     row.update(fields, edited=True)
+            if row["edited"] and not row["source_kind"] and binding and binding["source_kind"] == "simulated":
+                row["source_kind"] = "simulated"
             if dof == 28 and row["row_key"] == "SYS-011":
                 row["verdict"] = "不适用"
+            if clocks is not None and binding:
+                project_row(store, sn, dof, binding["robot_id"], row, inputs, clocks, edit,
+                            cached.pop(row["row_key"], None), syncing=include_robot_inputs)
+        # Preserve the fixed upload template. Robot-only subtests travel inside the
+        # corresponding project with their original timestamps and record IDs.
+        for key, entry in sorted(cached.items()):
+            project, separator, _ = key.partition("/")
+            if separator and project in by_key:
+                parent = by_key[project]
+                parent.setdefault("robot_subitems", []).append(entry)
+                detail = entry["row"]
+                parent["robot_subitem_summary"] = parent.get("robot_subitem_summary", "") + (
+                    f"\n\n机器人子项 {key} · {detail.get('test_name', '')} · {entry['observed_at']}"
+                    f" · {detail['verdict']}\n{detail.get('actual_result', '')}")
         if not pending_transaction:
             store.db.commit()
         return rows
@@ -923,6 +944,8 @@ def save_report_edits(store, sn, edits, station_id=""):
                 validated.append((sn, key, edit["source_token"], _json(merged), before, merged, reason.strip()))
         with store.db:
             store.db.execute("INSERT INTO report_settings VALUES('station_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (station_id.strip(),))
+            if validated:
+                store._remember_manual_origin(sn)
             for entry in validated:
                 trace.append_edit(store.db, entry[0], entry[1], entry[2], entry[4], entry[5], entry[6])
             store.db.executemany("INSERT INTO report_edits VALUES(?,?,?,?) ON CONFLICT(sn,row_key) DO UPDATE SET source_token=excluded.source_token,fields=excluded.fields", [entry[:4] for entry in validated])
@@ -939,6 +962,10 @@ def _csv_text(value):
 def _csv_rows(store, sn):
     rows = report_rows(store, sn)
     for row in rows:
+        if row.get("robot_subitem_summary"):
+            row["actual_result"] += row["robot_subitem_summary"]
+        if row.get("robot_summary"):
+            row["notes"] = "\n".join(filter(None, (row["notes"], row["robot_summary"])))
         if row.get("soc_summary"):
             row["actual_result"] = row["soc_summary"] + "\n\n" + row["actual_result"]
         if row.get("zero_reference_summary"):

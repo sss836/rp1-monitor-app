@@ -538,6 +538,7 @@ class FactoryStore:
     def __init__(self, directory, *, free_test=False, workstation_type="MFG"):
         self.workstation_type = workstation_type
         self.free_test = free_test
+        self.manual_preview = None
         self.directory = Path(directory).expanduser().resolve()
         if free_test:
             self.directory = self.directory.with_name(self.directory.name + "-free-tests")
@@ -595,6 +596,13 @@ class FactoryStore:
             sn TEXT, platform_url TEXT, work_order_no TEXT, model TEXT NOT NULL,
             checked_at TEXT NOT NULL, checked_by TEXT NOT NULL, exception INTEGER NOT NULL,
             PRIMARY KEY(sn,platform_url));
+            CREATE TABLE IF NOT EXISTS manual_sample_origin (
+                sn TEXT PRIMARY KEY, robot_id TEXT NOT NULL, source_kind TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS robot_result_cache (
+                sn TEXT NOT NULL, row_key TEXT NOT NULL, observed_at TEXT NOT NULL,
+                record_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(sn,row_key));
+            CREATE TABLE IF NOT EXISTS robot_sample_binding (
+                sample_id TEXT PRIMARY KEY, robot_id TEXT NOT NULL, synced_generation INTEGER);
             CREATE TABLE IF NOT EXISTS sn_models (
                 sn TEXT PRIMARY KEY, dof INTEGER NOT NULL CHECK(dof IN (24,28)));
             CREATE TABLE IF NOT EXISTS dexhand_checks (
@@ -823,7 +831,20 @@ class FactoryStore:
                                  [*previous.get("attachment_ids", []), attachment["attachment_id"]], completed=False)
             return dict(segment_count=len(ids), duration_satisfied=enough)
 
+    def _remember_manual_origin(self, sn):
+        preview = self.manual_preview
+        if preview and preview[0] == sn:
+            _, robot, source = preview
+            self._check_identity(sn, robot, source)
+            self.db.execute("INSERT OR IGNORE INTO manual_sample_origin VALUES(?,?,?)", preview)
+
     def _check_identity(self, sn, robot_id, source_kind):
+        origin = self.db.execute("SELECT robot_id,source_kind FROM manual_sample_origin WHERE sn=?", (sn,)).fetchone()
+        if origin and tuple(origin) != (robot_id, source_kind):
+            raise ValueError("该SN已有人工作业记录关联其他机器人或数据来源")
+        paired = self.db.execute("SELECT robot_id FROM robot_sample_binding WHERE sample_id=?", (sn,)).fetchone()
+        if paired and (paired[0] != robot_id or source_kind != "ros2"):
+            raise ValueError("该SN已绑定其他机器人或数据来源，请核对机器人登记的SN")
         hand = self.db.execute("SELECT robot_id,source_kind FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone()
         if hand and tuple(hand) != (robot_id, source_kind):
             raise ValueError("该SN已有其他机器人或来源的灵巧手记录")
@@ -856,7 +877,13 @@ class FactoryStore:
                 observation = json.loads(row["payload"])
                 return {key: observation[key] for key in ("robot_id", "source_kind")}
             hand = self.db.execute("SELECT robot_id,source_kind FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone()
-            return dict(hand) if hand else None
+            if hand:
+                return dict(hand)
+            origin = self.db.execute("SELECT robot_id,source_kind FROM manual_sample_origin WHERE sn=?", (sn,)).fetchone()
+            if origin:
+                return dict(origin)
+            paired = self.db.execute("SELECT robot_id FROM robot_sample_binding WHERE sample_id=?", (sn,)).fetchone()
+            return {"robot_id": paired[0], "source_kind": "ros2"} if paired else None
 
     def save_dexhand(self, sn, robot_id, source_kind, capture):
         from .dexhand_test import RULE, evaluate
@@ -1192,6 +1219,7 @@ class FactoryStore:
                     completed = False
             payload = dict(result_id=str(uuid4()), sn=sn, item=item, status=status, notes=notes, segment_ids=segment_ids, attachment_ids=attachment_ids, created_at=_now(), conclusion_source="human", completed=completed)
             with self.db:
+                self._remember_manual_origin(sn)
                 self.db.execute("INSERT INTO results VALUES(?,?,?,?,?)", (payload["result_id"], sn, item, payload["created_at"], _json(payload)))
             return payload
 
@@ -1301,6 +1329,7 @@ class FactoryStore:
             raise ValueError("亮灯结果必须由人员明确确认")
         observed_at = _now()
         with self.lock, self.db:
+            self._remember_manual_origin(sn)
             self.db.execute("INSERT INTO light_observations(sn,observed_at,lit) VALUES(?,?,?)", (sn, observed_at, int(lit)))
         return {"sn": sn, "observed_at": observed_at, "lit": lit, "source": "operator"}
 
@@ -1318,6 +1347,7 @@ class FactoryStore:
                        case_code=ESTOP_PAIRING_CASE_CODE, status=status, observed_at=_now(),
                        conclusion_source="human")
         with self.lock, self.db:
+            self._remember_manual_origin(sn)
             self.db.execute("INSERT INTO estop_pairing_checks(sn,observed_at,payload) VALUES(?,?,?)",
                             (sn, payload["observed_at"], _json(payload)))
         return payload
@@ -1341,6 +1371,7 @@ class FactoryStore:
                        segment_ids=[], attachment_ids=[], created_at=observed_at,
                        conclusion_source="human", completed=completed)
         with self.lock, self.db:
+            self._remember_manual_origin(sn)
             self.db.execute("INSERT INTO calibration_confirmations(sn,observed_at,completed) VALUES(?,?,?)", (sn, observed_at, int(completed)))
             self.db.execute("INSERT INTO results VALUES(?,?,?,?,?)", (payload["result_id"], sn, 2, observed_at, _json(payload)))
         return {"sn": sn, "observed_at": observed_at, "completed": completed, "source": "operator"}
@@ -1407,6 +1438,7 @@ class FactoryStore:
                            notes=notes, segment_ids=segment_ids, observed_at=_now(),
                            conclusion_source="human", soc_observation_ids=soc_observation_ids)
             with self.db:
+                self._remember_manual_origin(sn)
                 self.db.execute("INSERT INTO functional_checks(sn,kind,observed_at,payload) VALUES(?,?,?,?)",
                                 (sn, kind, payload["observed_at"], _json(payload)))
             return payload
@@ -1459,7 +1491,7 @@ class FactoryStore:
 
     def roster(self):
         with self.lock:
-            rows = self.db.execute("SELECT sn FROM segments UNION SELECT sn FROM results UNION SELECT sn FROM attachments UNION SELECT sn FROM board_snapshots UNION SELECT sn FROM calibration_checks UNION SELECT sn FROM light_observations UNION SELECT sn FROM sn_models UNION SELECT sn FROM functional_checks UNION SELECT sn FROM soc_observations UNION SELECT sn FROM estop_pairing_checks UNION SELECT sn FROM dexhand_checks ORDER BY sn").fetchall()
+            rows = self.db.execute("SELECT sample_id AS sn FROM robot_sample_binding UNION SELECT sn FROM segments UNION SELECT sn FROM results UNION SELECT sn FROM attachments UNION SELECT sn FROM board_snapshots UNION SELECT sn FROM calibration_checks UNION SELECT sn FROM light_observations UNION SELECT sn FROM sn_models UNION SELECT sn FROM functional_checks UNION SELECT sn FROM soc_observations UNION SELECT sn FROM estop_pairing_checks UNION SELECT sn FROM dexhand_checks ORDER BY sn").fetchall()
             return [dict(sn=row["sn"], segment_count=len(self.list_segments(row["sn"])), items=[dict(item=result["item"], status=result["status"], completed=result["completed"]) for result in self.results(row["sn"])]) for row in rows]
 
     def metrics(self, segment_id):

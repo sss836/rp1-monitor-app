@@ -135,7 +135,7 @@ def _local_report_only(url):
     raise ValueError("整机报告仅使用内嵌数据")
 
 
-def export_test_report(store, sn, output_dir, *, file_format="html", generated=None):
+def export_test_report(store, sn, output_dir, *, file_format="html", generated=None, selected_cases=None):
     if file_format not in ("html", "pdf"):
         raise ValueError("报告格式须为 HTML 或 PDF")
     sn = store.validate_sn(sn)
@@ -150,6 +150,14 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         history = _result_history(store.db, sn)
         identity = store.sn_identity(sn) or {}
     generated = generated or datetime.now().astimezone()
+    if selected_cases is not None:
+        rows = [r for r in rows if r["case_code"] in selected_cases]
+        if not rows:
+            raise ValueError("报告没有所选项目")
+        history = [r for r in history if r[0].split("/", 1)[0] in selected_cases]
+        segments = [s for s in segments if MOTION_CASE_CODES[s["test_type"]] in selected_cases]
+        if "SYS-008" not in selected_cases:
+            observations = []
     projects = [r for r in rows if r["level"] == "项目"]
     totals = Counter(r["verdict"] for r in projects)
     simulated = (identity.get("source_kind") == "simulated" or
@@ -161,6 +169,8 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
              f"<h1>RP1 整机测试报告</h1><p>样品 SN <b class='sample-id'>{_text(sn)}</b> · {_text(rows[0]['model'])} · "
              f"机器人 {_text(identity.get('robot_id'))} · 上位机 {_text(rows[0]['station_id'])}<br>"
              f"生成时间 {generated.isoformat(timespec='seconds')}</p>"]
+    if selected_cases is not None:
+        parts.append("<p>本次上传项目：" + _text("、".join(sorted(selected_cases))) + "</p>")
     if simulated:
         parts.append('<p class="alert">包含模拟数据（simulated），实机验收请核对来源。</p>')
     parts.extend(['<section class="overview"><h2>测试项目</h2><p>' + "　".join(f"{_text(k)} {v} 项" for k, v in totals.items()) + "</p>",
@@ -168,21 +178,25 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
                          ((r["case_code"], r["test_name"], r["verdict"], r["operator"], r["started_at"], r["ended_at"])
                           for r in projects), "暂无项目。"), '</section><section class="details"><h2>逐项结果与关键数据</h2>'])
     for r in rows:
-        actual = "\n".join(filter(None, (r.get("zero_reference_summary"), r.get("soc_summary"), r["actual_result"])))
+        actual = "\n".join(filter(None, (r.get("zero_reference_summary"), r.get("soc_summary"), r["actual_result"], r.get("robot_subitem_summary"))))
         parts.append(f"<article><h3>{_text(r['row_key'])} · {_text(r['test_name'])}</h3>")
         parts.append(_table(("来源", "来源结论", "最终结论", "实际结果", "测试标准", "备注"),
                             [(r["source_kind"], r.get("original_verdict", r["verdict"]), r["verdict"],
-                              actual, r["criterion"], r["notes"])], "") + "</article>")
+                              actual, r["criterion"], "\n".join(filter(None, (r["notes"], r.get("robot_summary")))))], "") + "</article>")
     parts.extend(['</section><section class="audit"><h2>结论历史</h2>',
                   _table(("项目 / 来源 ID", "上位机记录时间", "记录类型", "当时结论", "人员 / 账号", "来源或改判原因"),
-                         history, "没有已归档的结论变更记录。"),
-                  '</section><section class="motion"><h2>运动记录与曲线</h2>'])
-    if segments:
-        parts.append("<p>曲线按片段展示。横轴为记录开始后的秒数，纵轴单位见图。折线显示分桶均值，竖线标记桶内极值，采样缺失处保留断点。</p>")
-        parts.extend(_motion(store, seg) for seg in segments)
-    else:
-        parts.append("<p>本机尚未取回此 SN 的运动片段。</p>")
-    parts.extend(['</section><section class="battery">', _battery(check, observations), "</section></body></html>"])
+                         history, "没有已归档的结论变更记录。"), "</section>"])
+    if selected_cases is None or set(selected_cases).intersection(MOTION_CASE_CODES.values()):
+        parts.append('<section class="motion"><h2>运动记录与曲线</h2>')
+        if segments:
+            parts.append("<p>曲线按片段展示。横轴为记录开始后的秒数，纵轴单位见图。折线显示分桶均值，竖线标记桶内极值，采样缺失处保留断点。</p>")
+            parts.extend(_motion(store, seg) for seg in segments)
+        else:
+            parts.append("<p>本机尚未取回此 SN 的运动片段。</p>")
+        parts.append("</section>")
+    if selected_cases is None or "SYS-008" in selected_cases:
+        parts.extend(['<section class="battery">', _battery(check, observations), "</section>"])
+    parts.append("</body></html>")
     output = Path(output_dir).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     label = "".join(c if c.isalnum() or c in "._-" else "_" for c in sn[:40])

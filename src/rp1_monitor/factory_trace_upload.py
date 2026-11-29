@@ -85,6 +85,49 @@ def validate_trace(raw, csv_raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def select_project_rows(raw, selected_cases):
+    """Project frozen CSV rows, preserving their order, quoting semantics and IDs."""
+    from .factory_bridge import CSV_COLUMNS
+    from .factory_result_summary import _rules
+
+    rules = _rules()["rows"]
+    projects = {r["case_code"] for r in rules if r["level"] == "项目"}
+    if (not isinstance(selected_cases, list) or not selected_cases
+            or any(not isinstance(code, str) or code not in projects for code in selected_cases)
+            or len(set(selected_cases)) != len(selected_cases)):
+        raise BridgeError("invalid_selected_cases")
+    source = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+    if tuple(next(source, [])) != CSV_COLUMNS:
+        raise BridgeError("invalid_17_column_csv")
+    chosen = set(selected_cases)
+    rows = [row for row in source if row[7] in chosen]
+    children = {(r["case_code"], r["source_id"]) for r in rules if r["level"] == "子项"}
+    parent_codes = [row[7] for row in rows if row[6] == "项目"]
+    if (sorted(parent_codes) != sorted(chosen)
+            or any(row[4] != "SYS" or row[6] not in {"项目", "子项"}
+                   or row[6] == "子项" and (row[7], row[8]) not in children for row in rows)
+            or len({r[0] for r in rows}) != len(rows)
+            or len({(r[7], r[6], r[8]) for r in rows}) != len(rows)):
+        raise BridgeError("invalid_selected_cases")
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(CSV_COLUMNS)
+    writer.writerows(rows)
+    return stream.getvalue().encode("utf-8-sig")
+
+
+def select_trace_projects(trace, selected_cases, csv_sha256):
+    """Scope both audit histories to the exact rows carried by this revision."""
+    rows = [row for row in trace["rows"] if row["case_code"] in selected_cases]
+    keys = {r["row_key"] for r in rows}
+    edits = [r for r in trace["edit_history"] if r["row_key"] in keys]
+    sources = [r for r in trace["source_history"] if r["row_key"] in keys]
+    snapshot_at = max([r["observed_at"] for r in sources] + [r["changed_at"] for r in edits],
+                      default=trace["created_at"])
+    return {**trace, "csv_sha256": csv_sha256, "created_at": snapshot_at,
+            "rows": rows, "edit_history": edits, "source_history": sources}
+
+
 def read_trace(csv_path, csv_raw):
     path = Path(str(csv_path) + ".trace.json")
     # A broken symlink is not a missing optional legacy sidecar.

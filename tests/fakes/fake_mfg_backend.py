@@ -28,6 +28,7 @@ def fake_mfg_backend():
     state.calls, state.failures, state.plans, state.exceptions = [], {}, {}, []
     state.archives, state.keys, state.challenges, state.codes = {}, {}, {}, {}
     state.sessions = set()
+    state.csv_bytes, state.trace_bytes = {}, {}
     state.accept_simulated = False
     state.user = {"kind": "HUMAN", "id": str(uuid4()), "name": "工位测试员", "role": "TEST_EXECUTOR",
                   "system": "MFG", "mfg_roles": ["MFG_OPERATOR"], "must_change_password": False}
@@ -101,6 +102,7 @@ def fake_mfg_backend():
         state.exceptions.append(body)
         return {"data": body}
 
+    @app.post(ARCHIVES + "/partial")
     @app.post(ARCHIVES)
     async def archive(request: Request):
         meta = dict(request.query_params)
@@ -119,12 +121,14 @@ def fake_mfg_backend():
                                     "size_bytes": len(raw), "status": "PENDING", "revision": 1,
                                     "formal_statistics_eligible": False})
         state.archives[item["id"]] = item
+        state.csv_bytes[item["id"]] = raw
         return {"data": item}
 
     @app.post(ARCHIVES + "/{archive_id}/trace")
     async def trace(archive_id: str, request: Request):
         assert archive_id in state.archives
-        digest = hashlib.sha256(await request.body()).hexdigest()
+        state.trace_bytes[archive_id] = await request.body()
+        digest = hashlib.sha256(state.trace_bytes[archive_id]).hexdigest()
         return {"data": {"id": archive_id, "trace_sha256": digest, "formal_statistics_eligible": False}}
 
     @app.get(ARCHIVES + "/{archive_id}")

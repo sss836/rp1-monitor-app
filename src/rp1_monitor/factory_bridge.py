@@ -46,6 +46,7 @@ UPLOAD_FIELDS = {
     "source_id", "robot_id", "source_kind", "filename", "size_bytes", "sha256",
     "verified", "completed", "reason",
 }
+PARTIAL_FIELDS = {"selected_cases", "original_csv_sha256", "frozen_evidence"}
 SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
 ROBOT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 
@@ -401,8 +402,12 @@ class PlatformClient(JsonHttpClient):
         return {key: receipt[key] for key in ("source_id", "accepted", "as_of_at", "offline_after_seconds")}
 
     def upload_result(self, metadata, raw_bytes, idempotency_key):
+        route = "/api/v1/factory/robot-result-archives"
+        if "selected_cases" in metadata:
+            route += "/partial"
+        query = {key: value for key, value in metadata.items() if key not in PARTIAL_FIELDS}
         receipt = self.post(
-            "/api/v1/factory/robot-result-archives?" + urlencode(metadata),
+            route + "?" + urlencode(query),
             raw_bytes, "text/csv", idempotency_key=idempotency_key,
         )
         return validate_receipt(metadata, raw_bytes, receipt)
@@ -632,12 +637,27 @@ class Outbox:
         self.db.close()
 
     def enqueue(self, platform_url, owner_id, metadata, raw, *, trace_raw=None):
-        if not isinstance(metadata, dict) or set(metadata) - {"trace_sha256"} != UPLOAD_FIELDS:
+        if not isinstance(metadata, dict) or set(metadata) - PARTIAL_FIELDS - {"trace_sha256"} != UPLOAD_FIELDS:
             raise BridgeError("invalid_submission_metadata")
         if len(raw) > MAX_CSV_BYTES or len(raw) != metadata.get("size_bytes") or hashlib.sha256(raw).hexdigest() != metadata.get("sha256"):
             raise BridgeError("payload_hash_mismatch")
         if metadata.get("verified") != "true" or metadata.get("completed") != "true":
             raise BridgeError("unverified_submission_refused")
+        if PARTIAL_FIELDS.intersection(metadata):
+            from .factory_trace_upload import select_project_rows
+
+            original = metadata.get("original_csv_sha256")
+            if (not isinstance(original, str) or not re.fullmatch(r"[0-9a-f]{64}", original)
+                    or select_project_rows(raw, metadata.get("selected_cases")) != raw):
+                raise BridgeError("invalid_selected_cases")
+            if "frozen_evidence" in metadata:
+                bundle = metadata["frozen_evidence"]
+                if (trace_raw is None or not isinstance(bundle, dict)
+                        or set(bundle) != {"bundle_bytes", "bundle_sha256", "manifest_sha256"}
+                        or type(bundle["bundle_bytes"]) is not int or bundle["bundle_bytes"] <= 0
+                        or any(not isinstance(bundle[k], str) or not re.fullmatch(r"[0-9a-f]{64}", bundle[k])
+                               for k in ("bundle_sha256", "manifest_sha256"))):
+                    raise BridgeError("invalid_submission_metadata")
         trace_hash = None
         if trace_raw is not None:
             from .factory_trace_upload import validate_trace
@@ -658,13 +678,13 @@ class Outbox:
             # Multiple CLI processes must serialize the budget check and insertion.
             self.db.execute("BEGIN IMMEDIATE")
             existing = self.db.execute(
-                "SELECT task_key FROM tasks WHERE envelope_hash=? AND status!='sent' ORDER BY rowid LIMIT 1",
+                "SELECT task_key FROM tasks WHERE envelope_hash=? AND status IN ('pending','blocked') ORDER BY rowid LIMIT 1",
                 (envelope_hash,),
             ).fetchone()
             if existing:
                 return existing[0]
             count, size = self.db.execute(
-                "SELECT count(*),coalesce(sum(bytes),0) FROM tasks WHERE status!='sent'"
+                "SELECT count(*),coalesce(sum(bytes),0) FROM tasks WHERE status IN ('pending','blocked')"
             ).fetchone()
             if count >= self.max_pending_count or size + frozen_bytes > self.max_pending_bytes:
                 raise BridgeError("outbox_full_existing_evidence_retained")
@@ -705,7 +725,7 @@ class Outbox:
         acknowledged = []
         attempted = 0
         for key, url, task_owner, metadata, raw, status, saved_receipt, trace_raw, trace_hash in rows:
-            if status == "sent":
+            if status in {"sent", "superseded"}:
                 continue
             metadata = json.loads(metadata)
             if source is not None and metadata["source_id"] != source:

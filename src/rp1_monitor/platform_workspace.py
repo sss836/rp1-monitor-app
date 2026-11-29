@@ -395,7 +395,8 @@ class NativePlatformService:
         metadata, raw = result_upload(p["path"], source=p["source_id"], robot_id=p["robot_id"], kind=p["source_kind"],
                                       verified=p.get("verified") is True, completed=p.get("completed") is True,
                                       submit=True, reason=p["reason"])
-        if p.get("expected_sha256") is not None and p["expected_sha256"] != metadata["sha256"]:
+        partial = "selected_cases" in p
+        if (partial or p.get("expected_sha256") is not None) and p.get("expected_sha256") != metadata["sha256"]:
             raise NativePlatformError("factory_csv_changed_since_preview")
         cancelled(self._event)
         from .factory_trace_upload import read_trace
@@ -407,19 +408,50 @@ class NativePlatformService:
             system = self._check_factory_domain(store, sn, raw, metadata)
             with closing(self._factory_box(owner, metadata["source_id"])) as box:
                 trace = read_trace(p["path"], raw)
+                if partial:
+                    metadata, raw, trace = self._freeze_selected_projects(store, sn, metadata, raw, trace, p["selected_cases"])
+                cancelled(self._event)
+                ledger = UploadLedger(store.directory)
+                ledger.mark_superseded_outbox(box, sn)
                 key = box.enqueue(self.client.base_url, owner, metadata, raw, trace_raw=trace)
                 digest = hashlib.sha256(trace).hexdigest() if trace else None
-                ledger = UploadLedger(store.directory)
                 ledger.enqueue(sn, system, self.client.base_url, self.session()["user"], metadata, key, digest)
+                ledger.mark_superseded_outbox(box, sn)
                 receipts = self._drain_local(store, ledger, box, key, system, sn, owner)
                 receipt = next((r["receipt"] for r in receipts if r["task_key"] == key), None)
                 return {"task": {"task_id": key, "domain": "FACTORY", "status": "sent" if receipt else "pending",
                                  "owner_id": owner, "filename": metadata["filename"], "sha256": metadata["sha256"],
                                  "archive_id": receipt.get("id") if receipt else None,
                                  "trace_status": ("sent" if receipt else "pending") if digest else "none",
-                                 "trace_sha256": digest}, "receipt": receipt,
+                                 "trace_sha256": digest, "selected_cases": metadata.get("selected_cases"),
+                                 "original_csv_sha256": metadata.get("original_csv_sha256")}, "receipt": receipt,
                         **{k: v for r in receipts if r["task_key"] == key for k, v in r.items()
                            if k in {"evidence_status", "evidence_sha256", "message", "incident"}}}
+
+    def _freeze_selected_projects(self, store, sn, metadata, raw, trace, selected_cases):
+        from .factory_evidence_bundle import build_bundle
+        from .factory_result_summary import _json
+        from .factory_trace_upload import select_project_rows, select_trace_projects
+        from .platform_settings import PlatformSettings
+
+        raw = select_project_rows(raw, selected_cases)
+        csv_sha = hashlib.sha256(raw).hexdigest()
+        cases = sorted(selected_cases)
+        metadata = {**metadata, "original_csv_sha256": metadata["sha256"], "sha256": csv_sha,
+                    "size_bytes": len(raw), "selected_cases": cases}
+        if trace is None:
+            return metadata, raw, None
+        scoped = select_trace_projects(json.loads(trace), cases, csv_sha)
+        trace = _json(scoped).encode()
+        bundle = build_bundle(
+            store, sn, csv_sha256=csv_sha, trace_sha256=hashlib.sha256(trace).hexdigest(),
+            trace_version=scoped["software_version"], selected_cases=cases,
+            include_segment_sqlite=PlatformSettings(self.state_dir).values.get("include_segment_sqlite") is True,
+            out_dir=store.directory / "evidence-bundles",
+        )
+        metadata["frozen_evidence"] = {"bundle_sha256": bundle.bundle_sha256, "bundle_bytes": bundle.bundle_bytes,
+                                       "manifest_sha256": bundle.manifest_sha256}
+        return metadata, raw, trace
 
     def _records_store(self):
         from .factory_store import FactoryStore
@@ -442,8 +474,11 @@ class NativePlatformService:
             raise NativePlatformError("factory_mfg_only")
         if store.sn_domain(sn)["system"] != system:
             raise NativePlatformError("sn_domain_mismatch")
+        bound = store.sn_identity(sn) or {}
+        if bound.get("robot_id") and bound["robot_id"] != metadata["robot_id"]:
+            raise NativePlatformError("factory_robot_identity_mismatch")
         simulated = (metadata["source_kind"] == "simulated" or SIMULATED.search(raw.decode("utf-8-sig"))
-                     or (store.sn_identity(sn) or {}).get("source_kind") == "simulated")
+                     or bound.get("source_kind") == "simulated")
         if simulated and not (self.accept_simulated_for_testing and metadata["source_kind"] == "simulated"):
             raise NativePlatformError("simulated_not_accepted")
         rows = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""))
@@ -483,11 +518,21 @@ class NativePlatformService:
         return receipts
 
     def _retry_factory(self, box, key):
+        from .factory_evidence_upload import submit_evidence
         from .local_records import domain_guard
-        from .upload_ledger import UploadLedger
+        from .upload_ledger import UploadLedger, private_db
 
         item = box.db.execute("SELECT metadata,payload,trace_sha256,owner_id FROM tasks WHERE task_key=?", (key,)).fetchone()
         meta, raw, trace, owner = item
+        if raw is None:
+            with closing(self._records_store()) as store:
+                ledger = UploadLedger(store.directory)
+                with private_db(ledger.path) as db:
+                    row = db.execute("SELECT sn FROM upload_ledger WHERE task_key=?", (key,)).fetchone()
+                if not row:
+                    raise NativePlatformError("task_owner_or_destination_mismatch")
+                with domain_guard(store, row["sn"]):
+                    return [submit_evidence(self, store, ledger, key, resume=True)]
         sn, meta = self._csv_sn(raw), json.loads(meta)
         with closing(self._records_store()) as store, domain_guard(store, sn):
             system = self._check_factory_domain(store, sn, raw, meta)
@@ -588,8 +633,17 @@ class NativePlatformService:
                 "(SELECT task_id FROM tasks WHERE owner_id=? AND url=? AND status='sent' ORDER BY created_at DESC LIMIT 512)) "
                 "ORDER BY created_at DESC", (owner, self.client.base_url, owner, self.client.base_url),
             )]
+        ledger_states = {}
         if self.session().get("system") == "MFG":
             result = []
+            if (self.factory_directory / "upload-ledger.sqlite").is_file():
+                from .upload_ledger import UploadLedger, private_db
+
+                with private_db(UploadLedger(self.factory_directory).path) as db:
+                    ledger_states = {r["task_key"]: r for r in db.execute(
+                        """SELECT l.task_key,l.status,EXISTS(SELECT 1 FROM evidence_tasks e
+                           WHERE e.task_key=l.task_key AND e.status='uploading') AS evidence_pending
+                           FROM upload_ledger l WHERE l.account_id=? AND l.platform_url=?""", (owner, self.client.base_url))}
         for directory in self._factory_directories(owner):
             for path in sorted(directory.glob("*/outbox.sqlite"))[:100]:
                 box = Outbox(path)
@@ -597,7 +651,14 @@ class NativePlatformService:
                     for row in box.db.execute("SELECT * FROM tasks WHERE owner_id=? AND platform_url=?", (owner, self.client.base_url)):
                         meta = json.loads(row[3])
                         receipt = json.loads(row[9]) if row[9] else {}
-                        result.append({"task_id": row[0], "domain": "FACTORY", "status": "upgrade_required" if row[8] == "upload_version_too_old" else row[6], "owner_id": owner, "source_id": meta["source_id"],
+                        status = "upgrade_required" if row[8] == "upload_version_too_old" else row[6]
+                        ledger_row = ledger_states.get(row[0])
+                        if ledger_row and ledger_row["status"] == "superseded":
+                            status = "superseded"
+                        elif meta.get("selected_cases") and status == "sent" and ledger_row and ledger_row["evidence_pending"]:
+                            status = "evidence_uploading"
+                        result.append({"task_id": row[0], "domain": "FACTORY", "status": status, "owner_id": owner, "source_id": meta["source_id"],
+                                       "selected_cases": meta.get("selected_cases"), "original_csv_sha256": meta.get("original_csv_sha256"),
                                        "filename": meta["filename"], "sha256": meta["sha256"], "archive_id": receipt.get("id"), "last_error": row[8],
                                        "trace_status": ("sent" if row[13] else "pending") if row[12] else "none", "trace_sha256": row[12]})
                 finally:
@@ -712,7 +773,7 @@ class NativePlatformService:
 
     def _retry(self, task_id=None):
         self._require()
-        items = [item for item in self._tasks() if item["status"] != "sent"
+        items = [item for item in self._tasks() if item["status"] not in {"sent", "superseded"}
                  and (item["task_id"] == task_id if task_id is not None else item["status"] != "blocked")]
         if task_id is not None and not items:
             # Never silently retry another task when the selection is stale/foreign.

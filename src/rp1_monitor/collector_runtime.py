@@ -17,11 +17,13 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import uuid
 import venv
 import zipfile
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 PRODUCT = "rp1-monitor-robot"
@@ -272,6 +274,43 @@ def _legacy_running(path):
     return False
 
 
+def _validate_sample_sn(value):
+    if not isinstance(value, str):
+        raise ValueError("请填写样品 SN")
+    value = value.strip()
+    if not 1 <= len(value) <= 96 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("样品 SN 不能为空、超过 96 个字符或含控制字符")
+    return value
+
+
+def _stored_sample_sn(info):
+    value = info.get("sample_sn")
+    return None if value is None else _validate_sample_sn(value)
+
+
+def _sample_location(home, root, robot_id):
+    _plain_parents(root, home)
+    if root.exists():
+        if _owned(root).get("robot_id") != robot_id:
+            raise ValueError("机器人编号与采集端目录归属不一致")
+        if not (root / "installation.json").exists():
+            return None
+        info, _ = _current(root)
+        if info["robot_id"] != robot_id:
+            raise ValueError("机器人编号与采集端安装记录不一致")
+        return root / "installation.json"
+    candidates = _legacy(home, robot_id)
+    if len(candidates) > 1:
+        raise ValueError("发现多份同编号旧安装，无法确定样品 SN 的归属")
+    return Path(candidates[0]["path"]) / "installation.json" if candidates else None
+
+
+def _sample_identity(home, root, robot_id):
+    """Read the sample bound to this collector. Pre-SN installs have no binding."""
+    path = _sample_location(home, root, robot_id)
+    return _stored_sample_sn(_json(path)) if path else None
+
+
 def _status(root):
     if not root.exists():
         return {"installed": False, "running": False, "root": str(root), "delete_paths": []}
@@ -284,7 +323,7 @@ def _status(root):
     info, release = _current(root)
     process = _process(root)
     return {"installed": True, "running": process is not None,
-            "version": info["version"], "robot_id": info["robot_id"],
+            "version": info["version"], "robot_id": info["robot_id"], "sample_sn": _stored_sample_sn(info),
             "bundle_sha256": info.get("bundle_sha256"),
             "root": str(root), "release_path": str(release),
             "log_path": str(root / "observer.log"),
@@ -351,6 +390,11 @@ def _install(root, home, request, *, update):
             raise ValueError("请先停止本采集端，再执行更新")
         info, previous = _current(root)
         robot_id = info["robot_id"]
+        if robot_id != request.get("robot_id") or _owned(root).get("robot_id") != robot_id:
+            raise ValueError("待更新的机器人编号已变化，请刷新状态")
+        if "sample_sn" in request:
+            raise ValueError("更新保留已登记的样品 SN，修改请使用单独的登记操作")
+        sample_sn = _stored_sample_sn(info)
     else:
         if root.exists():
             raise ValueError("采集端目录已存在，请先核对或选择更新")
@@ -358,6 +402,7 @@ def _install(root, home, request, *, update):
         robot_id = request.get("robot_id", "")
         if not isinstance(robot_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", robot_id):
             raise ValueError("请填写机器人编号")
+        sample_sn = _validate_sample_sn(request.get("sample_sn"))
     legacy = _legacy(home, robot_id) if not update else []
     if any(item["running"] for item in legacy):
         raise ValueError("检测到该机器人旧采集端仍在运行，请先手动停止旧采集端")
@@ -365,6 +410,9 @@ def _install(root, home, request, *, update):
         raise ValueError("发现多份同身份旧安装，请先核对后保留一份再安装")
     if legacy:
         previous = Path(legacy[0]["path"])
+        legacy_sn = _stored_sample_sn(_json(previous / "installation.json"))
+        if legacy_sn is not None and legacy_sn != sample_sn:
+            raise ValueError("样品 SN 与原采集端登记值不同，请先刷新状态并核对")
     bundle, manifest = _bundle(home, request)
     ros_setup = request.get("ros_setup", "/opt/ros/jazzy/setup.bash")
     if previous:
@@ -439,7 +487,7 @@ if not (root.parent/'profile.json').exists():
         for name in ("start-observer.sh", "observer-config.json", "profile.json"):
             (release / name).chmod(0o700 if name.endswith(".sh") else 0o600)
         _write(root / "installation.json", {"release": release.name, "version": manifest["version"],
-               "robot_id": robot_id, "bundle_sha256": request["bundle_sha256"]})
+               "robot_id": robot_id, "sample_sn": sample_sn, "bundle_sha256": request["bundle_sha256"]})
         # The pointer is committed. Cleanup cannot turn a successful install into
         # rollback of its now-current release if the upload directory is read-only.
         with contextlib.suppress(OSError):
@@ -496,6 +544,105 @@ def _start(root):
         raise
 
 
+# This archive is independent of removable collector releases, logs, and raw evidence.
+_LATEST_DIRECTORY = ".local/share/rp1-factory-results"
+_LATEST_BYTES = 8 * 1024**2
+_LATEST_SOURCES = {"ros2", "human", "hardware", "socketcan", "version_bound_encoder_observation",
+                   "version_bound_zero_reference_observation"}
+
+
+def _latest_bytes(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def _latest_order(entry, sn, robot_id):
+    if not isinstance(entry, dict) or set(entry) != {"row_key", "observed_at", "record_id", "row"}:
+        raise ValueError("机器人测试结果摘要字段不完整")
+    key, row, record_id = entry["row_key"], entry["row"], entry["record_id"]
+    if (not isinstance(key, str) or not re.fullmatch(r"SYS-[0-9]{3}(?:/[A-Za-z0-9_.-]{1,80})?", key)
+            or not isinstance(record_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", record_id)
+            or not isinstance(row, dict) or row.get("row_key") != key or row.get("sample_id") != sn
+            or row.get("robot_id") != robot_id or row.get("source_kind") not in _LATEST_SOURCES
+            or row.get("verdict") not in {"通过", "不通过", "中断", "待复核", "不适用"}):
+        raise ValueError("测试结果的项目、样品、机器人、来源或结论不匹配")
+    stamp = entry["observed_at"]
+    if not isinstance(stamp, str) or len(stamp) > 64:
+        raise ValueError("测试结果缺少实测或判定的原始时间")
+    observed = datetime.fromisoformat(stamp.removesuffix("Z") + ("+00:00" if stamp.endswith("Z") else ""))
+    if observed.tzinfo is None or len(_latest_bytes(entry)) > 128 * 1024:
+        raise ValueError("测试结果需要带时区时间，并且单项摘要不得超过128 KiB")
+    return observed, record_id
+
+
+def _factory_latest(home, root, request):
+    """Resolve the binding and merge one snapshot while holding the collector management lock."""
+    robot_id = request["robot_id"]
+    sn = _sample_identity(home, root, robot_id)
+    incoming = request.get("entries", [])
+    expected = request.get("sn")
+    if not isinstance(incoming, list) or len(incoming) > 128:
+        raise ValueError("每次最多同步128项机器人测试摘要")
+    if (expected is not None and expected != sn) or (incoming and (not sn or expected != sn)):
+        raise ValueError("机器人当前登记的样品SN与请求不匹配，请重新读取机器人结果")
+    result = {"robot_id": robot_id, "sn": sn, "entries": []}
+    if sn is None:
+        return result
+    directory = _plain_parents(home / _LATEST_DIRECTORY, home)
+    digest = hashlib.sha256(_latest_bytes([robot_id, sn])).hexdigest()
+    path = _plain_parents(directory / (digest + ".json"), home)
+    if directory.exists() and (not directory.is_dir() or directory.stat().st_uid != os.getuid()
+                               or directory.stat().st_mode & 0o077):
+        raise ValueError("机器人测试结果目录必须为当前账户私有目录")
+    saved = []
+    if path.exists():
+        info = path.stat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                or info.st_nlink != 1 or info.st_size > _LATEST_BYTES):
+            raise ValueError("机器人测试结果文件归属、权限或长度无效")
+        snapshot = json.loads(path.read_bytes())
+        if (not isinstance(snapshot, dict) or snapshot.get("schema") != 1
+                or snapshot.get("sn") != sn or snapshot.get("robot_id") != robot_id
+                or not isinstance(snapshot.get("entries"), list)):
+            raise ValueError("机器人测试结果文件身份或格式不匹配")
+        saved = snapshot["entries"]
+    heads = {}
+    for entry in saved:
+        order = _latest_order(entry, sn, robot_id)
+        if entry["row_key"] in heads:
+            raise ValueError("机器人测试结果档案包含重复项目")
+        heads[entry["row_key"]] = (order, entry)
+    changed = False
+    for entry in incoming:
+        order = _latest_order(entry, sn, robot_id)
+        previous = heads.get(entry["row_key"])
+        if previous and previous[1]["record_id"] == entry["record_id"] and previous[1] != entry:
+            raise ValueError("同一条测试记录携带不同内容，请重新读取原始结果")
+        if previous is None or order > previous[0]:
+            heads[entry["row_key"]] = (order, entry)
+            changed = True
+    result["entries"] = [heads[key][1] for key in sorted(heads)]
+    if changed:
+        data = _latest_bytes(dict(schema=1, **result))
+        if len(heads) > 512 or len(data) > _LATEST_BYTES:
+            raise ValueError("样品测试结果摘要超过机器人保存上限")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".pending-", delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+                os.replace(temporary, path)
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return result
+
+
 def _operate(request, *, _home=None):
     """Return a result dictionary; failures raise and never run arbitrary shell input."""
     if not isinstance(request, dict):
@@ -506,7 +653,7 @@ def _operate(request, *, _home=None):
     home = home.resolve(strict=True)
     root = _plain_parents(home / MANAGED, home)
     action = request.get("action")
-    if action not in {"status", "install", "update", "start", "stop", "uninstall"}:
+    if action not in {"status", "install", "update", "start", "stop", "uninstall", "set_sample_sn", "factory-latest"}:
         raise ValueError("不支持的采集端操作")
     selected = request.get("robot_id")
     if selected is not None and (not isinstance(selected, str)
@@ -541,8 +688,22 @@ def _operate(request, *, _home=None):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("另一个采集端管理操作正在进行，请稍后刷新状态") from exc
+        if action == "factory-latest":
+            return _factory_latest(home, root, request)
         if action in {"install", "update"}:
             return _install(root, home, request, update=action == "update")
+        if action == "set_sample_sn":
+            path = _sample_location(home, root, selected)
+            if path is None:
+                raise ValueError("请先安装采集端，再登记样品 SN")
+            info = _json(path)
+            current = _stored_sample_sn(info)
+            if "expected_sample_sn" not in request or request["expected_sample_sn"] != current:
+                raise ValueError("已登记的样品 SN 与上次读取不一致，请刷新状态后重新确认")
+            sample_sn = _validate_sample_sn(request.get("sample_sn"))
+            if sample_sn != current:
+                _write(path, {**info, "sample_sn": sample_sn})
+            return {**_status(root), "robot_id": selected, "sample_sn": sample_sn}
         if action in {"start", "stop"}:
             _owned(root)
             if action == "start":
@@ -597,6 +758,8 @@ def _operate(request, *, _home=None):
 
 def main(request, *, _home=None):
     report = _operate(request, _home=_home)
+    if request.get("action") == "factory-latest":
+        return report
     home = (Path(_home) if _home is not None else Path.home()).resolve(strict=True)
     identity = report.get("robot_id") or request.get("robot_id")
     legacy = _legacy(home, identity)
@@ -604,6 +767,8 @@ def main(request, *, _home=None):
     if not identity and len(identities) == 1:
         identity = identities.pop()
         report["robot_id"] = identity
+    if len(legacy) == 1 and not report.get("installed") and not report.get("incomplete") and "sample_sn" not in report:
+        report["sample_sn"] = _stored_sample_sn(_json(Path(legacy[0]["path"]) / "installation.json"))
     report["legacy_installations"] = legacy
     if "deleted_paths" not in report:
         paths = list(report.get("delete_paths", []))

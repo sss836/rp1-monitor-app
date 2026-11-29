@@ -45,6 +45,8 @@ class NativePlatformError(BridgeError):
             "recording_export_directory_full": "导出证据目录达到磁盘预算；未删除已有证据，请检查存储空间。",
             "recording_export_disk_reserve": "磁盘可用空间不足预留预算，已停止导出并移除未完成副本。",
             "recording_not_ended": "只能导出已经封口的PostgreSQL记录；此状态不代表硬件测试完成。",
+            "factory_robot_identity_mismatch": "填写的机器人编号与本地样品绑定不同，请核对后提交。",
+            "invalid_selected_cases": "请重新预览并勾选原 CSV 中已有的整机项目。",
             "factory_csv_changed_since_preview": "结果CSV与核实预览时的SHA256不同；未创建上传任务，请重新预览核实。",
             "csv_file_required": "请选择原17列整机结果CSV文件，文件名须以.csv结尾。",
             "invalid_17_column_csv": "结果文件须保持原17列顺序，最多1000行数据，每字段不超过65536字符；未上传。",
