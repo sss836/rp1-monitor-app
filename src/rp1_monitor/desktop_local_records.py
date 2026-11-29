@@ -307,7 +307,7 @@ class LocalRecordsPage(QTabWidget):
                     r.sn,
                     r.model,
                     r.system + (" 🔒" if r.locked else ""),
-                    r.robot_id,
+                    (r.robot_id or "未知") + (" · simulated（模拟）" if r.source_kind == "simulated" else ""),
                     r.last_tested_at,
                     progress(r),
                     "是" if r.edited else "否",
@@ -321,6 +321,9 @@ class LocalRecordsPage(QTabWidget):
             ],
         )
         for i, r in enumerate(rows):
+            self.grid.item(i, 7).setToolTip("最近导出 SHA256：" + r.last_export.get("sha256", "尚未导出"))
+            self.grid.item(i, 8).setToolTip("本机最终版 SHA256：" + r.current_csv_sha256)
+            self.grid.item(i, 9).setToolTip(" · ".join(filter(None, (r.reviewer, r.review_comment))))
             for j, state in (
                 (8, r.upload_state),
                 (9, r.review_state),
