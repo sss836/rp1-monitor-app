@@ -8,7 +8,8 @@ import secrets
 import threading
 import time
 import traceback
-from collections import deque
+from collections import Counter, deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -18,6 +19,7 @@ from urllib.parse import unquote, urlsplit
 class SecretRegistry:
     def __init__(self):
         self._values = set()
+        self._temporary = Counter()
         self._lock = threading.Lock()
 
     def add(self, value):
@@ -25,9 +27,21 @@ class SecretRegistry:
             with self._lock:
                 self._values.add(value)
 
+    @contextmanager
+    def using(self, *values):
+        values = [v for v in values if isinstance(v,str) and len(v)>=6]
+        with self._lock:
+            self._temporary.update(values)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._temporary.subtract(values)
+                self._temporary += Counter()
+
     def scrub(self, text):
         with self._lock:
-            values = sorted(self._values, key=len, reverse=True)
+            values = sorted(self._values.union(self._temporary), key=len, reverse=True)
         for value in values:
             text = text.replace(value, "***")
         return text

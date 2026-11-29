@@ -25,6 +25,8 @@ class NativePlatformError(BridgeError):
             "sn_plan_model_mismatch": "计划机型与已选机型不符，请核对实物。",
             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
             "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
+            "mfg_session_required": "该 SN 为量产测试，请登录量产系统。",
+            "rd_session_required": "该 SN 为研发测试，请登录研发系统。",
             "cancelled": "操作已取消，已冻结的待传任务仍保留。",
             "login_required": "请先登录平台。",
             "password_change_required": "首次登录必须先修改密码。",
@@ -181,22 +183,21 @@ class PlatformSessionClient(JsonHttpClient):
     def login(self, username, password):
         if self.system == "MFG":
             raise NativePlatformError("password_login_disabled", 410)
-        registry.add(password)
-        self.clear()
-        return self._adopt(self.call(
-            "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
-        ))
+        with registry.using(password):
+            self.clear()
+            return self._adopt(self.call(
+                "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
+            ))
 
     def current_me(self):
         return self._adopt(self.call("GET", "/api/v1/auth/me"))
 
     def change_password(self, current_password, new_password):
-        registry.add(current_password)
-        registry.add(new_password)
-        self.call("POST", "/api/v1/auth/change-password", payload={
-            "current_password": current_password, "new_password": new_password,
-        })
-        return self.current_me()
+        with registry.using(current_password, new_password):
+            self.call("POST", "/api/v1/auth/change-password", payload={
+                "current_password": current_password, "new_password": new_password,
+            })
+            return self.current_me()
 
     def logout(self):
         try:

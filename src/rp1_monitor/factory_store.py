@@ -535,7 +535,8 @@ class FactoryStore:
 
     validate_sn = staticmethod(_sn)
 
-    def __init__(self, directory, *, free_test=False):
+    def __init__(self, directory, *, free_test=False, workstation_type="MFG"):
+        self.workstation_type = workstation_type
         self.free_test = free_test
         self.directory = Path(directory).expanduser().resolve()
         if free_test:
@@ -617,6 +618,53 @@ class FactoryStore:
         from .factory_result_summary import initialize
 
         initialize(self)
+        from .local_records import initialize_index
+
+        initialize_index(self)
+
+    def sn_domain(self, sn):
+        from .factory_traceability import now
+
+        sn = _sn(sn)
+        with self.lock, self.db:
+            row = self.db.execute("SELECT * FROM sn_domain WHERE sn=?", (sn,)).fetchone()
+            if row is None:
+                at = now()
+                added = self.db.execute("INSERT OR IGNORE INTO sn_domain VALUES(?,?,0,?,?)",
+                                        (sn,self.workstation_type,at,"workstation"))
+                if added.rowcount:
+                    self.db.execute("INSERT INTO sn_domain_history(sn,at,actor,system,locked) VALUES(?,?,?, ?,0)",
+                                    (sn,at,"workstation",self.workstation_type))
+                row = self.db.execute("SELECT * FROM sn_domain WHERE sn=?", (sn,)).fetchone()
+            return dict(row)
+
+    def _change_sn_domain(self, sn, system, actor, *, lock):
+        from .factory_traceability import now
+
+        sn = _sn(sn)
+        if system not in {"MFG","RD"} or not isinstance(actor,str) or not actor.strip():
+            raise ValueError("请核对测试性质和操作人")
+        self.sn_domain(sn)
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute("SELECT * FROM sn_domain WHERE sn=?", (sn,)).fetchone()
+            if row["system"] != system and (row["locked"] or lock):
+                raise ValueError("该 SN 的测试性质已锁定或与回执不一致")
+            if row["system"] != system or lock and not row["locked"]:
+                at = now()
+                self.db.execute("UPDATE sn_domain SET system=?,locked=?,set_at=?,set_by=? WHERE sn=?",
+                                (system,int(lock),at,actor,sn))
+                self.db.execute("INSERT INTO sn_domain_history(sn,at,actor,previous,system,locked) VALUES(?,?,?,?,?,?)",
+                                (sn,at,actor,row["system"],system,int(lock)))
+
+    def set_sn_domain(self, sn, system, actor):
+        from .local_records import domain_guard
+
+        with domain_guard(self,_sn(sn)):
+            self._change_sn_domain(sn,system,actor,lock=False)
+
+    def lock_sn_domain(self, sn, system, actor):
+        self._change_sn_domain(sn,system,actor,lock=True)
 
     def report_rows(self, sn):
         from .factory_result_summary import report_rows
