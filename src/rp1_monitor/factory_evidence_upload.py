@@ -29,7 +29,6 @@ def submit_evidence(service, store, ledger, task_key, *, resume=False):
             raise ValueError("须先完成结果与追溯清单提交")
         job = db.execute("""SELECT * FROM evidence_tasks WHERE task_key=? AND status='uploading'
                             ORDER BY id DESC LIMIT 1""", (task_key,)).fetchone() if resume else None
-    key = digest = None
     try:
         ledger.evidence_status(task_key, "evidence_uploading")
         if job is None:
@@ -38,7 +37,6 @@ def submit_evidence(service, store, ledger, task_key, *, resume=False):
                                   include_segment_sqlite=settings.values.get("include_segment_sqlite") is True,
                                   out_dir=store.directory / "evidence-bundles")
             digest = bundle.bundle_sha256
-            key = hashlib.sha256(f"{row['archive_id']}:{digest}".encode()).hexdigest()
             with private_db(ledger.path) as db:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("""UPDATE evidence_tasks SET status='superseded'
@@ -62,6 +60,8 @@ def submit_evidence(service, store, ledger, task_key, *, resume=False):
     except Exception as exc:
         incident = new_incident()
         code = exc.code if isinstance(exc, BridgeError) else "evidence_incomplete"
+        if isinstance(exc, BridgeError) and exc.status == 426:
+            service.upload_refused = True
         LOG.exception("factory.evidence_incomplete", extra={"code": code, "incident": incident})
         ledger.evidence_status(task_key, "evidence_uploading", error=code)
         return {"evidence_status": "evidence_uploading", "incident": incident,

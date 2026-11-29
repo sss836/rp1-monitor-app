@@ -61,7 +61,7 @@ class UploadLedger:
                 CREATE TABLE IF NOT EXISTS local_exports(id INTEGER PRIMARY KEY,sn TEXT NOT NULL,
                     at TEXT NOT NULL, sha256 TEXT NOT NULL, path TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS local_exports_sn ON local_exports(sn,id DESC);
-                CREATE TRIGGER IF NOT EXISTS ledger_no_delete BEFORE DELETE ON upload_ledger
+                CREATE TRIGGER IF NOT EXISTS ledger_v2_no_delete BEFORE DELETE ON upload_ledger
                     BEGIN SELECT RAISE(ABORT,'retain submission history'); END;
                 CREATE TRIGGER IF NOT EXISTS ledger_event_no_update BEFORE UPDATE ON upload_ledger_events
                     BEGIN SELECT RAISE(ABORT,'immutable ledger events'); END;
@@ -80,6 +80,7 @@ class UploadLedger:
             ).fetchall()
             for row in previous:
                 self._transition(db, row, "superseded", detail=task_key)
+                db.execute("UPDATE evidence_tasks SET status='superseded' WHERE task_key=?", (row["task_key"],))
             ledger_id = db.execute(
                 """INSERT INTO upload_ledger(sn,system,platform_url,account_id,account_name,
                 source_id,csv_sha256,trace_sha256,task_key,status,submitted_at,updated_at)
@@ -143,8 +144,9 @@ class UploadLedger:
                 )
             if status in RECEIPT_STATES.values():
                 fields["review_state"] = status
-                if row["status"] in {"evidence_uploading","evidence_ready"}:
+                if row["status"] in {"evidence_uploading", "evidence_ready"}:
                     status = row["status"]
+                    fields["last_error"] = row["last_error"]
             if row["status"] != status or any(row[k] != v for k, v in fields.items()):
                 self._transition(db, row, status, last_error, **fields)
 

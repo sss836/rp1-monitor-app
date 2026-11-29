@@ -275,7 +275,7 @@ class NativePlatformService:
             def progress(done, total):
                 self.update_progress = done, total
             return asdict(client.stage(release, progress, self._event))
-        if action in {"research_submit", "factory_submit", "retry"} and (
+        if action in {"research_submit", "factory_submit", "retry", "retry_evidence"} and (
                 self.upload_refused or (self.update_check and not self.update_check.upload_allowed)):
             error = NativePlatformError("upload_version_too_old", 426)
             if self.update_check and self.update_check.min_supported_version:

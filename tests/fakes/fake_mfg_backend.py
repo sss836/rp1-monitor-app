@@ -163,6 +163,7 @@ def add_evidence_routes(app):
     state = app.state
     state.evidence = {}
     state.offsets = []
+    state.drop_evidence_reply = False
 
     def receipt(row):
         return {"data": {"received_bytes": len(row["bytes"]), "state": row["state"]}}
@@ -188,6 +189,9 @@ def add_evidence_routes(app):
         assert offset == len(row["bytes"])
         state.offsets.append(offset)
         row["bytes"] += await request.body()
+        if state.drop_evidence_reply:
+            state.drop_evidence_reply = False
+            return JSONResponse({"error": {"code": "network_error"}}, status_code=503)
         return receipt(row)
 
     @app.post(base + "/complete")

@@ -31,8 +31,12 @@ class ChunkedUploader:
         block = created.get("chunk_bytes", self.chunk_bytes)
         if type(block) is not int or block < 1:
             raise NativePlatformError("invalid_archive_offset")
+        def same_evidence(receipt):
+            if receipt.get("evidence_id", evidence_id) != evidence_id:
+                raise NativePlatformError("archive_identity_or_owner_mismatch")
+
         detail = self.transfer(path, initial, file_path, sha256, idem_key, cancel_event, progress_cb=progress_cb,
-                               chunk_bytes=min(block, self.chunk_bytes))
+                               validate=same_evidence, chunk_bytes=min(block, self.chunk_bytes))
         if detail.get("state") != "READY":
             raise NativePlatformError("evidence_processing_timeout")
         return detail
