@@ -116,7 +116,7 @@ def client(permission=True):
         raise AssertionError("preview or changed file must not use HTTP")
 
     return SimpleNamespace(base_url="https://platform.example", cancel_event=None,
-                           session=lambda: {"authenticated": True, "user": {"id": "00000000-0000-4000-8000-000000000001", "must_change_password": False},
+                           session=lambda: {"authenticated": True, "system": "MFG", "user": {"id": "00000000-0000-4000-8000-000000000001", "must_change_password": False},
                                             "generation": 1, "can_submit_factory": permission},
                            call=no_network, clear=lambda: None, cancel_current_request=lambda: None)
 
