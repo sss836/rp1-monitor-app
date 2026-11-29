@@ -289,6 +289,10 @@ class JsonHttpClient:
                         raise BridgeError("cancelled")
                     deadline.check()
                     response = self.opener.open(request, timeout=self.timeout)
+                    from .logging_setup import registry
+
+                    for cookie in self.cookies:
+                        registry.add(cookie.value)
                     with response:
                         status = getattr(response, "status", None)
                         raw = response.read(self.response_bytes + 1)
@@ -868,6 +872,9 @@ def run(args):
 
 
 def main(argv=None):
+    from .logging_setup import cli_log_dir, configure
+
+    configure("cli", cli_log_dir())
     os.umask(0o077)
     try:
         return run(parser().parse_args(argv))

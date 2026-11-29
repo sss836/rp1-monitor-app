@@ -1,6 +1,7 @@
 """Upper-computer receiver/uploader. The robot has no central network dependency."""
 
 import json
+import logging
 import shutil
 import sqlite3
 import ssl
@@ -17,6 +18,7 @@ from fastapi import HTTPException
 
 from .board_diagnostics import BoardJournal
 from .health_view import build_health
+from .logging_setup import ErrorThrottle, new_incident, registry
 from .models import (
     BatchAck,
     LiveObservation,
@@ -62,6 +64,8 @@ def read_json(client, method, url, **kwargs):
 class RelayRuntime:
     def __init__(self, settings: RelaySettings):
         self.settings = settings
+        registry.add(settings.token)
+        self._error_throttle = ErrorThrottle()
         self.collector_url = validate_url(settings.collector_url, local=True)
         parsed = urlparse(settings.backend_url)
         validate_url(settings.backend_url)
@@ -108,6 +112,15 @@ class RelayRuntime:
         self.configuration_synced_at = None
         self.board_journal = BoardJournal(settings.state_dir / "board-diagnostics.sqlite")
         self.board_error = ""
+
+    def _log_failure(self, stage, error):
+        count = self._error_throttle.allow(stage, type(error))
+        if count is not None:
+            logging.getLogger("rp1.relay").warning(
+                f"relay.{stage}_failed", exc_info=True,
+                extra={"robot_id": self.settings.robot_id, "code": "E-RELAY-" + stage.upper(),
+                       "incident": new_incident(), "suppressed": count},
+            )
 
     def start(self):
         self.threads = [
@@ -232,7 +245,8 @@ class RelayRuntime:
                     if transfer:
                         self.receiver_error = ""
                     self.stop_event.wait(0.1)
-                except (httpx.HTTPError, ValueError, OSError):
+                except (httpx.HTTPError, ValueError, OSError) as exc:
+                    self._log_failure("receive", exc)
                     self.receiver_error = "机器人接收/落盘未完成；检查网线、SSH隧道、绑定身份及上位机磁盘，未确认数据留在机器人"
                     self.stop_event.wait(0.5)
 
@@ -356,7 +370,8 @@ class RelayRuntime:
                     self.upload_once(client)
                     failures = 0
                     self.stop_event.wait(0.2)
-                except (httpx.HTTPError, ValueError, OSError):
+                except (httpx.HTTPError, ValueError, OSError) as exc:
+                    self._log_failure("upload", exc)
                     failures += 1
                     self.last_error = "上报失败，未确认数据保留在本地；检查服务、凭据或证书"
                     self.stop_event.wait(min(30, 2 ** min(failures, 5)))
@@ -406,11 +421,13 @@ class RelayRuntime:
                     )
                     response.raise_for_status()
                     self.status_error = ""
-                except (httpx.HTTPError, ValueError, OSError):
+                except (httpx.HTTPError, ValueError, OSError) as exc:
+                    self._log_failure("status", exc)
                     self.status_error = "上位机运行状态上报失败，中央缓存和磁盘告警可能未知"
                 try:
                     self.sync_configuration(client)
-                except (httpx.HTTPError, ValueError, OSError):
+                except (httpx.HTTPError, ValueError, OSError) as exc:
+                    self._log_failure("configuration", exc)
                     self.configuration_error = (
                         "中央配置同步失败；本机沿用最近已确认版本，当前中央版本未知"
                     )
@@ -511,11 +528,13 @@ class RelayRuntime:
                 errors = []
                 try:
                     self.receive_board_reports(collector)
-                except (httpx.HTTPError, ValueError, OSError, KeyError, TypeError, sqlite3.Error):
+                except (httpx.HTTPError, ValueError, OSError, KeyError, TypeError, sqlite3.Error) as exc:
+                    self._log_failure("board_receive", exc)
                     errors.append("板端报告读取失败或旧采集端不支持；已有遥测继续")
                 try:
                     self.upload_board_reports(central)
-                except (httpx.HTTPError, ValueError, OSError, KeyError, TypeError, sqlite3.Error):
+                except (httpx.HTTPError, ValueError, OSError, KeyError, TypeError, sqlite3.Error) as exc:
+                    self._log_failure("board_upload", exc)
                     errors.append("板端报告中央上传未确认，本机保留并重试")
                 self.board_error = "；".join(errors)
                 self.stop_event.wait(5)

@@ -1,11 +1,13 @@
 """Memory-only human platform session for native UI workers, independent of Qt."""
 
 import json
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
 from . import __version__
 from .factory_bridge import MAX_RESPONSE_BUDGET_BYTES, BridgeError, JsonHttpClient, timestamp
+from .logging_setup import new_incident, registry
 
 
 class NativePlatformError(BridgeError):
@@ -23,6 +25,8 @@ class NativePlatformError(BridgeError):
             "sn_plan_model_mismatch": "计划机型与已选机型不符，请核对实物。",
             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
             "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
+            "mfg_session_required": "该 SN 为量产测试，请登录量产系统。",
+            "rd_session_required": "该 SN 为研发测试，请登录研发系统。",
             "cancelled": "操作已取消，已冻结的待传任务仍保留。",
             "login_required": "请先登录平台。",
             "password_change_required": "首次登录必须先修改密码。",
@@ -55,6 +59,7 @@ class NativePlatformError(BridgeError):
             "invalid_input_file": "所选文件不是允许大小的普通文件；工厂结果CSV最多4MiB，请重新选择原工厂导出文件。",
             "input_file_too_large": "所选本地文件超出读取预算；工厂结果CSV最多4MiB，请重新选择原导出文件。",
         }
+        self.incident = new_incident()
         self.message = messages.get(code, f"操作未完成（{code}），请核对平台回执或本地配置。")
 
 
@@ -129,6 +134,10 @@ class PlatformSessionClient(JsonHttpClient):
         try:
             response = self.request(method, path, body=body, headers=headers)
         except BridgeError as exc:
+            logging.getLogger("rp1.platform").warning(
+                "platform.request_failed", exc_info=True,
+                extra={"code": exc.code, "detail": f"HTTP {exc.status} {path.split('?', 1)[0]}"},
+            )
             self.check_cancel()
             if exc.status == 401 and exc.code != "invalid_credentials":
                 self.clear()
@@ -174,19 +183,21 @@ class PlatformSessionClient(JsonHttpClient):
     def login(self, username, password):
         if self.system == "MFG":
             raise NativePlatformError("password_login_disabled", 410)
-        self.clear()
-        return self._adopt(self.call(
-            "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
-        ))
+        with registry.using(password):
+            self.clear()
+            return self._adopt(self.call(
+                "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
+            ))
 
     def current_me(self):
         return self._adopt(self.call("GET", "/api/v1/auth/me"))
 
     def change_password(self, current_password, new_password):
-        self.call("POST", "/api/v1/auth/change-password", payload={
-            "current_password": current_password, "new_password": new_password,
-        })
-        return self.current_me()
+        with registry.using(current_password, new_password):
+            self.call("POST", "/api/v1/auth/change-password", payload={
+                "current_password": current_password, "new_password": new_password,
+            })
+            return self.current_me()
 
     def logout(self):
         try:
@@ -205,6 +216,10 @@ class PlatformSessionClient(JsonHttpClient):
         try:
             response = self.request("POST", path, body=body, headers=headers)
         except BridgeError as exc:
+            logging.getLogger("rp1.platform").warning(
+                "platform.request_failed", exc_info=True,
+                extra={"code": exc.code, "detail": f"HTTP {exc.status} {path.split('?', 1)[0]}"},
+            )
             self.check_cancel()
             if exc.status == 401:
                 self.clear()

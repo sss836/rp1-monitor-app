@@ -2,6 +2,7 @@
 
 import csv
 import hashlib
+import io
 import json
 import math
 import os
@@ -935,6 +936,33 @@ def _csv_text(value):
     return "'" + text if probe.startswith(("=", "+", "-", "@")) or text.startswith(("\t", "\r", "\n")) else text
 
 
+def _csv_rows(store, sn):
+    rows = report_rows(store, sn)
+    for row in rows:
+        if row.get("soc_summary"):
+            row["actual_result"] = row["soc_summary"] + "\n\n" + row["actual_result"]
+        if row.get("zero_reference_summary"):
+            row["actual_result"] = row["zero_reference_summary"] + "\n\n" + row["actual_result"]
+            row["evidence"] = "\n".join(filter(None, (row["evidence"], row["zero_reference_evidence"])))
+    return rows
+
+
+def build_result_csv(store, sn, *, rows=None):
+    if rows is None:
+        rows = _csv_rows(store, sn)
+    stream = io.StringIO(newline="")
+    columns = _rules()["columns"]
+    writer = csv.writer(stream)
+    writer.writerow([column["title"] for column in columns])
+    for row in rows:
+        values = dict(row)
+        if row["source_kind"] == "simulated":
+            marker = "数据来源：simulated（模拟数据，不代表实机验收）"
+            values["notes"] = "\n".join(filter(None, (row["notes"], marker)))
+        writer.writerow([_csv_text(values[column["field"]]) for column in columns])
+    return stream.getvalue().encode("utf-8-sig")
+
+
 def export_result_summary(store, sn, output_dir):
     from .factory_store import _sync_directory
 
@@ -945,35 +973,22 @@ def export_result_summary(store, sn, output_dir):
         # the effective result between CSV rows and their audit manifest.
         # Release it before serialization/fsync or any transport work.
         store.db.execute("BEGIN IMMEDIATE")
-        rows = report_rows(store, sn)
-        for row in rows:
-            if row.get("soc_summary"):
-                row["actual_result"] = row["soc_summary"] + "\n\n" + row["actual_result"]
-            if row.get("zero_reference_summary"):
-                row["actual_result"] = row["zero_reference_summary"] + "\n\n" + row["actual_result"]
-                row["evidence"] = "\n".join(filter(None, (row["evidence"], row["zero_reference_evidence"])))
+        rows = _csv_rows(store, sn)
+        raw = build_result_csv(store, sn, rows=rows)
         audit = trace.manifest(store.db, sn, rows, "", _rules()["_source_sha256"])
     output = Path(output_dir).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     # SN is never interpreted as a pathname; every export preserves earlier files.
     path = output / ("SYS-summary-" + hashlib.sha256(sn.encode()).hexdigest()[:12] + "-" + uuid4().hex + ".csv")
-    columns = _rules()["columns"]
     published = False
     sidecar = None
     sidecar_published = False
     try:
         with tempfile.TemporaryDirectory(prefix=".summary-", dir=output) as temporary:
             staging = Path(temporary) / "summary.csv"
-            with staging.open("x", encoding="utf-8-sig", newline="") as stream:
+            with staging.open("xb") as stream:
                 os.chmod(staging, 0o600)
-                writer = csv.writer(stream)
-                writer.writerow([column["title"] for column in columns])
-                for row in rows:
-                    values = dict(row)
-                    if row["source_kind"] == "simulated":
-                        marker = "数据来源：simulated（模拟数据，不代表实机验收）"
-                        values["notes"] = "\n".join(filter(None, (row["notes"], marker)))
-                    writer.writerow([_csv_text(values[column["field"]]) for column in columns])
+                stream.write(raw)
                 stream.flush()
                 os.fsync(stream.fileno())
             audit["csv_sha256"] = hashlib.sha256(staging.read_bytes()).hexdigest()
@@ -996,4 +1011,7 @@ def export_result_summary(store, sn, output_dir):
         if sidecar_published:
             sidecar.unlink(missing_ok=True)
         raise
+    from .upload_ledger import UploadLedger
+
+    UploadLedger(store.directory).record_export(sn, path, audit["csv_sha256"])
     return str(path)

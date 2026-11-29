@@ -241,8 +241,8 @@ class AppMonitorWindow(MonitorWindow):
         self.nav = QButtonGroup(self)
         self.nav.setExclusive(True)
         # Keep IDs stable for factory tools, startup and cross-page links.
-        titles = ("整机概览", "部件监测", "实时趋势", "告警与状态", "设备设置", "诊断助手", "硬件自检", "监控记录", "角度与标定", "整机测试", "电机维护")
-        glyphs = ("home", "parts", "trend", "bell", "settings", "chat", "checks", "trend", "settings", "checks", "settings")
+        titles = ("整机概览", "部件监测", "实时趋势", "告警与状态", "设备设置", "诊断助手", "硬件自检", "监控记录", "角度与标定", "整机测试", "电机维护", "日志与报错")
+        glyphs = ("home", "parts", "trend", "bell", "settings", "chat", "checks", "trend", "settings", "checks", "settings", "chat")
         nav_body = QWidget()
         nav_layout = QVBoxLayout(nav_body)
         nav_layout.setContentsMargins(0, 0, 0, 0)
@@ -258,7 +258,7 @@ class AppMonitorWindow(MonitorWindow):
             self.nav.addButton(button, index)
             return button
 
-        for group, indices in (("监控", (0, 1, 2)), ("记录", (7,)), ("排查", (3, 5)), ("测试与维护", (9, 6, 8, MOTOR_MAINTENANCE_PAGE))):
+        for group, indices in (("监控", (0, 1, 2)), ("记录", (7,)), ("排查", (3, 5, 11)), ("测试与维护", (9, 6, 8, MOTOR_MAINTENANCE_PAGE))):
             nav_layout.addWidget(label(group, "navGroup"))
             for index in indices:
                 nav_layout.addWidget(nav_button(index))
@@ -345,6 +345,10 @@ class AppMonitorWindow(MonitorWindow):
 
         self.motor_maintenance_panel = MotorMaintenancePanel()
         self.pages.addWidget(self.motor_maintenance_panel)
+        from .desktop_logs import DesktopLogs
+
+        self.logs_panel = DesktopLogs(self)
+        self.pages.addWidget(self.logs_panel)
         self._motor_maintenance_binding = None
         self.motor_maintenance_panel.report_requested.connect(self.open_motor_maintenance_report)
         self.motor_maintenance_panel.busy_changed.connect(self.refresh_motor_maintenance)

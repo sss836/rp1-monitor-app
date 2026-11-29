@@ -9,9 +9,8 @@ from rp1_monitor.sn_plan import verify_upload
 
 
 def test_exception_and_model_confirmation(tmp_path):
-    service = NativePlatformService(tmp_path / "site")
+    service = NativePlatformService(tmp_path / "site", factory_directory=tmp_path / "factory")
     store = FactoryStore(tmp_path / "factory")
-    service.factory_store = store
     client = Mock()
     client.base_url = "https://fake.invalid"
     client.session.return_value = {"system": "MFG", "user": {"id": "fixture"}, "authenticated": True, "generation": 1}

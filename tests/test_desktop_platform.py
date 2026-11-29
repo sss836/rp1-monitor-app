@@ -264,7 +264,7 @@ def test_fixed_site_ca_and_explicit_overrides(app, ui, monkeypatch, address, ca,
     window.login()
     wait_for(app, lambda: window.platform_worker is None)
     expected_ca = ca or (str(SITE_PLATFORM_CA) if address == DEFAULT_PLATFORM_URL and not system_ca else None)
-    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca})
+    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca, "system": "RD", "workstation_type": "RD"})
     if expected_ca == str(SITE_PLATFORM_CA):
         context = ssl.create_default_context(cafile=expected_ca)
         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
@@ -418,7 +418,9 @@ def test_platform_state_does_not_block_fresh_station_marker_initialization(tmp_p
 def test_startup_is_full_local_and_platform_login_is_optional(ui):
     window, service = ui
     assert window.platform_stack.currentWidget() is window.local_workbench
-    assert window.pages.count() == 10
+    assert window.pages.count() == 12
+    assert window.pages.widget(11) is window.logs_panel
+    assert window.nav.button(11).text() == "日志与报错"
     assert window.platform_worker is None
     assert service.calls == []
     assert window.research_nav.isEnabled()

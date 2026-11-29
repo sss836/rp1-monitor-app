@@ -1,6 +1,7 @@
 """Private PC-only crash stacks; never logs telemetry, passwords or locals."""
 
 import faulthandler
+import logging
 import os
 import sys
 import traceback
@@ -46,6 +47,7 @@ def desktop_failure_diagnostics(state_dir, *, directory=None):
             faulthandler.enable(file=log, all_threads=True)
 
             def exception_hook(kind, value, stack):
+                logging.getLogger("rp1.desktop").error("desktop.uncaught", exc_info=(kind, value, stack))
                 log.write("uncaught_python_type=" + kind.__name__ + "\n")
                 _write_frames(log, stack)
                 log.flush()
@@ -75,6 +77,7 @@ def desktop_failure_diagnostics(state_dir, *, directory=None):
         try:
             yield path if configured else None
         except BaseException as error:
+            logging.getLogger("rp1.desktop").exception("desktop.exit_exception")
             if log is not None:
                 log.write("desktop_exit_exception_type=" + type(error).__name__ + "\n")
                 _write_frames(log, error.__traceback__)
