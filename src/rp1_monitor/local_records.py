@@ -105,6 +105,8 @@ class RecordSummary:
     account: str = ""
     upload_system: str = ""
     platform_link: str = ""
+    reviewer: str = ""
+    review_comment: str = ""
 
 
 class LocalRecordIndex:
@@ -150,7 +152,7 @@ class LocalRecordIndex:
                     domain["system"],
                     bool(domain["locked"]),
                     identity.get("robot_id", ""),
-                    identity.get("source_kind", ""),
+                    "simulated" if any(r["source_kind"] == "simulated" for r in rows) else identity.get("source_kind", ""),
                     min(times, default=""),
                     max(times, default=""),
                     {k: counts[k] for k in sorted(VERDICTS)},
@@ -183,6 +185,7 @@ class LocalRecordIndex:
                     if row["status"] in {"approved", "rejected", "pending_review"}
                     else ""
                 )
+                s.reviewer, s.review_comment = row["reviewer"] or "", row["review_comment"] or ""
                 s.last_submitted_at = row["submitted_at"]
                 s.account, s.upload_system = row["account_name"], row["system"]
                 if row["archive_id"]:

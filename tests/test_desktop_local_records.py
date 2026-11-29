@@ -41,6 +41,7 @@ def test_every_row_confirmation_reason_and_offline_refresh():
     assert "登录" in page.status.text()
     page.loaded([record("A")])
     assert page.grid.item(0, 0).text() == "A"
+    assert "simulated" in page.grid.item(0, 3).text()
     page.close()
     dialog.close()
     app.processEvents()

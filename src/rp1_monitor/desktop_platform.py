@@ -1318,7 +1318,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
             from .factory_bridge import BridgeError, source_id
             try:
                 source_id(source)
-                self.factory_panel.store.save_report_edits("", [], source)
+                if self.factory_panel.store.report_settings()["station_id"] != source:
+                    self.factory_panel.store.save_report_edits("", [], source)
             except (ValueError, BridgeError):
                 self.platform_notice.setText("上位机编号无效，请核对设置。")
                 return False
@@ -1338,7 +1339,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
     def login(self):
         if self.platform_worker is not None:
             return
-        url = self.platform_url_edit.text().strip().rstrip("/")
+        system = self.login_system.currentData()
+        override = "RP1_MFG_URL" if system == "MFG" else "RP1_PLATFORM_URL"
+        url = (os.environ.get(override) or self.platform_url_edit.text()).strip().rstrip("/")
         try:
             platform_link(url)
         except (ValueError, TypeError):
@@ -1346,7 +1349,6 @@ class PlatformMonitorWindow(AppMonitorWindow):
             return
         username, password = self.username_edit.text().strip(), self.password_edit.text()
         self.password_edit.clear()
-        system = self.login_system.currentData()
         if system == "RD" and (not username or not password):
             self.platform_notice.setText("请填写平台账号和密码。")
             return
@@ -1358,7 +1360,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if not self._save_connection():
             return
         self._identity_epoch += 1
-        ca = self.ca_edit.text().strip()
+        ca = self.connection_settings.connection(system)[1].strip()
         if not ca and url == DEFAULT_PLATFORM_URL and not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
             ca = str(SITE_PLATFORM_CA)
         self._platform_url = url

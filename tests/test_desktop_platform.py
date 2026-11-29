@@ -623,7 +623,8 @@ def test_lazy_service_cancellation_during_construction_prevents_login(app, tmp_p
     release = threading.Event()
     services = []
     class SlowPlatform(MockPlatform):
-        def __init__(self, _state, **kwargs):
+        def __init__(self, _state, *, factory_directory, accept_simulated_for_testing=False):
+            assert not accept_simulated_for_testing
             assert factory_directory == tmp_path / "factory"
             super().__init__()
             services.append(self)
