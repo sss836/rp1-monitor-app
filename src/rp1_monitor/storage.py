@@ -378,6 +378,12 @@ class Store:
             "live_ignored": live_ignored,
         }
 
+    def robot_exists(self, robot_id):
+        with self._read_lock, self.engine.connect() as connection:
+            return connection.execute(
+                select(robots.c.robot_id).where(robots.c.robot_id == robot_id)
+            ).first() is not None
+
     def snapshots(self):
         now = datetime.now(timezone.utc)
         with self._read_lock, self.engine.connect() as connection:

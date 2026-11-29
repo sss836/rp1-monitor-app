@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from starlette.concurrency import run_in_threadpool
 
 
 def create_preview_app(runtime, title):
@@ -31,7 +32,7 @@ def create_preview_app(runtime, title):
         try:
             while True:
                 try:
-                    frame = runtime.snapshot()
+                    frame = await run_in_threadpool(runtime.snapshot)
                 except HTTPException:
                     await websocket.close(code=1013)
                     return

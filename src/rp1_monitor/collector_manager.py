@@ -42,6 +42,9 @@ class CollectorManager:
 
     def __init__(self, target, password, known_hosts, *, confirmed_fingerprint=""):
         self.username, self.host = parse_ssh_target(target)
+        from .logging_setup import registry
+
+        registry.add(password)
         self.password = password
         self.known_hosts = Path(known_hosts)
         self.confirmed_fingerprint = confirmed_fingerprint
@@ -152,8 +155,14 @@ class CollectorManager:
                     raise ValueError("SSH操作超时，机器人最终状态未知；请刷新状态后再操作")
                 time.sleep(0.02)
             code = channel.recv_exit_status()
+            import logging
+
+            from .logging_setup import scrub
+
+            detail = scrub(raw_err.decode("utf-8", errors="replace")).strip()[-1600:]
+            if detail:
+                logging.getLogger("rp1.collector").warning("collector.remote_stderr", extra={"detail": detail})
             if code:
-                detail = raw_err.decode("utf-8", errors="replace").strip()[-1600:]
                 raise ValueError("采集端操作未完成：" + (detail or f"远程退出码{code}"))
             try:
                 result = json.loads(raw_out)

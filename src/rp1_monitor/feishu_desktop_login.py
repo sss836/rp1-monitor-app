@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from .factory_bridge import base_url
+from .logging_setup import registry
 from .platform_client import NativePlatformError
 
 
@@ -28,6 +29,8 @@ class DesktopLoginFlow:
             raise NativePlatformError("login_already_started")
         self.verifier = secrets.token_urlsafe(64)
         self.state = secrets.token_urlsafe(32)
+        registry.add(self.verifier)
+        registry.add(self.state)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(self.verifier.encode()).digest()).decode().rstrip("=")
         flow = self
 
@@ -48,6 +51,7 @@ class DesktopLoginFlow:
                     self.send_error(400)
                     return
                 flow.code = codes[0]
+                registry.add(flow.code)
                 reply = "登录完成，可以关闭此页面，回到上位机。".encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")

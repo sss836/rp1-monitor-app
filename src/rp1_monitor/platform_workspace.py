@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -182,10 +183,14 @@ class NativePlatformService:
             return {**result, "session": self.session()}
         except BridgeError as exc:
             error = exc if isinstance(exc, NativePlatformError) else NativePlatformError(exc.code, exc.status)
+            logging.getLogger("rp1.platform").exception("platform.operation_failed", extra={"code": error.code, "incident": error.incident})
+            error.message += f"（诊断编号 {error.incident}）"
             error.session = self.session()
             raise error from None
         except Exception:
             error = NativePlatformError("local_operation_failed")
+            logging.getLogger("rp1.platform").exception("platform.operation_failed", extra={"code": error.code, "incident": error.incident})
+            error.message += f"（诊断编号 {error.incident}）"
             error.session = self.session()
             raise error from None
         finally:
