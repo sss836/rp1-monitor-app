@@ -682,7 +682,7 @@ class Outbox:
         return [dict(zip(("task_key", "status", "attempts", "last_error"), row)) for row in
                 self.db.execute("SELECT task_key,status,attempts,last_error FROM tasks ORDER BY rowid")]
 
-    def drain(self, platform, *, limit=10, source=None, task_key=None):
+    def drain(self, platform, *, limit=10, source=None, task_key=None, on_receipt=None):
         if platform.user is None:
             raise BridgeError("login_required")
         owner = str(platform.user["id"])
@@ -731,7 +731,7 @@ class Outbox:
                     safe = {name: receipt[name] for name in (
                         "id", "sha256", "status", "revision", "formal_statistics_eligible",
                     )}
-                    if trace_raw is not None:
+                    if trace_raw is not None or on_receipt is not None:
                         # CSV delivery and trace delivery are separate durable stages.
                         # A lost trace response must never create another CSV archive.
                         with self.db:
@@ -744,6 +744,8 @@ class Outbox:
                         UUID(safe["id"])
                     except (ValueError, TypeError, KeyError):
                         raise BridgeError("invalid_archive_receipt") from None
+                if on_receipt is not None:
+                    on_receipt(safe)
                 trace_receipt = None
                 if trace_raw is not None:
                     trace_receipt = platform.upload_trace(safe["id"], trace_raw, trace_hash)

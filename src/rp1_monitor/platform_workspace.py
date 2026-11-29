@@ -246,6 +246,8 @@ class NativePlatformService:
             return {"archive": archive}
         if action == "local_reviews":
             from .upload_ledger import UploadLedger
+            if not (self.factory_directory / "upload-ledger.sqlite").is_file():
+                return {"refreshed": 0}
             return {"refreshed": UploadLedger(self.factory_directory).refresh_reviews(self.client)}
         if action == "factory_submit":
             return self._factory_submit(p)
@@ -337,8 +339,12 @@ class NativePlatformService:
         from .upload_ledger import RECEIPT_STATES
 
         ledger.update(key, "uploading")
+        def accept(receipt):
+            store.lock_sn_domain(sn, system, owner)
+            ledger.update(key, RECEIPT_STATES[receipt["status"]], receipt=receipt)
+
         try:
-            receipts = box.drain(self.client, task_key=key)
+            receipts = box.drain(self.client, task_key=key, on_receipt=accept)
         except BridgeError as exc:
             saved = box.db.execute("SELECT receipt FROM tasks WHERE task_key=?", (key,)).fetchone()
             receipt = json.loads(saved[0]) if saved and saved[0] else None
@@ -346,10 +352,6 @@ class NativePlatformService:
                 store.lock_sn_domain(sn, system, owner)
             ledger.update(key, "failed", last_error=exc.code, receipt=receipt)
             raise
-        for ack in receipts:
-            receipt = ack["receipt"]
-            store.lock_sn_domain(sn, system, owner)
-            ledger.update(key, RECEIPT_STATES[receipt["status"]], receipt=receipt)
         return receipts
 
     def _retry_factory(self, box, key):
