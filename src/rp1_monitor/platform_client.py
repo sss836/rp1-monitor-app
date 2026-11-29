@@ -1,10 +1,12 @@
 """Memory-only human platform session for native UI workers, independent of Qt."""
 
 import json
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
 from .factory_bridge import MAX_RESPONSE_BUDGET_BYTES, BridgeError, JsonHttpClient, timestamp
+from .logging_setup import new_incident, registry
 
 
 class NativePlatformError(BridgeError):
@@ -43,6 +45,7 @@ class NativePlatformError(BridgeError):
             "invalid_input_file": "所选文件不是允许大小的普通文件；工厂结果CSV最多4MiB，请重新选择原工厂导出文件。",
             "input_file_too_large": "所选本地文件超出读取预算；工厂结果CSV最多4MiB，请重新选择原导出文件。",
         }
+        self.incident = new_incident()
         self.message = messages.get(code, f"操作未完成（{code}），请核对平台回执或本地配置。")
 
 
@@ -110,6 +113,10 @@ class PlatformSessionClient(JsonHttpClient):
         try:
             response = self.request(method, path, body=body, headers=headers)
         except BridgeError as exc:
+            logging.getLogger("rp1.platform").warning(
+                "platform.request_failed", exc_info=True,
+                extra={"code": exc.code, "detail": f"HTTP {exc.status} {path.split('?', 1)[0]}"},
+            )
             self.check_cancel()
             if exc.status == 401 and exc.code != "invalid_credentials":
                 self.clear()
@@ -141,6 +148,7 @@ class PlatformSessionClient(JsonHttpClient):
         return self.session()
 
     def login(self, username, password):
+        registry.add(password)
         self.clear()
         return self._adopt(self.call(
             "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
@@ -150,6 +158,8 @@ class PlatformSessionClient(JsonHttpClient):
         return self._adopt(self.call("GET", "/api/v1/auth/me"))
 
     def change_password(self, current_password, new_password):
+        registry.add(current_password)
+        registry.add(new_password)
         self.call("POST", "/api/v1/auth/change-password", payload={
             "current_password": current_password, "new_password": new_password,
         })
@@ -172,6 +182,10 @@ class PlatformSessionClient(JsonHttpClient):
         try:
             response = self.request("POST", path, body=body, headers=headers)
         except BridgeError as exc:
+            logging.getLogger("rp1.platform").warning(
+                "platform.request_failed", exc_info=True,
+                extra={"code": exc.code, "detail": f"HTTP {exc.status} {path.split('?', 1)[0]}"},
+            )
             self.check_cancel()
             if exc.status == 401:
                 self.clear()

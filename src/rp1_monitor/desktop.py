@@ -1662,6 +1662,8 @@ class MonitorWindow(QMainWindow):
             event.ignore()
             return
         if not self._close_connections_stopped:
+            if hasattr(self, "logs_panel"):
+                self.logs_panel.shutdown()
             self.disconnect_source()
             self.setEnabled(False)
             for timer in self.findChildren(QTimer):
@@ -1682,6 +1684,9 @@ def run(args):
     from .desktop_diagnostics import desktop_failure_diagnostics
 
     station_directory = Path(getattr(args, "station_dir", None) or "runtime/station")
+    from .logging_setup import configure
+
+    configure("desktop", station_directory.parent / "logs")
     # Logging must not occupy an uninitialized station before its ownership check.
     diagnostic_directory = station_directory.with_name(station_directory.name + "-desktop-diagnostics")
     with desktop_failure_diagnostics(station_directory, directory=diagnostic_directory):
@@ -1718,6 +1723,7 @@ def _run_desktop(args):
     app.exec()
     # Normal close has already drained these asynchronously. Keep the safety net
     # for a direct QApplication.quit(), which bypasses the window's closeEvent.
+    window.logs_panel.shutdown()
     window.finish_platform_workers()
     window._closing = True
     window.disconnect_source()

@@ -144,7 +144,7 @@ def make_router(store: Store, settings: BackendSettings, read_dependency=None):
         return retention_preview(store)
 
     def require_robot(robot_id):
-        if not any(item["robot_id"] == robot_id for item in store.snapshots()["items"]):
+        if not store.robot_exists(robot_id):
             raise HTTPException(404, "机器人不存在")
 
     @router.get("/robot-monitors/{robot_id}/alerts", dependencies=[read_auth])
@@ -217,6 +217,10 @@ def make_router(store: Store, settings: BackendSettings, read_dependency=None):
 
 
 def create_app(settings: BackendSettings, read_dependency=None):
+    from .logging_setup import add_database_secret, registry
+
+    add_database_secret(settings.database_url)
+    registry.add(settings.viewer_token)
     raw_devices = json.loads(settings.device_config.read_text())
     managed = settings.database_managed or settings.admin_config is not None
     if not isinstance(raw_devices, list) or (not raw_devices and not managed):
@@ -224,6 +228,7 @@ def create_app(settings: BackendSettings, read_dependency=None):
     devices = []
     for raw in raw_devices:
         device = DeviceRegistration.model_validate(raw)
+        registry.add(device.token.get_secret_value())
         if device.profile is not None:
             profile = RobotProfile.model_validate(device.profile)
             if profile.robot_id != device.robot_id:
