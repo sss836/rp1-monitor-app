@@ -1878,6 +1878,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         status = _APPROVAL.get(receipt.get("status"), _STATES.get(task.get("status"), task.get("status") or "待处理"))
         trace_notice = {"none": "未关联追溯清单", "pending": "追溯清单待补传，可在提交任务中重试", "sent": "追溯清单已关联"}.get(task.get("trace_status", "none"), "追溯状态待核对")
         self.platform_notice.setText(f"工厂汇总：{status} · 记录 {receipt.get('id') or task.get('archive_id') or '尚未确认送达'}。{trace_notice}。提交人取平台会话；不赋予可靠性或MTBF统计资格。")
+        if value.get("evidence_status") == "evidence_uploading":
+            self.platform_notice.setText(self.platform_notice.text() + " " + value["message"])
         if receipt:
             self.factory_verified.setChecked(False)
             self.factory_completed.setChecked(False)

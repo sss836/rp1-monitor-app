@@ -148,7 +148,7 @@ class LocalRecordIndex:
             row = uploads.get(s.sn)
             if row:
                 s.upload_state = row["status"]
-                s.review_state = row["status"] if row["status"] in {"approved","rejected","pending_review"} else ""
+                s.review_state = row.get("review_state") or (row["status"] if row["status"] in {"approved","rejected","pending_review"} else "")
                 s.last_submitted_at = row["submitted_at"]
                 s.account, s.upload_system = row["account_name"], row["system"]
                 if row["archive_id"]:

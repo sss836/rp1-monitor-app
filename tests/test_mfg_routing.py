@@ -2,7 +2,7 @@ from pathlib import Path
 from urllib.request import urlopen
 
 import pytest
-from fakes.fake_mfg_backend import ARCHIVES, fake_mfg_backend, run_fake
+from fakes.fake_mfg_backend import ARCHIVES, add_evidence_routes, fake_mfg_backend, run_fake
 
 from rp1_monitor.factory_store import FactoryStore
 from rp1_monitor.platform_client import NativePlatformError
@@ -19,6 +19,7 @@ def submit_input(store, tmp_path):
 
 def test_freeze_retry_version_and_route(tmp_path, monkeypatch):
     app = fake_mfg_backend()
+    add_evidence_routes(app)
     app.state.plans["SYNTHETIC-SN"] = {"in_plan": True, "sn": "SYNTHETIC-SN", "model": "24轴",
                                         "work_order": {"order_no": "SYNTHETIC-WO"}}
     def open_browser(url):
@@ -57,7 +58,9 @@ def test_freeze_retry_version_and_route(tmp_path, monkeypatch):
             assert svc.operation("tasks")["items"][0]["status"] == "sent"
             import sqlite3
             with sqlite3.connect(store.directory / "upload-ledger.sqlite") as db:
-                assert db.execute("SELECT status FROM upload_ledger WHERE sn=?", (sample,)).fetchone() == ("pending_review",)
+                assert db.execute("SELECT status FROM upload_ledger WHERE sn=?", (sample,)).fetchone() == ("evidence_ready",)
+                assert db.execute("SELECT review_state FROM upload_ledger").fetchone() == ("pending_review",)
+            assert next(iter(app.state.evidence.values()))["state"] == "READY"
             svc.client.system = "RD"
             assert not svc.operation("tasks")["items"]
             with pytest.raises(NativePlatformError, match="factory_mfg_only|sn_domain_mismatch"):

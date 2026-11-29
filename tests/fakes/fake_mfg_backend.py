@@ -152,3 +152,51 @@ def run_fake(app):
         finally:
             server.should_exit = True
             worker.join(4)
+
+
+def add_evidence_routes(app):
+    """Independent fake receiver verifies every byte of the completed bundle."""
+    import json
+    import tarfile
+
+    state = app.state
+    state.evidence = {}
+    state.offsets = []
+
+    def receipt(row):
+        return {"data": {"received_bytes": len(row["bytes"]), "state": row["state"]}}
+
+    @app.post(ARCHIVES + "/{aid}/evidence")
+    def create(aid: str, body: dict, request: Request):
+        assert aid in state.archives
+        key = request.headers["idempotency-key"]
+        row = state.evidence.setdefault(key, {"id": str(uuid4()), "archive": aid, "meta": body, "bytes": b"", "state": "OPEN"})
+        return {"data": {"evidence_id": row["id"], "chunk_bytes": 4 * 1024**2, "received_bytes": len(row["bytes"])}}
+
+    def by_id(eid):
+        return next(row for row in state.evidence.values() if row["id"] == eid)
+
+    base = "/api/v1/factory/evidence/{eid}"
+    @app.get(base)
+    def status(eid: str):
+        return receipt(by_id(eid))
+
+    @app.put(base + "/content")
+    async def put(eid: str, offset: int, request: Request):
+        row = by_id(eid)
+        assert offset == len(row["bytes"])
+        state.offsets.append(offset)
+        row["bytes"] += await request.body()
+        return receipt(row)
+
+    @app.post(base + "/complete")
+    def complete(eid: str):
+        row = by_id(eid)
+        assert hashlib.sha256(row["bytes"]).hexdigest() == row["meta"]["bundle_sha256"]
+        with tarfile.open(fileobj=io.BytesIO(row["bytes"]), mode="r:") as tar:
+            manifest = tar.extractfile("manifest.json").read()
+            assert hashlib.sha256(manifest).hexdigest() == row["meta"]["manifest_sha256"]
+            for entry in json.loads(manifest)["files"]:
+                assert hashlib.sha256(tar.extractfile(entry["path"]).read()).hexdigest() == entry["sha256"]
+        row["state"] = "READY"
+        return receipt(row)

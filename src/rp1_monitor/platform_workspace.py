@@ -291,6 +291,21 @@ class NativePlatformService:
             archive = self.client.call("POST", f"/api/v1/factory/robot-result-archives/{archive_id}/review",
                                        payload=review, key="native-review-" + fingerprint)
             return {"archive": archive}
+        if action == "retry_evidence":
+            from .factory_evidence_upload import submit_evidence
+            from .local_records import domain_guard
+            from .upload_ledger import UploadLedger
+
+            self._require("can_submit_factory")
+            if self.session().get("system") != "MFG":
+                raise NativePlatformError("factory_mfg_only")
+            with closing(self._records_store()) as store, domain_guard(store, p["sn"]):
+                ledger = UploadLedger(store.directory)
+                latest, _ = ledger.latest()
+                row = latest.get(p["sn"])
+                if not row:
+                    raise NativePlatformError("task_owner_or_destination_mismatch")
+                return submit_evidence(self, store, ledger, row["task_key"], resume=True)
         if action == "local_reviews":
             from .upload_ledger import UploadLedger
             return {"refreshed": UploadLedger(self.factory_directory).refresh_reviews(self.client)}
@@ -359,7 +374,9 @@ class NativePlatformService:
                                  "owner_id": owner, "filename": metadata["filename"], "sha256": metadata["sha256"],
                                  "archive_id": receipt.get("id") if receipt else None,
                                  "trace_status": ("sent" if receipt else "pending") if digest else "none",
-                                 "trace_sha256": digest}, "receipt": receipt}
+                                 "trace_sha256": digest}, "receipt": receipt,
+                        **{k: v for r in receipts if r["task_key"] == key for k, v in r.items()
+                           if k in {"evidence_status", "evidence_sha256", "message", "incident"}}}
 
     def _records_store(self):
         from .factory_store import FactoryStore
@@ -409,6 +426,10 @@ class NativePlatformService:
             receipt = ack["receipt"]
             store.lock_sn_domain(sn, system, owner)
             ledger.update(key, RECEIPT_STATES[receipt["status"]], receipt=receipt)
+            if system == "MFG":
+                from .factory_evidence_upload import submit_evidence
+
+                ack.update(submit_evidence(self, store, ledger, key))
         return receipts
 
     def _retry_factory(self, box, key):

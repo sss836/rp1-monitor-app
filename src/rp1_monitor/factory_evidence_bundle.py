@@ -7,6 +7,8 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import tarfile
 import tempfile
 from contextlib import closing, contextmanager
@@ -184,7 +186,16 @@ def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=
             entries = [Entry.memory("trace.json", "trace", source, summary._json(trace).encode(), trace_sha256)]
             entries.extend(_details(frozen, sn, source, include_segment_sqlite))
             generated = datetime.fromisoformat(trace["created_at"])
-            pdf = export_test_report(frozen, sn, temp, file_format="pdf", generated=generated)
+            html = export_test_report(frozen, sn, temp, file_format="html", generated=generated)
+            pdf = temp / "report.pdf"
+            # Font subsetting uses the process clock. Isolate the reproducible-build
+            # environment from every other GUI and collection worker.
+            renderer = ("import sys; from weasyprint import HTML\n"
+                        "def local_only(url): raise ValueError('external report resource')\n"
+                        "HTML(string=sys.stdin.buffer.read().decode(), url_fetcher=local_only).write_pdf(sys.stdout.buffer)")
+            with regular(html) as src, pdf.open("xb") as dst:
+                subprocess.run([sys.executable, "-c", renderer], stdin=src, stdout=dst, check=True, timeout=300,
+                               env={**os.environ, "SOURCE_DATE_EPOCH": str(int(generated.timestamp())), "PYTHONHASHSEED": "0"})
             with regular(pdf) as stream:
                 entries.append(Entry("report.pdf", "report_pdf", source, pdf, os.fstat(stream.fileno()).st_size, digest(stream)))
         entries.sort(key=lambda e: e.name)

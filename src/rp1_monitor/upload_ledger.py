@@ -32,16 +32,29 @@ class UploadLedger:
     def __init__(self, directory):
         self.path = Path(directory) / "upload-ledger.sqlite"
         with private_db(self.path) as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS upload_ledger(
+            db.execute("BEGIN IMMEDIATE")
+            prior = db.execute("SELECT sql FROM sqlite_master WHERE name='upload_ledger'").fetchone()
+            migrate = prior and "evidence_ready" not in prior[0]
+            if migrate:
+                db.execute("ALTER TABLE upload_ledger RENAME TO upload_ledger_u2")
+            db.execute("""CREATE TABLE IF NOT EXISTS upload_ledger(
                   id INTEGER PRIMARY KEY, sn TEXT NOT NULL, system TEXT NOT NULL CHECK(system IN ('MFG','RD')),
                   platform_url TEXT NOT NULL, account_id TEXT NOT NULL, account_name TEXT NOT NULL,
                   source_id TEXT NOT NULL, csv_sha256 TEXT NOT NULL, trace_sha256 TEXT, evidence_sha256 TEXT,
                   task_key TEXT UNIQUE NOT NULL, archive_id TEXT,
-                  status TEXT NOT NULL CHECK(status IN ('queued','uploading','pending_review','approved','rejected','failed','superseded')),
+                  status TEXT NOT NULL CHECK(status IN ('queued','uploading','pending_review','approved','rejected','failed','superseded','evidence_uploading','evidence_ready')),
                   review_revision INTEGER, reviewer TEXT, review_comment TEXT,
-                  submitted_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_error TEXT);
-                CREATE INDEX IF NOT EXISTS upload_ledger_sn ON upload_ledger(sn,id DESC);
+                  submitted_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_error TEXT, review_state TEXT)""")
+            if migrate:
+                columns = ",".join(r["name"] for r in db.execute("PRAGMA table_info(upload_ledger_u2)"))
+                db.execute(f"INSERT INTO upload_ledger ({columns}) SELECT {columns} FROM upload_ledger_u2")
+                db.execute("UPDATE upload_ledger SET review_state=status WHERE status IN ('pending_review','approved','rejected')")
+            db.execute("""CREATE TABLE IF NOT EXISTS evidence_tasks(
+                id INTEGER PRIMARY KEY,task_key TEXT NOT NULL,bundle_sha256 TEXT NOT NULL,bundle_bytes INTEGER NOT NULL,
+                manifest_sha256 TEXT NOT NULL,path TEXT NOT NULL,status TEXT NOT NULL,
+                UNIQUE(task_key,bundle_sha256))""")
+            db.executescript("""
+                CREATE INDEX IF NOT EXISTS upload_ledger_v2_sn ON upload_ledger(sn,id DESC);
                 CREATE TABLE IF NOT EXISTS upload_ledger_events(id INTEGER PRIMARY KEY,
                   ledger_id INTEGER NOT NULL, at TEXT NOT NULL, from_status TEXT, to_status TEXT NOT NULL, detail TEXT);
                 CREATE TABLE IF NOT EXISTS local_exports(id INTEGER PRIMARY KEY,sn TEXT NOT NULL,
@@ -88,8 +101,21 @@ class UploadLedger:
                 fields.update(archive_id=str(UUID(receipt["id"])), review_revision=receipt["revision"],
                               reviewer=review.get("reviewer") or review.get("reviewer_name"),
                               review_comment=review.get("comment") or review.get("reason"))
+            if status in RECEIPT_STATES.values():
+                fields["review_state"] = status
+                if row["status"] in {"evidence_uploading","evidence_ready"}:
+                    status = row["status"]
             if row["status"] != status or any(row[k] != v for k,v in fields.items()):
                 self._transition(db, row, status, last_error, **fields)
+
+    def evidence_status(self, task_key, status, error=None):
+        if status not in {"evidence_uploading", "evidence_ready"}:
+            raise ValueError("证据任务状态无效")
+        with private_db(self.path) as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM upload_ledger WHERE task_key=?", (task_key,)).fetchone()
+            if row and row["status"] != "superseded":
+                self._transition(db, row, status, detail=error, last_error=error)
 
     def set_evidence(self, task_key, digest):
         if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -105,7 +131,7 @@ class UploadLedger:
             return 0
         user = client.session()["user"]
         with private_db(self.path) as db:
-            pending = db.execute("""SELECT * FROM upload_ledger WHERE status='pending_review'
+            pending = db.execute("""SELECT * FROM upload_ledger WHERE (status='pending_review' OR (status IN ('evidence_uploading','evidence_ready') AND review_state='pending_review'))
                 AND system=? AND platform_url=?""", (user.get("system", "RD"), client.base_url)).fetchall()
         changed = 0
         for row in pending:
