@@ -28,6 +28,7 @@ def fake_mfg_backend():
     state.calls, state.failures, state.plans, state.exceptions = [], {}, {}, []
     state.archives, state.keys, state.challenges, state.codes = {}, {}, {}, {}
     state.sessions = set()
+    state.accept_simulated = False
     state.user = {"kind": "HUMAN", "id": str(uuid4()), "name": "工位测试员", "role": "TEST_EXECUTOR",
                   "system": "MFG", "mfg_roles": ["MFG_OPERATOR"], "must_change_password": False}
 
@@ -104,7 +105,7 @@ def fake_mfg_backend():
     async def archive(request: Request):
         meta = dict(request.query_params)
         raw = await request.body()
-        if meta["source_kind"] == "simulated":
+        if meta["source_kind"] == "simulated" and not state.accept_simulated:
             return error(422, "simulated_not_accepted")
         assert hashlib.sha256(raw).hexdigest() == meta["sha256"]
         key = request.headers["idempotency-key"]
