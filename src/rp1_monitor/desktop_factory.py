@@ -46,6 +46,7 @@ from .desktop_result_summary import ResultSummaryPanel
 from .factory_duration_policy import duration_status
 from .factory_models import FactorySegmentStart
 from .factory_store import (
+    is_free_session,
     BATTERY_SWAP_STAGES,
     FUNCTIONAL_CHECK_NAMES,
     ITEM_NAMES,
@@ -158,9 +159,9 @@ class UnavailableFactoryPanel(QScrollArea):
         return True
 
 
-def create_factory_panel(source_provider, directory=None, deploy_context_provider=None):
+def create_factory_panel(source_provider, directory=None, deploy_context_provider=None, *, free_test=False):
     try:
-        return FactoryPanel(source_provider, directory, deploy_context_provider)
+        return FactoryPanel(source_provider, directory, deploy_context_provider, free_test=free_test)
     except (OSError, sqlite3.Error, ValueError) as exc:
         return UnavailableFactoryPanel(exc)
 
@@ -169,15 +170,19 @@ class FactoryPanel(QScrollArea):
     tool_requested = Signal(str, int)
     sn_changed = Signal(str)
     board_saved = Signal(str, object)
+    hand_phase = Signal(str)
 
-    def __init__(self, source_provider, directory=None, deploy_context_provider=None):
+    def __init__(self, source_provider, directory=None, deploy_context_provider=None, *, free_test=False):
         super().__init__()
         self.source_provider = source_provider
         self.deploy_context_provider = deploy_context_provider or (lambda: {})
+        self.hand_cancel = None
+        self.hand_progress = None
+        self.hand_phase.connect(self._hand_phase_changed)
         self.battery_swap_dialog = None
         self.live_frame = None
         self.live_frame_received = None
-        self.store = FactoryStore(directory or os.environ.get("RP1_FACTORY_DIR") or Path.home() / ".local/share/rp1-monitor/factory")
+        self.store = FactoryStore(directory or os.environ.get("RP1_FACTORY_DIR") or Path.home() / ".local/share/rp1-monitor/factory", free_test=free_test)
         self.board_profile_values = self.store.board_profile()
         self.client = self.tunnel = None
         self.identity = None
@@ -191,6 +196,7 @@ class FactoryPanel(QScrollArea):
         self._motion_pending = []
         self._motion_paused = False
         self.sn = ""
+        self.test_robot = None
         self.remote_rows = []
         self.local_rows = []
         self.attachments = []
@@ -220,7 +226,13 @@ class FactoryPanel(QScrollArea):
         self.sn_edit.setAccessibleName("整机SN")
         self.sn_edit.lineEdit().returnPressed.connect(self.open_sn)
         row.addWidget(self.sn_edit, 1)
-        self._button(row, "打开 / 新建SN", self.open_sn)
+        self._button(row, "打开临时记录" if free_test else "打开 / 新建SN", self.open_sn)
+        if free_test:
+            self.sn_edit.lineEdit().setReadOnly(True)
+            self.sn_edit.setAccessibleName("本机临时记录")
+            self.sn_edit.setPlaceholderText("选择已有临时记录")
+        self.free_test_button = self._button(row, "新一轮自由测试" if free_test else "自由测试（无需 SN）",
+                                             self.start_free_test)
         self.model = QComboBox()
         self.model.addItem("RP1 · 24轴", 24)
         self.model.addItem("RP1 · 28轴", 28)
@@ -526,15 +538,23 @@ class FactoryPanel(QScrollArea):
         controls = QHBoxLayout()
         self._button(controls, "添加本项附件", self.add_attachment)
         self.save_result_button = self._button(controls, "保存本项结果", self.save_result)
-        self._button(controls, "导出原始归档 HTML / 明细CSV", self.export_reports)
+        if not free_test:
+            self._button(controls, "导出原始归档 HTML / 明细CSV", self.export_reports)
         self._button(controls, "打开本地目录", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.store.directory))))
         body.addLayout(controls)
         self.attachment_note = _text("可附现有工具导出的报告、标定记录和照片。")
         body.addWidget(self.attachment_note)
         self.item.currentIndexChanged.connect(self.select_item)
-        self.work_tabs.addTab(results, "测试结果与报告")
+        self.work_tabs.addTab(results, "临时结果" if free_test else "测试结果与报告")
         layout.addWidget(self.notice)
-        layout.addWidget(_text(f"本地目录：{self.store.directory}；数据保存在本机，中央工厂报告同步暂未接入。"))
+        layout.addWidget(_text(f"自由测试临时目录：{self.store.directory}" if free_test else
+                               f"本地目录：{self.store.directory}"))
+        if free_test:
+            for button in (self.result_summary.export_button, self.result_summary.choose_directory_button,
+                           self.result_summary.open_directory_button, self.result_summary.directory_label,
+                           *getattr(self, "motion_export_buttons", [])):
+                button.hide()
+            self.result_summary.save_button.setText("保存临时结果")
         self.setWidget(page)
         self.select_stage(1)
         self.refresh_local()
@@ -703,11 +723,41 @@ class FactoryPanel(QScrollArea):
         worker.finished.connect(finished)
         worker.start()
 
+    def start_free_test(self):
+        if self.busy or self.closing or self.result_summary.busy:
+            return
+        if self.store.free_test:
+            key = f"TRIAL-{datetime.now():%Y%m%d-%H%M%S}-{uuid4().hex[:12]}"
+            self.store.set_model_dof(key, self.model.currentData())
+            self.activate_sn(key)
+        else:
+            from .desktop_free_test import launch_free_window
+
+            context = self.deploy_context_provider() or {}
+            url = None
+            robot = context.get("robot_id") if context.get("connected") else None
+            if self.live_frame_received is not None and time.monotonic() - self.live_frame_received < 3:
+                frame = self.live_frame
+                if frame is not None:
+                    frame = frame if isinstance(frame, dict) else frame.model_dump()
+                    if frame.get("upload", {}).get("collector_connected") is not False:
+                        url = self.source_provider()
+                        robot = robot or frame.get("robot_id")
+            if not launch_free_window(self.store.directory, self.model.currentData(), context, url, robot):
+                self.notice.setText("自由测试窗口启动失败，请检查上位机安装。")
+
     def open_sn(self):
         if self.result_summary.busy:
             self.notice.setText("正在保存或导出当前结果，请完成后再切换SN。")
             return
         sn = self.sn_edit.currentText().strip()
+        if self.store.free_test:
+            if is_free_session(sn):
+                self.activate_sn(sn)
+            return
+        if is_free_session(sn):
+            self.notice.setText("这是自由测试的临时编号，请在自由测试窗口打开。")
+            return
         try:
             if sn not in {row["sn"] for row in self.store.roster()}:
                 self.store.set_model_dof(sn, self.model.currentData())
@@ -775,7 +825,10 @@ class FactoryPanel(QScrollArea):
             if hasattr(self, "workbench"):
                 self.workbench.refresh_status([])
             return
-        self.current_sn.setText(f"样品 SN：{self.sn} · RP1 / {self.model.currentData()}轴 · 本地测试工作台")
+        if self.store.free_test:
+            self.current_sn.setText(f"自由测试 · {self.sn} · {self.model.currentData()}轴 · 仅保存本机临时结果")
+        else:
+            self.current_sn.setText(f"样品 SN：{self.sn} · RP1 / {self.model.currentData()}轴 · 本地测试工作台")
         self.local_rows = self.store.list_segments(self.sn)
         self.local_table.setRowCount(len(self.local_rows))
         for index, row in enumerate(self.local_rows):
@@ -950,14 +1003,17 @@ class FactoryPanel(QScrollArea):
         dialog.setWindowTitle("测试编号目录 · 整机与独立测试")
         dialog.resize(860, 650)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(_text("整机为SYS-001～012，其中SYS-001统一包含17项基础自检，SYS-010合并行走／跑步，SYS-012为远程急停开关对频测试，原始记录类型与证据保留。单元老化为UNIT-AGING-001～007；串联为CHAIN-001，独立主控为CTRL-001，硬件通电为HW-POWER-001。各体系分别编号。"))
+        layout.addWidget(_text("整机为SYS-001～013，其中SYS-001统一包含17项基础自检，SYS-010合并行走／跑步，SYS-012为远程急停开关对频测试，SYS-013为28轴灵巧手连接与动作测试，原始记录类型与证据保留。单元老化为UNIT-AGING-001～007；串联为CHAIN-001，独立主控为CTRL-001，硬件通电为HW-POWER-001。各体系分别编号。"))
         table = _table(["整机测试编号", "分类", "测试项目", "底层来源", "适用状态"])
         rows = test_catalog(self.model.currentData())
         table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             children = row.get("subchecks", [])
+            applicability = "适用" if row["applicable"] else f"{self.model.currentData()}轴不适用"
+            if row["code"] == "SYS-013" and not self.sn:
+                applicability = "仅28轴 · 待选样品"
             self._fill(table, index, [row["code"], CATEGORY_NAMES[row["category"]], row["name"],
-                f"{len(children)}个检查子项" if children else row["source_id"], "适用" if row["applicable"] else "28轴不适用"])
+                f"{len(children)}个检查子项" if children else row["source_id"], applicability])
             if children:
                 table.item(index, 3).setToolTip("\n".join(f"{child['source_id']} · {child['name']}" for child in children))
         table.resizeColumnsToContents()
@@ -1399,6 +1455,9 @@ class FactoryPanel(QScrollArea):
         self._poll_motion(force=True, main_only=True)
 
     def connect_ssh(self):
+        if self.test_robot:
+            self.notice.setText(f"此窗口已绑定 {self.test_robot}，请在设备设置中连接，再使用当前机器人。")
+            return
         from .factory_client import FactoryClient
         from .ssh_transport import SshTunnel
         target, password, port, fingerprint = self.target.text(), self.password.text(), self.port.value(), self.trust.text().strip()
@@ -1415,6 +1474,73 @@ class FactoryPanel(QScrollArea):
                 tunnel.close()
                 raise
         self._job(operation, self.connected, progress="正在通过独立SSH连接机器人动作日志服务，请稍候…")
+
+    def _hand_phase_changed(self, phase):
+        if self.hand_progress is None:
+            return
+        messages = {
+            "checking": "正在核对手部型号、左右手身份和六轴状态…",
+            "homing": "机器人正在使能并回零，请保持手指活动范围空旷。",
+            "moving": "正在执行并记录一轮动作（约 10 秒）…",
+            "stopping": "正在停止动作并确认六轴失能…",
+        }
+        self.hand_progress.setLabelText(messages.get(phase, "正在测试…"))
+
+    def observe_hand(self, side):
+        import threading
+        from PySide6.QtWidgets import QInputDialog, QProgressDialog
+        from .dexhand_capture import SIDES
+        from .dexhand_transport import observe
+
+        if self.busy or self.result_summary.busy or self.closing or not self.sn or self.model.currentData() != 28:
+            return
+        ctx = self.deploy_context_provider()
+        if self.tunnel and self.identity and hasattr(self.tunnel, "deploy_binding"):
+            ctx = dict(self.tunnel.deploy_binding, connected=True, robot_id=self.identity["robot_id"], tunnel=self.tunnel)
+        elif ctx.get("relay_url", "").rstrip("/") != self.source_provider().rstrip("/"):
+            ctx = {}
+        if not ctx.get("connected") or not ctx.get("robot_id"):
+            self.notice.setText("先在设备设置中连接被测机器人，再打开28轴样品SN。")
+            return
+        sn, robot = self.sn, ctx["robot_id"]
+        bound = self.store.sn_identity(sn)
+        if bound and bound != {"robot_id": robot, "source_kind": "ros2"}:
+            self.notice.setText("当前SN与机器人身份或实机来源不匹配。")
+            return
+        password = ""
+        if not ctx.get("tunnel"):
+            password, ok = QInputDialog.getText(self, "连接灵巧手测试", f"样品 {sn} · {robot} · {ctx['target']} 的 SSH 密码", QLineEdit.EchoMode.Password)
+            if not ok or not password:
+                return
+        bus = SIDES[side]
+        cancel = threading.Event()
+        self.hand_cancel = cancel
+        progress = QProgressDialog("正在核对机器人身份并准备动作测试…", "停止本次动作测试", 0, 0, self)
+        self.hand_progress = progress
+        label = QLabel()
+        label.setTextFormat(Qt.TextFormat.PlainText)
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        progress.setLabel(label)
+        progress.setLabelText("正在核对机器人身份并准备动作测试…")
+        progress.setWindowTitle(f"SYS-013 · {sn} · {robot} · {bus}")
+        progress.setMinimumDuration(0)
+        progress.canceled.connect(cancel.set)
+        progress.show()
+        def finish():
+            self.hand_progress = self.hand_cancel = None
+            progress.close()
+            progress.deleteLater()
+        def operation():
+            capture = observe(ctx, password, side, cancel, self.hand_phase.emit)
+            return self.store.save_dexhand(sn, robot, "ros2", capture)
+        def saved(entry):
+            finish()
+            self.refresh_local()
+            self.notice.setText(f"{entry['bus']} · {entry['verdict']} · {entry['reason']}")
+        def failed(exc):
+            finish()
+            self.notice.setText(f"灵巧手测试未完成：{exc}")
+        self._job(operation, saved, on_error=failed)
 
     def open_motor_parameters(self, section="parameters"):
         if self.busy or self.closing:
@@ -1520,6 +1646,11 @@ class FactoryPanel(QScrollArea):
 
     def connected(self, value):
         client, identity, rows, tunnel = value
+        if self.test_robot and identity["robot_id"] != self.test_robot:
+            if tunnel and tunnel is not self.tunnel:
+                tunnel.close()
+            self.notice.setText(f"当前采集端编号不匹配，本窗口只接受 {self.test_robot} 的记录。")
+            return
         if self.tunnel and self.tunnel is not tunnel:
             self.tunnel.close()
         self.client, self.identity, self.tunnel = client, identity, tunnel
@@ -2157,6 +2288,8 @@ class FactoryPanel(QScrollArea):
     def shutdown(self):
         if self.closed:
             return True
+        if self.hand_cancel is not None:
+            self.hand_cancel.set()
         if not self.result_summary.shutdown():
             return False
         self.closing = True

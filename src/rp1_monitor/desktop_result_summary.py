@@ -37,6 +37,7 @@ _JOBS = set()
 class _SummaryJob(QThread):
     completed = Signal(object)
     failed = Signal(object)
+    persisted = Signal(str, str, bool)
 
     def __init__(self, operation):
         # Unparented and retained until finished: closing a page never destroys a running job.
@@ -45,7 +46,7 @@ class _SummaryJob(QThread):
 
     def run(self):
         try:
-            self.completed.emit(self.operation())
+            self.completed.emit(self.operation(self.persisted.emit))
         except Exception as exc:
             self.failed.emit(exc)
 
@@ -183,7 +184,15 @@ class ResultSummaryPanel(QWidget):
             if key in {"started_at", "ended_at"}:
                 widget.setPlaceholderText("保留原始时间格式和时区；缺失可留空")
             self.fields[key] = widget
-            form.addRow(title, widget)
+            if key == "verdict":
+                self.hand_verdict_label = _label("")
+                self.hand_verdict_label.hide()
+                verdict_line = QHBoxLayout()
+                verdict_line.addWidget(widget)
+                verdict_line.addWidget(self.hand_verdict_label)
+                form.addRow(title, verdict_line)
+            else:
+                form.addRow(title, widget)
         self.discard_button = QPushButton("放弃本项未保存修改")
         self.discard_button.clicked.connect(self.discard_selected)
         form.addRow(self.discard_button)
@@ -201,6 +210,16 @@ class ResultSummaryPanel(QWidget):
         self.export_button = QPushButton("一键保存并导出CSV")
         self.export_button.clicked.connect(self.export)
         actions.addWidget(self.export_button)
+        self.pdf_button = QPushButton("导出 PDF 报告")
+        self.pdf_button.setToolTip("保存当前结果并直接生成 PDF，含运动曲线和换电记录")
+        self.pdf_button.clicked.connect(lambda: self._start_job(export=True, report_format="pdf"))
+        self.pdf_button.setVisible(not self.store.free_test)
+        actions.addWidget(self.pdf_button)
+        self.report_button = QPushButton("导出 HTML 报告")
+        self.report_button.setToolTip("保存当前结果，生成含运动曲线与换电记录的离线 HTML 报告")
+        self.report_button.clicked.connect(lambda: self._start_job(export=True, report_format="html"))
+        self.report_button.setVisible(not self.store.free_test)
+        actions.addWidget(self.report_button)
         self.choose_directory_button = QPushButton("选择导出目录")
         self.choose_directory_button.clicked.connect(self.choose_export_directory)
         actions.addWidget(self.choose_directory_button)
@@ -310,6 +329,11 @@ class ResultSummaryPanel(QWidget):
         self.zero_reference_summary.setPlainText(zero_summary)
         self.zero_reference_summary.setVisible(bool(zero_summary))
         verdict = self.fields["verdict"]
+        hand = row.get("case_code") == "SYS-013"
+        verdict.setVisible(not hand)
+        self.hand_verdict_label.setVisible(hand)
+        if hand:
+            self.hand_verdict_label.setText(f"{row['verdict']}（自动判定）　可编辑测试人员和备注")
         verdict.clear()
         verdict.addItems(["不适用"] if self._not_applicable(row) else VERDICTS)
         for key, widget in self.fields.items():
@@ -379,7 +403,7 @@ class ResultSummaryPanel(QWidget):
     def export(self):
         self._start_job(export=True)
 
-    def _start_job(self, *, export, station_only=False):
+    def _start_job(self, *, export, station_only=False, report_format=None):
         if self.busy or self.closing or (not self.sn and not station_only):
             return
         station = self.station_edit.currentText().strip()
@@ -399,17 +423,23 @@ class ResultSummaryPanel(QWidget):
                 draft["reason"] = reason.strip()
         directory = self.export_directory
 
-        def operation():
+        def operation(on_saved):
             self.store.save_report_edits(sn, drafts, station_id=station)
+            on_saved(sn, station, station_only)
+            if report_format:
+                return self.store.export_test_report(sn, directory, file_format=report_format)
             return self.store.export_result_summary(sn, directory) if export else None
 
         job = _SummaryJob(operation)
         self._job = job
+        self._job_saved = False
         self.busy = True
         self.busy_changed.emit(True)
-        self.notice.setText("正在保存并导出CSV，请稍候…" if export else "正在保存当前最终版…")
+        message = "正在保存并导出CSV，请稍候…" if export else "正在保存当前最终版…"
+        self.notice.setText(f"正在生成 {report_format.upper()} 报告及曲线…" if report_format else message)
         self._update_actions()
-        job.completed.connect(lambda path: self._job_completed(path, station, station_only))
+        job.persisted.connect(self._edits_saved)
+        job.completed.connect(lambda path: self._job_completed(path, station_only, report_format))
         job.failed.connect(self._job_failed)
         job.finished.connect(self._job_finished)
         job.finished.connect(lambda: _JOBS.discard(job))
@@ -417,18 +447,25 @@ class ResultSummaryPanel(QWidget):
         _JOBS.add(job)
         job.start()
 
-    def _job_completed(self, path, station, station_only):
+    def _edits_saved(self, sn, station, station_only):
+        self._job_saved = True
         self._station_saved = station
         if not station_only:
-            self._drafts.pop(self.sn, None)
+            self._drafts.pop(sn, None)
         self.saved.emit()
+
+    def _job_completed(self, path, station_only, report_format):
         if path:
             self.last_export = str(path)
-            self.exported.emit(self.last_export)
+            if not report_format:
+                self.exported.emit(self.last_export)
         self._job_message = f"已导出：{path}" if path else ("上位机编号已保存。" if station_only else "当前最终版已保存。")
 
     def _job_failed(self, exc):
-        self._job_message = f"保存 / 导出失败：{exc}。未保存编辑已保留，可核对后重试。"
+        if self._job_saved:
+            self._job_message = f"结果已保存，导出失败：{exc}。可直接重试导出。"
+        else:
+            self._job_message = f"保存失败：{exc}。未保存编辑已保留，可核对后重试。"
 
     def _job_finished(self):
         self._job = None
@@ -450,9 +487,13 @@ class ResultSummaryPanel(QWidget):
         self.show_children.setEnabled(idle and has_sn)
         self.table.setEnabled(idle and has_sn)
         self.editor.setEnabled(idle and self._row() is not None)
+        for key, field in self.fields.items():
+            field.setEnabled((self._row() or {}).get("case_code") != "SYS-013" or key in {"notes", "operator"})
         self.discard_button.setEnabled(idle and self._selected_key in self._drafts.get(self.sn, {}))
         self.save_button.setEnabled(idle and has_sn)
         self.export_button.setEnabled(idle and has_sn)
+        self.pdf_button.setEnabled(idle and has_sn and not self.store.free_test)
+        self.report_button.setEnabled(idle and has_sn and not self.store.free_test)
         self.choose_directory_button.setEnabled(idle)
         self.open_directory_button.setEnabled(idle and self.export_directory.is_dir())
 

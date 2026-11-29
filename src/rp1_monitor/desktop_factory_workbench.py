@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .dexhand_test import RULE as DEXHAND_RULE
 from .factory_test_catalog import CATEGORY_NAMES, MOTION_CASE_CODES, test_catalog
 
 
@@ -56,11 +57,12 @@ _DESCRIPTIONS = {
     "SYS-002": "通过当前实机的后台连接点亮灯板，再记录现场观察。",
     "SYS-003": "在电机维护页读取固件版本，记录保存到当前SN。",
     "SYS-004": "核对官网 MIT 量程和参数脚本的扩展项，选择电机后可确认更新差异。",
+    "SYS-013": "先固定手臂，清空手指全行程范围。点击后，所选手会使能、回零并自动完成一轮空载动作。",
     "SYS-012": "现场完成远程急停开关对频后，直接记录是否通过。",
     "SYS-005": "保留现有标零工具，完成操作后返回当前SN确认流程状态。",
-    "SYS-006": "按官网配置复查标零位，或打开原有对侧行程检查。结果保存到当前SN。",
+    "SYS-006": "标零位复查按机型执行。对侧行程（限位）为选测，可跳过并继续整机测试。",
     "SYS-007": "由人员操作独立急停遥控器，完成后确认现场测试结果。",
-    "SYS-008": "开始监听SOC，标记第一块电池、小电池和第二块电池，再确认主控与通信状态。",
+    "SYS-008": "开始监听SOC，分别标记换电前后的两块电池，再确认主控与通信状态。",
     "SYS-009": "站立记录达到2小时；策略由人员在机器人端手动启动。",
     "SYS-010": "行走、跑步无两小时时长要求，保留各自原始类型与人工结论。",
     "SYS-011": "24轴使用UFO特技，无两小时时长要求；策略由人员在机器人端手动启动。",
@@ -70,9 +72,10 @@ _HELP = {
     "SYS-002": "核对SN与当前连接后点击测试。上位机发送固定RGB点灯命令，收到成功回执后由人员确认灯板实际是否亮起。",
     "SYS-003": "固件版本按实际读取值记录；没有定义允许版本时，由现场人员确认测试结论。",
     "SYS-004": "操作前停止 deploy、标零及其他电机工具。更新按型号限定的 KP、KD、POS、SPD、TOR、Kt、CUR、CAN_TIMEOUT 和脚本列出的 Pn 差异，先保存原值，逐项读回。",
+    "SYS-013": "固定手臂并退出策略和其他手部程序。清空手指全行程空间，确认可以独立切断手部供电。左右手分别记录，均通过后整项通过。\n" + DEXHAND_RULE,
     "SYS-012": "本页只保存人员点击的通过／不通过结论，不发送对频、急停或电源命令。",
     "SYS-005": "前往“角度与标定”中的现有标零流程。工具使用设备设置中的主界面连接，跳转只定位入口，不自动执行。返回后确认完成或中断；逐电机写零结果仍需后续标定检查。",
-    "SYS-006": "标零位复查记录原始编码器角和按官网配置换算的逻辑角。对侧行程检查沿用原参考和操作流程。打开窗口后由人员发起读取，可在当前SN的「查看结果」查看逐关节依据。",
+    "SYS-006": "标零位复查按机型执行。对侧行程（限位）为选测，可跳过并继续整机测试。",
     "SYS-007": "独立急停按钮切断电机电源，主控应保持供电；电机反馈中断不能混同主控掉电。本页只记录人工结论，不发送急停或电源命令；本项不单独要求两小时。",
     "SYS-008": "要求主控全程不断电、无重启，换电后供电、BMS通信及运行正常。允许全程连接网线；SOC变化不能自动证明已换电或通过。缺失、过期不补零，断流标未知；缺少SOC仍可记录人工结论。",
     "SYS-009": "站立记录达到2小时（7200秒）满足时长要求；结论由人员依据实际测试填写。",
@@ -232,7 +235,7 @@ class FactoryWorkbench(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(10)
         if code == "SYS-006":
-            for target, caption in (("zero_reference_check", "标零位复查"), ("calibration_check", "对侧行程检查")):
+            for target, caption in (("zero_reference_check", "标零位复查"), ("calibration_check", "对侧行程检查（选测）")):
                 host.tool_buttons[target] = self._button(actions, caption,
                     lambda _checked=False, route=target, item=row["item"]: host.tool_requested.emit(route, item),
                     primary=target == "zero_reference_check")
@@ -252,6 +255,11 @@ class FactoryWorkbench(QWidget):
                 host.parameter_button = button
             else:
                 host.firmware_button = button
+        elif code == "SYS-013":
+            self.hand_buttons = []
+            for side, label in (("left", "启动左手动作测试（can0）"), ("right", "启动右手动作测试（can3）")):
+                self.hand_buttons.append(self._button(actions, label,
+                    lambda _checked=False, value=side: host.observe_hand(value), primary=True))
         elif code == "SYS-002":
             host.light_confirm_button = self._button(actions, "SYS-002 · 测试灯板", host.test_light, primary=True)
         elif code in ("SYS-007", "SYS-008"):
@@ -267,7 +275,8 @@ class FactoryWorkbench(QWidget):
             body.addLayout(actions)
             body.addWidget(_label("01 前往测试工具  →  02 在工具内执行  →  03 返回当前SN查看结果"
                 if code in ("SYS-001", "SYS-003", "SYS-004", "SYS-005", "SYS-006")
-                else "01 现场执行测试  →  02 记录实际结果  →  03 查看与导出报告", "workbenchHint"))
+                else "核对手部身份和反馈 → 运行一轮动作 → 自动停止并核对失能 → 保存判定结果" if code == "SYS-013"
+            else "01 现场执行测试  →  02 记录实际结果  →  03 查看与导出报告", "workbenchHint"))
         if row["category"] == "MOTION":
             if code == "SYS-011":
                 self.stunt_notice = _label("", "workbenchMuted")
@@ -278,7 +287,7 @@ class FactoryWorkbench(QWidget):
             body.addWidget(slot)
             self.motion_slots[code] = slot_layout
         else:
-            body.addWidget(_label("测试返回后的确认", "workbenchSection"))
+            body.addWidget(_label("自动判定结果" if code == "SYS-013" else "测试返回后的确认", "workbenchSection"))
             evidence = _label("尚未记录结果。", "workbenchMuted")
             body.addWidget(evidence)
             self.evidence_labels[code] = evidence
@@ -397,6 +406,8 @@ class FactoryWorkbench(QWidget):
         enabled = not self._busy and not host.busy and not host.closing
         if getattr(host, "workbench", None) is self:
             host.update_motion_controls()
+        for button in self.hand_buttons:
+            button.setEnabled(enabled and bool(host.sn) and host.model.currentData() == 28)
         for button in host.estop_pairing_buttons.values():
             button.setEnabled(enabled and bool(host.sn))
         self._update_confirmation_controls()
@@ -436,6 +447,11 @@ class FactoryWorkbench(QWidget):
             verdict = str(row.get("verdict") or "未测试")
             if code == "SYS-011" and self.host.model.currentData() == 28:
                 verdict = "不适用"
+            if code == "SYS-013":
+                if not self.host.sn:
+                    verdict = "待选样品"
+                elif self.host.model.currentData() != 28:
+                    verdict = "不适用"
             simulated = "simulated" in str(row.get("source_kind", "")).lower()
             text = "未测" if verdict == "未测试" else verdict
             if simulated:
@@ -453,7 +469,11 @@ class FactoryWorkbench(QWidget):
                 summary = str(row.get("actual_result") or "尚未记录结果。")
                 if row.get("soc_summary"):
                     summary = row["soc_summary"] + "\n" + summary
-                if not self.host.sn:
+                if code == "SYS-013" and not self.host.sn:
+                    summary = "请在本页上方打开样品 SN。新建 28 轴样品时，先选择「RP1 · 28轴」，再点击「打开 / 新建SN」。"
+                elif code == "SYS-013" and verdict == "不适用":
+                    summary = "当前样品登记为 24 轴。灵巧手测试适用于 28 轴 RP1。"
+                elif not self.host.sn:
                     summary = "请先打开或新建SN，测试结果将保存到该样品。"
                 elif simulated:
                     summary = "SIMULATED · 模拟数据，非实机验收。\n" + summary

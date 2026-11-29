@@ -6,6 +6,7 @@ controls, recording configuration and source evidence retain their original owne
 
 import json
 import os
+import sys
 import time
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ from zoneinfo import ZoneInfo
 from PySide6.QtCore import (
     QDate,
     QDateTime,
+    QProcess,
     Qt,
     QThread,
     QTime,
@@ -41,6 +43,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -521,6 +524,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.account_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.account_label.setMinimumWidth(106)
         account.addWidget(self.account_label, 1)
+        self.robot_window_button = button("新开机器人测试窗口", self.open_robot_window)
+        account.addWidget(self.robot_window_button)
         self.account_button = button("连接设置", self.open_account)
         account.addWidget(self.account_button)
         layout = QHBoxLayout()
@@ -2065,6 +2070,46 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 self._source_epoch += 1
         super().on_frame(frame)
 
+    def bind_test_window(self, robot_id):
+        self.test_robot = self.factory_panel.test_robot = robot_id
+        self.setWindowTitle(f"RP1 整机测试工作台 · {robot_id}")
+        self.clear_station_fingerprint()
+
+    def open_robot_window(self):
+        from pydantic import TypeAdapter, ValidationError
+        from .models import RobotId
+
+        args = getattr(self, "_desktop_args", None)
+        if args is None:
+            return
+        robot, ok = QInputDialog.getText(self, "新开机器人测试窗口",
+            "输入下一台机器人的采集端编号（例如 16F-08）。\n"
+            "同一根网线换机时，先在原窗口的设备设置断开后台机器人。机器人上的走路记录继续。")
+        if not ok:
+            return
+        try:
+            robot = TypeAdapter(RobotId).validate_python(robot.strip())
+        except ValidationError:
+            self.platform_notice.setText("请输入采集端的机器人编号，例如 16F-08。")
+            return
+        previous = self.test_robot or self.station_robot_id or (getattr(self.factory_panel, "identity", None) or {}).get("robot_id")
+        if robot == previous:
+            self.platform_notice.setText(f"当前窗口已在测试 {robot}，请填写下一台机器人编号。")
+            return
+        options = ["-m", "rp1_monitor.pc_cli", "desktop", "--quick-connect", "--test-robot", robot,
+                   "--station-dir", str(args.station_dir), "--station-port", str(args.station_port)]
+        for flag, field in (("--factory-dir", "factory_dir"), ("--policy", "policy"), ("--motor-map", "motor_map")):
+            value = getattr(args, field, None)
+            if value:
+                options.extend([flag, str(value)])
+        started, _pid = QProcess.startDetached(sys.executable, options)
+        if not started:
+            self.platform_notice.setText("新窗口启动失败，请重试。")
+            return
+        if previous and not self.test_robot:
+            self.bind_test_window(previous)
+        self.platform_notice.setText(f"{robot} 的测试窗口已打开。换线前请断开本窗口对应的后台连接，接回本机后可取回原记录。")
+
     def start_initial_connection(self, args):
         """Original local startup, once per window and independent of any account."""
         if self._platform_closing or self._local_initialization_started:
@@ -2073,6 +2118,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
             QTimer.singleShot(100, lambda: self.start_initial_connection(args))
             return
         self._local_initialization_started = True
+        self._desktop_args = args
+        if getattr(args, "test_robot", None):
+            self.bind_test_window(args.test_robot)
         if getattr(args, "factory", False):
             self.open_local_workbench(9)
         elif getattr(args, "quick_connect", False):
@@ -2098,4 +2146,6 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.ssh_target.setText("ssh robo@192.168.137.250")
         self.open_settings()
         self.ssh_password.setFocus()
+        if self.test_robot:
+            self.platform_notice.setText(f"本窗口测试 {self.test_robot}。接好网线后连接，再打开该机样品 SN。")
         QTimer.singleShot(0, self.restore_station_connection)

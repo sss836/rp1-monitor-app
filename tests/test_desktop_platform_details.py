@@ -69,7 +69,7 @@ def test_default_is_sys12_structure_and_does_not_build_raw_table_or_mutate_sourc
     widget = FactoryArchiveView(archive)
     assert widget.tabs.currentIndex() == 0
     assert widget.raw_table is None
-    assert widget.project_tree.topLevelItemCount() == 12
+    assert widget.project_tree.topLevelItemCount() == 13
     assert project(widget, "SYS-001").text(2) == "未测试"
     assert project(widget, "SYS-010").text(2) == "仅子项/父项缺失"
     assert project(widget, "SYS-011").text(2) == "不适用"
@@ -164,7 +164,7 @@ def test_empty_archive_has_no_synthetic_pass_or_source_identity(app):
     archive = synthetic_archive()
     archive["rows"] = []
     widget = FactoryArchiveView(archive)
-    assert widget.project_tree.topLevelItemCount() == 12
+    assert widget.project_tree.topLevelItemCount() == 13
     for index in range(12):
         assert widget.project_tree.topLevelItem(index).text(2) == "本文件未包含"
     assert not widget.record_text.toPlainText()

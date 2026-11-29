@@ -32,7 +32,7 @@ from .operations_client import validate_url
 from .preview_api import create_preview_app
 from .process_monitor import build_process_view
 from .profiles import RobotProfile
-from .spool import Spool, window_digest
+from .spool import RelaySpool, window_digest
 
 
 @dataclass
@@ -72,11 +72,10 @@ class RelayRuntime:
         self._tls_verify = (
             ssl.create_default_context(cafile=settings.ca_file) if settings.ca_file else True
         )
-        self.spool = Spool(
+        self.spool = RelaySpool(
             settings.state_dir / "pending.sqlite",
             settings.cache_bytes,
             settings.reserve_bytes,
-            discard_oldest=False,
         )
         self.spool.bind(settings.robot_id, settings.source_kind)
         self.role = "upper_computer"
@@ -95,7 +94,8 @@ class RelayRuntime:
         self.last_upload = None
         self.backfill_error = ""
         self._prefer_backfill = False
-        self._backfill_retry_at = 0.0
+        self._backfill_limit = 30
+        self._next_review_check = 0.0
         self._receive_backfill = False
         self._live_observation = None
         self._live_observed_monotonic = None
@@ -238,37 +238,48 @@ class RelayRuntime:
 
     def _next_upload_batch(self):
         # Backfill can arrive after a live window on the PC; insertion order is not source order.
-        newest = self.spool.newest(self.current_stream_id) or self.spool.newest()
-        if newest is None:
-            return
+        if time.monotonic() >= self._next_review_check:
+            self._next_review_check = time.monotonic() + 5
+            due = self.spool.upload_windows(1, review=True)
+            if due:
+                return TelemetryBatch(delivery="backfill", windows=due)
+        candidates = (
+            self.spool.upload_windows(1, newest_stream=self.current_stream_id)
+            if self.current_stream_id is not None
+            else []
+        )
+        newest = candidates[0] if candidates else None
         observation = self._live_observation
         evidence_fresh = (
-            observation is not None
+            newest is not None
+            and observation is not None
             and (observation.stream_id, observation.sequence) == (newest.stream_id, newest.sequence)
             and self._live_observed_monotonic is not None
             and 0 <= time.monotonic() - self._live_observed_monotonic < 3
         )
         fresh = (
-            newest.stream_id == self.current_stream_id
+            newest is not None
+            and newest.stream_id == self.current_stream_id
             and newest.sequence == self.current_sequence
             and (
                 evidence_fresh
                 or 0 <= (datetime.now(timezone.utc) - newest.window_end).total_seconds() < 3
             )
         )
-        backfill_ready = time.monotonic() >= self._backfill_retry_at
-        if not fresh and not backfill_ready:
-            return
-        send_live = fresh and not (
-            backfill_ready and self._prefer_backfill and self.spool.status()["pending_windows"] > 1
-        )
-        windows = [newest] if send_live else self.spool.oldest()
-        batch = TelemetryBatch(
-            delivery="live" if send_live else "backfill",
-            windows=windows,
-            live_observation=observation if send_live and evidence_fresh else None,
-        )
-        return batch
+        if not fresh or self._prefer_backfill:
+            ready = self.spool.upload_windows(self._backfill_limit)
+            if ready and (
+                not fresh
+                or len(ready) > 1
+                or (ready[0].stream_id, ready[0].sequence) != (newest.stream_id, newest.sequence)
+            ):
+                return TelemetryBatch(delivery="backfill", windows=ready)
+        if fresh:
+            return TelemetryBatch(
+                delivery="live",
+                windows=[newest],
+                live_observation=observation if evidence_fresh else None,
+            )
 
     def upload_once(self, client: httpx.Client):
         with self._transfer_lock:
@@ -277,34 +288,58 @@ class RelayRuntime:
             return
         windows = batch.windows
         while len(batch.model_dump_json().encode()) > 1024 * 1024:
-            if len(windows) <= 1:
-                raise ValueError("单条摘要超过中央传输限制；待传数据保留")
+            if len(windows) == 1:
+                self.spool.hold(
+                    windows[0].stream_id, windows[0].sequence, "单条摘要超过上传大小限制"
+                )
+                return
             windows = windows[: max(1, len(windows) // 2)]
             batch = TelemetryBatch(delivery="backfill", windows=windows)
-        # Rotate attempts as well as successes; one rejected historical batch
-        # must never monopolize the upload loop and freeze latest state.
+
         self._prefer_backfill = batch.delivery == "live"
-        response = client.post(
-            f"{self.settings.backend_url.rstrip('/')}/api/v1/robot-telemetry/batches",
-            content=batch.model_dump_json(),
-            headers={
-                "Authorization": f"Bearer {self.settings.token}",
-                "Content-Type": "application/json",
-            },
-        )
-        if batch.delivery == "backfill" and response.status_code in {409, 422}:
-            self._backfill_retry_at = time.monotonic() + 30
-            self.backfill_error = (
-                "历史批次被拒绝，保留待传数据并稍后重试；当前实时上报继续，请检查映射或冲突"
+        while True:
+            response = client.post(
+                f"{self.settings.backend_url.rstrip('/')}/api/v1/robot-telemetry/batches",
+                content=batch.model_dump_json(),
+                headers={
+                    "Authorization": f"Bearer {self.settings.token}",
+                    "Content-Type": "application/json",
+                },
             )
+            if response.status_code not in {409, 413, 422}:
+                break
+            if batch.delivery == "live":
+                # Confirm the window itself was rejected, independently of its live envelope.
+                batch = TelemetryBatch(delivery="backfill", windows=windows)
+                continue
+            if len(windows) > 1:
+                self._backfill_limit = max(1, len(windows) // 2)
+                self.backfill_error = "正在拆分被拒绝的历史批次"
+            else:
+                reason = {
+                    409: "数据内容冲突",
+                    413: "单条摘要超过上传大小限制",
+                    422: "摘要格式需核对",
+                }[response.status_code]
+                # JSON responses may escape non-ASCII detail strings.
+                if response.status_code == 409:
+                    try:
+                        detail = response.json().get("detail")
+                    except (ValueError, AttributeError):
+                        detail = None
+                    if isinstance(detail, str) and "关节规范名单" in detail:
+                        reason = "关节配置不一致"
+                self.spool.hold(windows[0].stream_id, windows[0].sequence, reason)
+                self.backfill_error = ""
+            return
         response.raise_for_status()
         ack = BatchAck.model_validate(response.json())
         if not ack.receipts:
             raise ValueError("服务器没有确认任何记录")
         self.spool.acknowledge(windows, ack.receipts)
         if batch.delivery == "backfill":
+            self._backfill_limit = min(30, 2 * self._backfill_limit)
             self.backfill_error = ""
-            self._backfill_retry_at = 0.0
         self.last_upload = datetime.now(timezone.utc).isoformat()
         self.last_error = ""
         self.last_warning = (
@@ -343,8 +378,8 @@ class RelayRuntime:
             sequence=self.status_sequence,
             observed_at=datetime.now(timezone.utc),
             collector_connected=connected,
-            pending_windows=status["pending_windows"],
-            pending_bytes=status["pending_bytes"],
+            pending_windows=status["pending_windows"] + status["review_windows"],
+            pending_bytes=status["pending_bytes"] + status["review_bytes"],
             cache_budget_bytes=status["cache_payload_budget_bytes"],
             free_disk_bytes=free,
             reserve_bytes=self.settings.reserve_bytes,

@@ -132,3 +132,60 @@ def test_reviewed_schema_includes_long_term_recording_migration():
         assert list(migrations.glob(number + "_*.review.sql"))
     sql = (migrations / "006_monitor_recordings.review.sql").read_text()
     assert "monitor_recordings" in sql and "monitor_recording_samples" in sql
+
+
+def test_same_wire_keeps_robot_trust_and_records_separate(tmp_path, monkeypatch):
+    import paramiko
+    from rp1_monitor.ssh_transport import HostKeyRequired, check_host_key, fingerprint, station_host_file
+    from rp1_monitor.station import ConnectRequest
+
+    directory = tmp_path / "station"
+    manager = create_station_app(directory).state.station
+    keys = {robot: paramiko.RSAKey.generate(1024) for robot in ("SIM-A", "SIM-B")}
+    wire = "SIM-A"
+    connected = []
+    address = "192.168.137.250"
+
+    def tunnel(target, password, path, **options):
+        saved = paramiko.HostKeys(str(path)) if path.exists() else paramiko.HostKeys()
+        if check_host_key(saved, address, keys[wire], options["confirmed_fingerprint"]):
+            saved.save(str(path))
+        result = Mock(url="http://127.0.0.1:19712")
+        result.transport.is_active.return_value = True
+        result.transport.get_remote_server_key.return_value = keys[wire]
+        return result
+
+    def doctor(client, method, url):
+        assert method == "GET"
+        if ":19712/" not in url:
+            raise KeyError()
+        return {"snapshot": {"robot_id": wire, "source_kind": "simulated",
+                "stream_id": "93adcf13-76eb-4db3-9375-20d91ddb5956",
+                "sampled_at": "2026-11-28T00:00:00Z", "values": {}, "ages_ms": {},
+                "topic_ages_ms": {}, "catalog": [], "upload": {"stage": "robot_buffer"}}}
+
+    def connect(expected=None, confirm=False):
+        return manager.connect(ConnectRequest(target="robo@" + address, password="simulated",
+            expected_robot_id=expected, confirmed_fingerprint=fingerprint(keys[wire]) if confirm else ""))
+
+    manager.tunnel_factory = tunnel
+    monkeypatch.setattr("rp1_monitor.station.read_json", doctor)
+    monkeypatch.setattr(manager, "_start_relay", lambda conn, device: connected.append(device["robot_id"]))
+    connect(confirm=True)
+    with pytest.raises(ValueError, match="SIM-A"):
+        connect("SIM-B")
+    manager.disconnect("SIM-A")
+    with pytest.raises(ValueError, match="网线接到 SIM-A"):
+        connect("SIM-B", confirm=True)
+    assert not station_host_file(directory, "SIM-B").exists()
+    wire = "SIM-B"
+    with pytest.raises(HostKeyRequired):
+        connect("SIM-B")
+    connect("SIM-B", confirm=True)
+    manager.disconnect("SIM-B")
+    with pytest.raises(ValueError, match="指纹"):
+        connect("SIM-A", confirm=True)
+    wire = "SIM-A"
+    connect("SIM-A")
+    assert connected == ["SIM-A", "SIM-B", "SIM-A"]
+    assert len(json.loads((directory / "devices.json").read_text())) == 2

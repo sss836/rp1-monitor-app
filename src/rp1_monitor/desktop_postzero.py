@@ -1,6 +1,7 @@
 """Explicit, bounded post-zero position queries, separate from writing motor zeros."""
 
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
@@ -24,7 +25,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from .postzero import PostzeroSession, save_record
+from .joint_display import motor_description
+from .postzero import LiveMotorAngles, PostzeroSession, save_record
 
 
 def _label(text=""):
@@ -50,6 +52,7 @@ class PostzeroWorker(QThread):
         self.connection, self.password = dict(connection), password
         self.dof, self.session_id = dof, session_id
         self.mode = mode
+        self.live = bool(getattr(parent, "embedded", False))
         self.cancel_event = threading.Event()
         self.capture_succeeded = False
 
@@ -59,7 +62,7 @@ class PostzeroWorker(QThread):
         try:
             result = capture_postzero(
                 self.connection, self.password, self.dof, self.session_id,
-                self.received.emit, self.cancel_event, mode=self.mode,
+                self.emit_event, self.cancel_event, mode=self.mode, live=self.live,
             )
             self.capture_succeeded = result.get("completed") is True and result.get("cancelled") is False
         except Exception:
@@ -67,6 +70,11 @@ class PostzeroWorker(QThread):
             self.failed.emit("读取未完成。请核对密码、sudo权限、配置版本及电机供电，再重试。")
         finally:
             self.password = ""
+
+    def emit_event(self, event):
+        if self.live:
+            event = {**event, "pc_received_ns": time.monotonic_ns()}
+        self.received.emit(event)
 
     def stop(self):
         self.cancel_event.set()
@@ -87,6 +95,7 @@ class PostzeroDialog(QDialog):
         self._invalidated = False
         self._failure = ""
         self._dirty = False
+        self._snapshot = None
         self.setWindowTitle("标零后角度复查")
         self.setObjectName("postzeroDialog")
         self.setStyleSheet("""
@@ -121,7 +130,7 @@ class PostzeroDialog(QDialog):
             self.identity.hide()
             layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(_label(
-            "读取物理电机原始角度，踝部两台电机分别显示；本次采样保留为快照。"
+            "实时显示电机输出轴角（未加软件零偏）。限位使用关节坐标；比较限位请切换到换算关节角。"
             if embedded else
             "本窗口只观测角度，不会使能电机或自动运动到限位。"
             "已有运控使能后，可只监听24/28个物理电机的返回帧，无需 /joint_states。"
@@ -171,7 +180,12 @@ class PostzeroDialog(QDialog):
         self.table.setHorizontalHeaderLabels([
             "电机 / 总线 / ID", "原始角度 / °", "机械参考 / °", "偏差 / °", "有效反馈 / 3", "结果", "使能状态",
         ])
-        self.table.setAccessibleName("物理电机标零后角度复查记录")
+        if embedded:
+            self.table.setColumnCount(6)
+            self.table.setHorizontalHeaderLabels(["关节名称 · 总线 / ID", "原始轴角 / °",
+                "关节机械设计限位（URDF）/ °", "反馈年龄 / s", "数据状态", "使能状态"])
+            self.progress.hide()
+        self.table.setAccessibleName("物理电机反馈角度")
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
@@ -248,7 +262,7 @@ class PostzeroDialog(QDialog):
     def refresh(self):
         running = self.worker is not None and self.worker.isRunning()
         passive = self.mode.currentData() == "passive"
-        new_capture = self.embedded and self._invalidated and not running
+        new_capture = self.embedded and not running and (self._invalidated or not self.initial_identity[0])
         self.heading.setText("电机反馈观测" if passive else "标零后角度复查")
         self.setWindowTitle(self.heading.text())
         try:
@@ -256,7 +270,7 @@ class PostzeroDialog(QDialog):
             ready, problem = not self._invalidated or new_capture, ""
         except ValueError as error:
             ready, problem = False, str(error)
-        if not ready and running:
+        if not ready and running and not self.worker.cancel_event.is_set():
             self.invalidate(problem)
         if problem and self.session is None:
             self.status.setText("请先在设备设置连接机器人。" if self.embedded and not self.current_context().get("robot_id") else problem)
@@ -265,12 +279,16 @@ class PostzeroDialog(QDialog):
         self.start.setEnabled(ready and not running and bool(self.password.text()))
         self.stop.setEnabled(running and not self.worker.cancel_event.is_set())
         self.password.setEnabled(not running)
-        self.dof.setEnabled(not running and (new_capture or self.current_context().get("configured_dof") is None))
+        configured = self.current_context().get("configured_dof")
+        if self.embedded and not running and configured in (24, 28) and configured != self.dof.currentData():
+            self.dof.setCurrentIndex(self.dof.findData(configured))
+        self.dof.setEnabled(not running and configured is None)
         self.mode.setEnabled(not running)
         self.reference.setEnabled(not running and not passive)
         self.reference.setVisible(not passive and not self.embedded)
-        self.table.setColumnHidden(2, passive)
-        self.table.setColumnHidden(3, passive)
+        if not self.embedded:
+            self.table.setColumnHidden(2, passive)
+            self.table.setColumnHidden(3, passive)
         self.impact.setText(
             "点击监听后：通过SSH在机器人内存运行临时CAN接收程序，读取deploy配置；"
             "只接收已有返回帧，不发送查询、使能或运动指令，不启停现有运控。"
@@ -289,11 +307,14 @@ class PostzeroDialog(QDialog):
         if self.embedded:
             self.impact.setText(
                 "只监听已有电机反馈，不发送查询、使能或运动指令。请按原有流程使能电机。" if passive else
-                "每台发送3次低频位置查询，不使能或运动；请先退出其他电机写入工具。"
+                "循环发送低频位置查询。保持电机供电，先退出现有运控和其他电机工具。"
             )
-            self.criteria.setText("每台采样3次，缺失显示未知；采样结束后显示快照，不是实时读数。")
+            self.start.setText("开始实时监听" if passive else "开始实时查询")
+            self.criteria.setText("单次最长 30 分钟。超过 3 秒的反馈显示过期，可保存当前快照。")
         self.save.setEnabled(self.session is not None and not running)
-        if self._dirty:
+        if self.embedded:
+            self.save.setEnabled(bool(self.session and (self.session.samples or self._failure)))
+        if self._dirty or (self.embedded and running):
             self._dirty = False
             self.render_result()
 
@@ -301,7 +322,7 @@ class PostzeroDialog(QDialog):
         self.refresh()
         if not self.start.isEnabled():
             return
-        if self.embedded and self._invalidated:
+        if self.embedded:
             # Rebinding is explicit at the next read, never on reconnect or source switch.
             initial = self.current_context()
             self.initial_identity = tuple(initial.get(k) for k in ("robot_id", "source_kind", "stream_id"))
@@ -310,9 +331,11 @@ class PostzeroDialog(QDialog):
             self._invalidated = False
         connection = self.launch_context()
         dof, session_id = self.dof.currentData(), str(uuid4())
-        self.session = PostzeroSession(
+        self._snapshot = None
+        session_type = LiveMotorAngles if self.embedded else PostzeroSession
+        self.session = session_type(
             session_id, dof, connection["robot_id"],
-            mechanical_reference=self.reference.isChecked(), trusted_capture=False,
+            mechanical_reference=not self.embedded and self.reference.isChecked(), trusted_capture=False,
             capture_mode=self.mode.currentData(),
         )
         self._failure = ""
@@ -326,6 +349,8 @@ class PostzeroDialog(QDialog):
         self.worker.finished.connect(self.capture_finished)
         self.status.setText("正在认证和监听已有反馈… 本窗口不会使能电机。" if self.mode.currentData() == "passive"
                             else "正在认证和读取… 本次最多3轮；缺失反馈不会填成0。")
+        if self.embedded:
+            self.status.setText("正在认证并读取电机反馈…")
         self.worker.start()
         self.refresh()
 
@@ -333,7 +358,15 @@ class PostzeroDialog(QDialog):
         if self.session is None:
             return
         try:
-            self.session.ingest(event)
+            if self.embedded:
+                if self._snapshot is not None or self._invalidated:
+                    return
+                event = dict(event)
+                self.session.ingest(event, received_ns=event.pop("pc_received_ns", None))
+                if event["type"] == "error":
+                    self.on_error(event["message"])
+            else:
+                self.session.ingest(event)
         except ValueError:
             self.invalidate("收到不匹配或无效的读取记录，本次结果不可判定。")
         self._dirty = True
@@ -341,20 +374,28 @@ class PostzeroDialog(QDialog):
             self.render_result()
 
     def on_error(self, message):
-        self._failure = message
+        self.freeze_snapshot()
+        self._failure = self._failure or message
         if self.session:
             self.session.invalidate(message)
         self.render_result()
 
+    def freeze_snapshot(self):
+        if self.embedded and self.session and self._snapshot is None:
+            self._snapshot = self.session.report()
+            self._snapshot["snapshot_at"] = datetime.now().astimezone().isoformat()
+
     def stop_capture(self):
-        if self.session:
+        self.freeze_snapshot()
+        if self.session and not self.embedded:
             self.session.invalidate("操作人员停止读取，本次未形成完整复查。")
         if self.worker:
             self.worker.stop()
-        self._failure = "已请求停止，等待关闭只读查询连接。"
+        self._failure = "已停止实时读取。" if self.embedded else "已请求停止，等待关闭只读查询连接。"
         self.render_result()
 
     def invalidate(self, reason="连接已断开，本次复查失效。"):
+        self.freeze_snapshot()
         self._invalidated = True
         self.reference.setChecked(False)
         if self.session:
@@ -365,6 +406,12 @@ class PostzeroDialog(QDialog):
         self.render_result()
 
     def capture_finished(self):
+        if self.embedded:
+            self.freeze_snapshot()
+            self._failure = self._failure or "本次实时读取已结束。"
+            self.render_result()
+            self.refresh()
+            return
         if self.session and not self.session.report().get("completed"):
             self.session.invalidate("读取提前结束，未收到完整结束记录。")
         if self.session and self.worker and self.worker.capture_succeeded:
@@ -380,6 +427,9 @@ class PostzeroDialog(QDialog):
 
     def render_result(self):
         if not self.session:
+            return
+        if self.embedded:
+            self.render_live()
             return
         report = self.session.report()
         rows = report.get("rows", [])
@@ -433,21 +483,56 @@ class PostzeroDialog(QDialog):
         else:
             self.status.setText("正在读取本次角度序列… " + "；".join(report.get("issues", [])))
 
+    def render_live(self):
+        report = self._snapshot or self.session.report()
+        rows = report["rows"]
+        self.table.setRowCount(len(rows))
+        fresh = 0
+        for index, row in enumerate(rows):
+            title, limits = motor_description(report["dof"], index)
+            status = row["status"] if self._snapshot is None else "stopped"
+            fresh += status == "fresh"
+            states = {"fresh": "实时", "stale": "过期", "waiting": "等待反馈",
+                      "invalid": "反馈无效", "timeout": "无应答", "stopped": "已停止"}
+            enabled = row["sample"].get("enabled") if status == "fresh" else None
+            values = (f"{title} · {row['interface']} / {row['motor_id']}",
+                      f"{row['angle_deg']:+.2f}" if status == "fresh" else "—", limits,
+                      f"{row['age_s']:.1f}" if row["age_s"] is not None and status != "stopped" else "—",
+                      states[status], "未知" if enabled is None else "已使能" if enabled else "未使能")
+            for column, value in enumerate(values):
+                item = self.table.item(index, column)
+                if item is None:
+                    item = QTableWidgetItem()
+                    self.table.setItem(index, column, item)
+                if item.text() != value:
+                    item.setText(value)
+        self.status.setText(self._failure or f"实时反馈 {fresh} / {self.session.dof} 台")
+
+    def hideEvent(self, event):
+        if self.embedded and self.worker and self.worker.isRunning():
+            self.stop_capture()
+        super().hideEvent(event)
+
     def save_result(self):
-        if not self.session or (self.worker and self.worker.isRunning()):
+        if not self.session or (not self.embedded and self.worker and self.worker.isRunning()):
             return
         session = self.session
+        report = self._snapshot or session.report()
+        if self.embedded and self._snapshot is not None:
+            report = {**report, "end_reason": self._failure, "issues": list(session.issues)}
+        if self.embedded and "snapshot_at" not in report:
+            report["snapshot_at"] = datetime.now().astimezone().isoformat()
         directory = Path.home() / "Documents" / "RP1" / "postzero-checks"
         filename = f"{session.robot_id}_{datetime.now():%Y%m%d-%H%M%S}_postzero.json"
         path, _ = QFileDialog.getSaveFileName(self, "将本次复查记录保存在电脑", str(directory / filename), "复查记录 (*.json)")
         if not path or self.session is not session:
             return
         try:
-            save_record(path, session.report())
+            save_record(path, report)
         except (OSError, ValueError) as error:
             self.status.setText("保存失败：" + str(error))
             return
-        self.status.setText("已将本次角度、缺失项和比较结果保存在电脑：" + path)
+        self.status.setText("角度记录已保存到 " + path)
 
     def shutdown(self):
         if self.worker and self.worker.isRunning():

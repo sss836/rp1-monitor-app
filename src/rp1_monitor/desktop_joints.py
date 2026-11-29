@@ -33,6 +33,7 @@ from .calibration_context import extract_calibration_context
 from .desktop_joint_angle_monitor import JointAngleMonitor
 from .desktop_manual_check import ManualCalibrationDialog
 from .desktop_postzero import PostzeroDialog
+from .joint_display import indexed_joint_name, limit_text, reported_joints
 from .joint_inspection import (
     MAX_REFERENCE_BYTES,
     compare_joint_pose,
@@ -159,9 +160,9 @@ class JointInspectionPanel(QWidget):
         monitor_header.addWidget(_label("角度监控", "sectionTitle"))
         monitor_header.addStretch()
         self.monitor_source = QComboBox()
-        self.monitor_source.addItem("采集端关节角度 · 实时", "reported")
-        self.monitor_source.addItem("电机原始角度 · 采样", "motor")
-        self.monitor_source.addItem("编码器关节角度 · 实时", "encoder")
+        self.monitor_source.addItem("ROS 上报关节角（含软件零偏）· 实时", "reported")
+        self.monitor_source.addItem("电机输出轴角（未加软件零偏）· 实时", "motor")
+        self.monitor_source.addItem("编码器换算关节角（含软件零偏）· 实时", "encoder")
         self.monitor_source.setAccessibleName("角度监控数据来源")
         monitor_header.addWidget(self.monitor_source)
         layout.addLayout(monitor_header)
@@ -193,7 +194,7 @@ class JointInspectionPanel(QWidget):
         reported_layout.addWidget(self.summary)
         self.data_status = _label()
         reported_layout.addWidget(self.data_status)
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 7)
         self.table.setMinimumHeight(300)
         self.table.setAccessibleName("关节当前位置、参考位置、有符号偏差与接收新鲜度")
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -217,7 +218,7 @@ class JointInspectionPanel(QWidget):
         reported_layout.addLayout(actions)
         self.reference_label = _label("未加载参考。参考姿态只保存在电脑，不写入电机。")
         reported_layout.addWidget(self.reference_label)
-        reported_layout.addWidget(_label("逻辑关节角度来自 /joint_states；缺失或过期显示未知。参考文件保存在电脑，不修改零位。"))
+        reported_layout.addWidget(_label("/joint_states 上报策略使用的关节反馈角，已计入软件零偏、方向和踝部联动换算。限位取自机型 URDF。缺失或过期显示未知。参考文件保存在电脑，不修改零位。"))
         self.monitor_source.currentIndexChanged.connect(self.select_monitor_source)
         scroll.setWidget(content)
         outer.addWidget(scroll)
@@ -434,8 +435,9 @@ class JointInspectionPanel(QWidget):
             "位置完整，可保存为观察参考。"
         )
         self.data_status.setToolTip(issues)
+        names = reported_joints(self._frame)
         self.table.setHorizontalHeaderLabels([
-            "索引 / 上报名称", f"当前 / {symbol}", f"参考 / {symbol}",
+            "关节名称 · 索引 / 上报名", f"关节反馈 / {symbol}", f"机械设计限位（URDF）/ {symbol}", f"参考 / {symbol}",
             f"当前 − 参考 / {symbol}", "接收年龄 / ms", "数据状态",
         ])
         self.table.setRowCount(len(comparison["rows"]))
@@ -444,8 +446,10 @@ class JointInspectionPanel(QWidget):
         for index, row in enumerate(comparison["rows"]):
             topic_fresh = pose["topic_age_ms"] is not None and pose["topic_age_ms"] <= pose["max_age_ms"]
             usable = row["position_rad"] if row["status"] == "fresh" and topic_fresh else None
+            name = names[index] if index < len(names) else ""
             values = (
-                f"{row['index']:02d} · {row['name']}", format_angle(usable, unit, precision=precision),
+                indexed_joint_name(index, name, row["name"]),
+                format_angle(usable, unit, precision=precision), limit_text(len(names), name, unit),
                 format_angle(row["reference_rad"], unit, precision=precision),
                 format_angle(row["deviation_rad"], unit, signed=True, precision=precision),
                 "—" if row["age_ms"] is None else f"{row['age_ms']:.0f}",
@@ -523,6 +527,9 @@ class JointInspectionPanel(QWidget):
             return
         if self.encoder_capture_active():
             self.feedback.setText("请先停止编码器角度读取，再打开标零。")
+            return
+        if self.postzero_dialog and self.postzero_dialog.worker and self.postzero_dialog.worker.isRunning() and self.postzero_dialog.mode.currentData() == "query":
+            self.feedback.setText("请先停止电机轴角查询，再打开标零。")
             return
         motor = self.motor_control_dialog
         if motor and motor.worker and motor.worker.isRunning():

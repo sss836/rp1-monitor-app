@@ -153,7 +153,7 @@ def capture_joint_angles(connection, password, dof, session_id, on_event, cancel
     return _capture(connection, password, dof, session_id, on_event, cancel_event, mode="joint_monitor")
 
 
-def capture_postzero(connection, password, dof, session_id, on_event, cancel_event, *, mode="query"):
+def capture_postzero(connection, password, dof, session_id, on_event, cancel_event, *, mode="query", live=False):
     """Call only after the independent dialog's explicit approval; never starts on import.
 
     The password exists only in the SSH authentication call and sudo stdin. No PTY
@@ -161,10 +161,10 @@ def capture_postzero(connection, password, dof, session_id, on_event, cancel_eve
     """
     if mode not in ("query", "passive"):
         raise ValueError("反馈读取方式无效")
-    return _capture(connection, password, dof, session_id, on_event, cancel_event, mode=mode)
+    return _capture(connection, password, dof, session_id, on_event, cancel_event, mode=mode, live=live)
 
 
-def _capture(connection, password, dof, session_id, on_event, cancel_event, *, mode):
+def _capture(connection, password, dof, session_id, on_event, cancel_event, *, mode, live=False):
     if not isinstance(connection, dict) or connection.get("connected") is not True:
         raise ValueError("需要已绑定机器人的现有SSH连接")
     username, host = parse_ssh_target(connection.get("target", ""))
@@ -181,6 +181,8 @@ def _capture(connection, password, dof, session_id, on_event, cancel_event, *, m
     if mode == "joint_monitor" and len(source.encode("utf-8")) > 96 * 1024:
         raise PostzeroCaptureError("上位机关节角度采样启动参数过大，尚未连接机器人")
     command = build_remote_command(source, dof, session_id)
+    if live:
+        command += " --live"
     monitor = _JointMonitorEvents(session_id, dof) if mode == "joint_monitor" else None
     if cancel_event.is_set():
         return {"cancelled": True, "completed": False}
@@ -201,7 +203,7 @@ def _capture(connection, password, dof, session_id, on_event, cancel_event, *, m
         remote_cancelled = False
         prompt_tail, password_sent, helper_started = b"", False, False
         deadline = time.monotonic() + CAPTURE_TIMEOUT_SECONDS
-        hard_deadline = deadline + SESSION_LIMIT_NS / 1_000_000_000 if monitor else deadline
+        hard_deadline = deadline + SESSION_LIMIT_NS / 1_000_000_000 if monitor or live else deadline
         while True:
             if cancel_event.is_set():
                 if helper_started or password_sent:
@@ -216,7 +218,7 @@ def _capture(connection, password, dof, session_id, on_event, cancel_event, *, m
                                            else "角度复查超时，已关闭专用SSH通道")
             if channel.recv_ready():
                 chunk = channel.recv(65536)
-                if not monitor:
+                if not (monitor or live):
                     stdout_size += len(chunk)
                     if stdout_size > MAX_STDOUT_BYTES:
                         raise PostzeroCaptureError("角度复查输出超过512KiB限制")
@@ -234,7 +236,7 @@ def _capture(connection, password, dof, session_id, on_event, cancel_event, *, m
                         raise PostzeroCaptureError("角度复查返回的机型不匹配")
                     if not monitor and event["type"] == "metadata" and event.get("mode", "query") != mode:
                         raise PostzeroCaptureError("反馈读取方式与本次选择不匹配")
-                    if monitor:
+                    if monitor or live:
                         deadline = time.monotonic() + MONITOR_IDLE_SECONDS
                     try:
                         on_event(event)
@@ -254,7 +256,7 @@ def _capture(connection, password, dof, session_id, on_event, cancel_event, *, m
                 window = prompt_tail + stderr_chunk
                 prompts = window.count(PASSWORD_PROMPT)
                 if prompts:
-                    if password_sent or prompts != 1 or (monitor and helper_started):
+                    if password_sent or prompts != 1 or ((monitor or live) and helper_started):
                         raise PostzeroCaptureError("sudo认证未通过，已关闭复查；不会重试密码")
                     stdin.write(password + "\n")
                     stdin.flush()

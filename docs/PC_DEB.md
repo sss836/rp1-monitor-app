@@ -38,11 +38,11 @@ sudo apt install ./rp1-monitor-app_0.4.5_amd64.deb
 dpkg-query -W rp1-monitor-app
 ```
 
-deb 自带应用及全部 Python 依赖 wheel，安装脚本仅在 `/opt/rp1-monitor-app/venv` 创建独立环境，以 `pip --no-index` 从包内安装。升级会重新安装包内 wheel，确保实际代码来自此次安装包。安装、升级均不启动或停止服务，不连接机器人，不初始化 PostgreSQL，不改写或删除用户结果。
+deb 自带应用及 Python 依赖 wheel。请使用运行 RP1 的工位账号执行 `sudo apt install ./…deb`。APT 安装 PostgreSQL 16 等系统依赖后，包会创建或复用此账号的专用集群 `16/rp1monitor`，通过 Unix 套接字连接，验证记录表和写入权限，然后生成该账号所有的私有 `station/postgres-url.txt`。有现成的连接文件时沿用原配置。专用集群首次配置时如已启动，安装程序会重启该集群以应用设置。数据库配置失败时，修复报错后可用同一工位账号执行 `sudo dpkg --configure rp1-monitor-app` 继续。
 
-系统层面的 Python venv、Qt/X11/WebEngine 库及中文字体由 deb 的 `Depends` 声明。全新电脑如果缺少这些系统组件，`apt` 仍需包源或提前准备匹配 Ubuntu 24.04 的系统 deb 集合；只拿本应用 deb 不能保证全新离线电脑具备系统依赖。
+系统层面的 PostgreSQL 16、Python venv、Qt/X11/WebEngine 库及中文字体由 deb 的 `Depends` 声明。全新电脑如果缺少这些系统组件，`apt` 需要可用的 Ubuntu 24.04 软件源或预先准备好的系统 deb 集合。
 
-桌面菜单提供“RP1 整机监控”和“RP1 工厂测试”。也可使用：
+安装后在应用菜单打开“RP1 整机监控”，点击左侧“整机测试”进入工厂测试。也可使用以下命令启动。
 
 ```bash
 rp1-monitor-app

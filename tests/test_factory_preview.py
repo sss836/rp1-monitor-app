@@ -40,7 +40,7 @@ def test_preview_preserves_bytes_and_maps_original_project_child_and_verdicts(tm
     assert result["source_id"] == "PC-01" and result["serial_number"] == "SN-01"
     assert result["model"] == "24轴" and result["operators"] == ["人员甲"]
     assert result["source_kind"] == "unknown" and not result["simulated_marker"]
-    assert len(result["projects"]) == 12
+    assert len(result["projects"]) == 13
     project = next(item for item in result["projects"] if item["case_code"] == "SYS-001")
     assert project["name"] == "基础自检（17项）"
     assert project["parent_indices"] == [0] and project["child_indices"] == [1]
@@ -55,7 +55,7 @@ def test_preview_preserves_bytes_and_maps_original_project_child_and_verdicts(tm
     assert all("通过" not in item["verdict_counts"] for item in result["projects"])
 
 
-def test_preview_real_factory_store_export_uses_same_31_rows_and_original_simulated_marker(tmp_path):
+def test_preview_real_factory_store_export_uses_same_32_rows_and_original_simulated_marker(tmp_path):
     with closing(FactoryStore(tmp_path / "source")) as store:
         store.save_board_snapshot("SYNTHETIC-SN", "robot-synthetic", "simulated", {})
         store.save_estop_pairing("SYNTHETIC-SN", "fail")
@@ -65,9 +65,10 @@ def test_preview_real_factory_store_export_uses_same_31_rows_and_original_simula
         path = Path(store.export_result_summary("SYNTHETIC-SN", tmp_path / "export"))
         before = path.read_bytes()
         preview = preview_result_csv(path)
-        assert len(preview["rows"]) == 31
+        assert len(preview["rows"]) == 32
+        assert next(row for row in preview["rows"] if row["case_code"] == "SYS-013")["verdict"] == "不适用"
         assert preview["source_kind"] == "simulated" and preview["simulated_marker"]
-        assert len(preview["projects"]) == 12
+        assert len(preview["projects"]) == 13
         assert path.read_bytes() == before
         assert next(item for item in preview["rows"] if item["case_code"] == "SYS-012")["verdict"] == "待复核"
 

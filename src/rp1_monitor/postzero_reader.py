@@ -8,6 +8,7 @@ late responses. Raw output-shaft degrees are not a mechanical-limit validation.
 """
 
 import argparse
+from itertools import count
 import errno
 import fcntl
 import hashlib
@@ -221,12 +222,13 @@ class Cancelled(Exception):
 class SessionControl:
     def __init__(self, stdin, started_ns):
         self.fd = stdin.fileno()
+        self.started_ns = started_ns
         self.deadline = started_ns + SESSION_LIMIT_NS
         self.buffer = b""
 
     def check(self):
         if time.monotonic_ns() >= self.deadline:
-            raise ValueError("角度复查已达到30秒会话上限")
+            raise ValueError(f"已达到本次角度读取{(self.deadline - self.started_ns) // 1_000_000_000}秒上限")
         if select.select([self.fd], [], [], 0)[0]:
             data = os.read(self.fd, 1024)
             if not data:
@@ -309,12 +311,15 @@ def query_once(connection, motor_id, control, guard):
     return sample
 
 
+LIVE_LIMIT_NS = 30 * 60 * 1_000_000_000
+
+
 def emit(output, event):
     output.write(json.dumps(event, ensure_ascii=True, allow_nan=False) + "\n")
     output.flush()
 
 
-def run_session(dof, session_id, *, rounds=3, stdin=None, output=None):
+def run_session(dof, session_id, *, rounds=3, stdin=None, output=None, live=False):
     session_id = str(UUID(str(session_id)))
     if type(rounds) is not int or not 1 <= rounds <= 3:
         raise ValueError("复查轮数只支持1至3")
@@ -324,6 +329,8 @@ def run_session(dof, session_id, *, rounds=3, stdin=None, output=None):
     cancelled, failed = False, False
     try:
         control = SessionControl(stdin, started_ns)
+        if live:
+            control.deadline = started_ns + LIVE_LIMIT_NS
         control.check()
         affinity = restrict_affinity()
         try:
@@ -345,16 +352,22 @@ def run_session(dof, session_id, *, rounds=3, stdin=None, output=None):
             timestamp_basis="kernel_so_timestampns", started_monotonic_ns=started_ns,
             protocol_evidence="local_v1.02_and_upstream_query", firmware109_verified=False,
         ))
-        for round_number in range(1, rounds + 1):
+        for round_number in (count(1) if live else range(1, rounds + 1)):
+            if live and load_configuration(dof) != (motors, digest):
+                raise ValueError("读取期间电机配置已改变")
             previous_interface = None
             for motor in motors:
                 interface = motor["interface"]
                 guard.check(force=interface != previous_interface)
                 previous_interface = interface
+                if live:
+                    control.pause(0.035)
                 sample = query_once(connections[interface], motor["motor_id"], control, guard)
+                if live:
+                    sample["emitted_monotonic_ns"] = time.monotonic_ns()
                 emit(output, dict(type="sample", session_id=session_id, index=motor["index"],
                                   round=round_number, **sample))
-            if round_number < rounds:
+            if live or round_number < rounds:
                 control.pause(1)
     except Cancelled:
         cancelled = True
@@ -381,8 +394,9 @@ def main(argv=None):
     parser.add_argument("--dof", type=int, choices=(24, 28), required=True)
     parser.add_argument("--session-id", type=UUID, required=True)
     parser.add_argument("--rounds", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--live", action="store_true")
     args = parser.parse_args(argv)
-    return run_session(args.dof, args.session_id, rounds=args.rounds)
+    return run_session(args.dof, args.session_id, rounds=args.rounds, live=args.live)
 
 
 if __name__ == "__main__":

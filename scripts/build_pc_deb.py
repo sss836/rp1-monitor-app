@@ -38,7 +38,8 @@ DEPENDENCIES = (
     "libxcb-keysyms1", "libxcb-image0", "libxcb-render-util0", "libxcb-shape0",
     "libxcb-xinerama0", "libxcb-xkb1", "libxcb-dri3-0", "libnss3", "libnspr4",
     "libgbm1", "libdrm2", "libasound2t64", "libx11-6", "libxcomposite1", "libxdamage1",
-    "libxext6", "libxfixes3", "libxrandr2", "libxtst6", "libxkbfile1", "fonts-noto-cjk",
+    "libxext6", "libxfixes3", "libxrandr2", "libxtst6", "libxkbfile1", "fonts-noto-cjk", "libpangoft2-1.0-0",
+    "postgresql-16", "iproute2",
 )
 
 LAUNCHER = r'''#!/bin/sh
@@ -91,6 +92,7 @@ if [ "${1:-}" = configure ]; then
     "$app_root/venv/bin/python" -m pip install --no-index \
         --find-links "$app_root/wheelhouse" --disable-pip-version-check \
         --no-compile --force-reinstall "$1[desktop,server,station]"
+    /bin/bash "$app_root/setup_local_postgres.sh"
 fi
 '''
 
@@ -195,6 +197,7 @@ def prepare_package(source, wheelhouse, stage, version):
     app.mkdir(parents=True)
     # pip wheel may create build/ and *.egg-info in the exported project.
     shutil.copytree(source, app / "source", ignore=SOURCE_IGNORE)
+    shutil.copyfile(ROOT / "scripts/setup_local_postgres.sh", app / "setup_local_postgres.sh")
     destination = app / "wheelhouse"
     destination.mkdir()
     wheel_files = sorted(Path(wheelhouse).iterdir())
@@ -213,15 +216,12 @@ def prepare_package(source, wheelhouse, stage, version):
     icon.parent.mkdir(parents=True)
     shutil.copyfile(source / "src/rp1_monitor/web/brand/robot.png", icon)
     write_file(stage / "usr/bin/rp1-monitor-app", LAUNCHER, executable=True)
-    for suffix, name, arguments in (
-        ("", "RP1 整机监控", ""), ("-factory", "RP1 工厂测试", " factory"),
-    ):
-        write_file(stage / f"usr/share/applications/rp1-monitor-app{suffix}.desktop", (
-            "[Desktop Entry]\nType=Application\nVersion=1.0\n"
-            f"Name={name}\nExec=/usr/bin/rp1-monitor-app{arguments}\n"
-            "TryExec=/usr/bin/rp1-monitor-app\nIcon=rp1-monitor-app\n"
-            "Terminal=false\nCategories=Utility;\nStartupNotify=true\n"
-        ))
+    write_file(stage / "usr/share/applications/rp1-monitor-app.desktop", (
+        "[Desktop Entry]\nType=Application\nVersion=1.0\n"
+        "Name=RP1 整机监控\nExec=/usr/bin/rp1-monitor-app\n"
+        "TryExec=/usr/bin/rp1-monitor-app\nIcon=rp1-monitor-app\n"
+        "Terminal=false\nCategories=Utility;\nStartupNotify=true\n"
+    ))
     write_file(stage / "DEBIAN/postinst", POSTINST, executable=True)
     write_file(stage / "DEBIAN/postrm", POSTRM, executable=True)
     size = (sum(path.stat().st_size for path in stage.rglob("*") if path.is_file()) + 1023) // 1024
@@ -233,7 +233,7 @@ def prepare_package(source, wheelhouse, stage, version):
         "Description: RP1 PC monitor and editable factory result summaries\n"
         " PC-only Qt desktop, local factory summaries, relay and read-only web interface.\n"
         " Python dependencies install from the bundled wheels without network access.\n"
-        " Installation does not start services, connect robots or modify user test data.\n"
+        " Installation configures a dedicated local PostgreSQL history database when needed.\n"
     ))
     # Normalize copied permissions; ownership is normalized by dpkg-deb below.
     for path in stage.rglob("*"):

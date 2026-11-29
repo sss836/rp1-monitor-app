@@ -23,6 +23,13 @@ def parse_ssh_target(value):
     return parts[0].split("@", 1)
 
 
+def station_host_file(directory, robot_id=None):
+    if not robot_id:
+        return Path(directory) / "known_hosts"
+    digest = hashlib.sha256(robot_id.encode("utf-8")).hexdigest()
+    return Path(directory) / ("known_hosts-" + digest)
+
+
 def fingerprint(key):
     digest = hashlib.sha256(key.asbytes()).digest()
     return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")

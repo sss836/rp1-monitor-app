@@ -24,7 +24,7 @@ EVENT_KEYS = {
                  "position_scale_rad", "position_scale_verified"},
     "sample": {"type", "session_id", "index", "round", "status", "angle_deg", "received_at",
                "query_sent_monotonic_ns", "rx_monotonic_ns", "raw_hex", "fault", "kernel_rx_timestamp",
-               "interface", "motor_id", "model", "enabled"},
+               "interface", "motor_id", "model", "enabled", "emitted_monotonic_ns"},
     "complete": {"type", "session_id", "cancelled", "finished_monotonic_ns"},
     "error": {"type", "session_id", "message"},
 }
@@ -244,9 +244,11 @@ class PostzeroSession:
             self.invalidate("无效复查事件：" + str(error))
             raise ValueError(str(error)) from error
 
-    def _sample(self, event):
+    def _sample(self, event, *, live=False, received_ns=None):
+        if not live and "emitted_monotonic_ns" in event:
+            raise ValueError("复查不能混用实时样本")
         index = _integer(event.get("index"), 0, self.dof - 1)
-        round_number = _integer(event.get("round"), 1, 3)
+        round_number = _integer(event.get("round"), 1, 2**31 if live else 3)
         if (round_number - 1) * self.dof + index != self._next_sample:
             raise ValueError("复查样本重复、缺失或乱序")
         status = event.get("status")
@@ -258,7 +260,7 @@ class PostzeroSession:
         elif "enabled" in event:
             raise ValueError("独立查询不能混用Type1使能状态")
         sent = _integer(event.get("query_sent_monotonic_ns"), self.metadata["started_monotonic_ns"], 2**63 - 1)
-        if sent < self._last_query or sent - self.metadata["started_monotonic_ns"] > 30_000_000_000:
+        if sent < self._last_query or sent - self.metadata["started_monotonic_ns"] > (1800 if live else 30) * 1_000_000_000:
             raise ValueError("复查query时间倒序或超出会话范围")
         for key in ("interface", "motor_id", "model"):
             if key in event and event[key] != self.metadata["motors"][index][key]:
@@ -301,7 +303,9 @@ class PostzeroSession:
             self._last_rx_by_index[index] = rx
         elif event.get("rx_monotonic_ns") is not None:
             _integer(event["rx_monotonic_ns"], 1, 2**63 - 1)
-        self.samples[index, round_number] = (copy.deepcopy(event), time.monotonic_ns())
+        if live:
+            _integer(event.get("emitted_monotonic_ns"), max(sent, event.get("rx_monotonic_ns") or 0), 2**63 - 1)
+        self.samples[index, 0 if live else round_number] = (copy.deepcopy(event), received_ns or time.monotonic_ns())
         self._last_query = sent
         self._next_sample += 1
 
@@ -379,9 +383,48 @@ class PostzeroSession:
                 "rows": rows, "missing": missing, "issues": list(self.issues), "summary": summary}
 
 
+class LiveMotorAngles(PostzeroSession):
+    """Keep just the latest validated reply (including misses) for each physical motor."""
+
+    def ingest(self, event, received_ns=None):
+        event = read_event(event)
+        if event["session_id"] != self.session_id or self.completed:
+            raise ValueError("实时角度会话不匹配或已结束")
+        kind = event["type"]
+        if kind == "metadata" and self.metadata is None:
+            self.metadata = validate_metadata(event, self.dof, self.session_id, self.capture_mode)
+            self._last_rx = self._last_query = self.metadata["started_monotonic_ns"]
+        elif kind == "sample" and self.metadata:
+            self._sample(event, live=True, received_ns=received_ns)
+        elif kind == "error":
+            self.invalidate(str(event.get("message") or "读取失败"))
+        elif kind == "complete" and type(event.get("cancelled")) is bool:
+            self.completed, self.cancelled = True, event["cancelled"]
+        else:
+            raise ValueError("实时角度事件顺序或类型错误")
+
+    def report(self, *, live=False):
+        now = time.monotonic_ns()
+        rows = []
+        for motor in self.metadata["motors"] if self.metadata else []:
+            sample, received = self.samples.get((motor["index"], 0), ({}, None))
+            age = None
+            if sample.get("rx_monotonic_ns") is not None:
+                age = (now - received + sample["emitted_monotonic_ns"] - sample["rx_monotonic_ns"]) / 1e9
+            status = sample.get("status", "waiting")
+            if status == "fresh" and age > 3:
+                status = "stale"
+            rows.append({**motor, "angle_deg": sample.get("angle_deg") if status == "fresh" else None,
+                         "age_s": age, "status": status, "sample": sample})
+        return {"schema": "rp1.live_motor_angles.v1", "robot_id": self.robot_id, "dof": self.dof,
+                "session_id": self.session_id, "capture_mode": self.capture_mode, "metadata": self.metadata,
+                "issues": list(self.issues), "completed": self.completed, "rows": rows,
+                "pose_recheck_passed": None, "sample_count": self._next_sample}
+
+
 def save_record(path, session):
     report = session.report(live=False) if isinstance(session, PostzeroSession) else copy.deepcopy(session)
-    if not isinstance(report, dict) or report.get("schema") != SCHEMA:
+    if not isinstance(report, dict) or report.get("schema") not in (SCHEMA, "rp1.live_motor_angles.v1"):
         raise ValueError("只能保存本次标零后复查记录")
     report["saved_at"] = datetime.now(timezone.utc).isoformat()
     with Path(path).open("x", encoding="utf-8") as stream:

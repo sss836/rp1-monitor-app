@@ -1163,3 +1163,21 @@ def test_detail_dialogs_use_structured_widgets_with_collapsed_proof_and_history(
     assert dialog.findChild(ResearchArchiveView)
     assert all(not group.body.isVisible() for group in dialog.findChildren(Disclosure))
     assert (dialog.width(), dialog.height()) == (1050, 680)
+
+
+def test_open_second_robot_window_keeps_sn_and_filters_shared_connections(ui, tmp_path, monkeypatch):
+    window, _service = ui
+    window._desktop_args = SimpleNamespace(station_dir=tmp_path/"station", station_port=18980,
+                                            factory_dir=tmp_path/"factory")
+    window.factory_panel.sn = "SYNTHETIC-A-SN"
+    window.station_robot_id = "SIM-A"
+    monkeypatch.setattr("rp1_monitor.desktop_platform.QInputDialog.getText", lambda *_: ("SIM-B", True))
+    invoked = []
+    monkeypatch.setattr("rp1_monitor.desktop_platform.QProcess.startDetached",
+                        lambda executable, args: (invoked.append(args) is None, 123))
+    window.robot_window_button.click()
+    assert invoked and invoked[0][invoked[0].index("--test-robot")+1] == "SIM-B"
+    assert "SYNTHETIC-A-SN" not in invoked[0]
+    assert window.test_robot == "SIM-A" and window.factory_panel.sn == "SYNTHETIC-A-SN"
+    window.update_station_connections({"connections":[{"connected":True,"robot":{"robot_id":"SIM-B"}}]})
+    assert window.station_robots.count() == 0 and not window.station_disconnect.isEnabled()

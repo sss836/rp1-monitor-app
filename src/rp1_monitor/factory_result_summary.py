@@ -701,6 +701,24 @@ def report_rows(store, sn):
         motor_reports = _motor_attachments(store, sn)
         _motor_rows(store, by_key, motor_reports, binding, dof)
         _motor_firmware_row(store, sn, firmware_row, motor_reports, binding, dof, firmware_rule)
+        hand_row = by_key["SYS-013"]
+        if dof != 28:
+            hand_row.update(verdict="不适用", actual_result="灵巧手测试适用于28轴 RP1。")
+        else:
+            latest = {entry["side"]: entry for entry in store.dexhand_history(sn)}
+            if latest:
+                states = {entry["verdict"] for entry in latest.values()}
+                verdict = "不通过" if "不通过" in states else "通过" if len(latest) == 2 and states == {"通过"} else "待复核"
+                lines = []
+                for side, label in (("left", "左手 can0"), ("right", "右手 can3")):
+                    entry = latest.get(side)
+                    lines.append(f"{label} · {entry['verdict']} · {entry['reason']}" if entry else f"{label} · 未测试")
+                hand_row.update(verdict=verdict, source_kind="simulated" if any(e["source_kind"] == "simulated" for e in latest.values()) else "socketcan",
+                                actual_result="\n".join(lines), criterion=next((e["criterion"] for e in latest.values() if "recorded_summary" in e),
+                                                   next(iter(latest.values()))["criterion"]),
+                                started_at=min(e["started_at"] for e in latest.values()), ended_at=max(e["ended_at"] for e in latest.values()),
+                                evidence="\n".join(_reference(store, "dexhand_checks", e["id"]) for e in latest.values()),
+                                _inputs=list(latest.values()))
         if lights:
             head, row = lights[-1], by_key["SYS-002"]
             row.update(source_kind=_human_source(binding), verdict="通过" if head["lit"] else "不通过",
@@ -734,7 +752,10 @@ def report_rows(store, sn):
                     row["verdict"] = "不通过"
                 elif report.get("interruption_reason"):
                     row["verdict"] = "中断"
-                elif statuses != {"passed"} and row["verdict"] == "通过":
+                elif row["verdict"] == "通过" and any(
+                    item["status"] != "passed" for item in report["results"]
+                    if item["direction"] not in ("lower", "upper")
+                ):
                     row["verdict"] = "待复核"
                 row["notes"] += " 原报告来源：" + str(calibration.get("source_kind") or "未知") + "；保存时刻：" + str(calibration.get("saved_at") or "未知") + "。"
             if angle_check:
@@ -815,6 +836,28 @@ def report_rows(store, sn):
                     row["edited"] = True
                     if row["row_key"] in _LEGACY_MOTION_RULES and not row["source_kind"]:
                         row["source_kind"] = _human_source(binding)
+            if (edit and not row["edited"] and row["row_key"] == "SYS-013"
+                    and any("recorded_summary" in entry for entry in inputs)):
+                # Match the very same archived runs before carrying forward a tester's annotations.
+                recorded = [entry.get("recorded_summary", entry) for entry in inputs]
+                old_token = hashlib.sha256(_json([sn, row["row_key"], dof, row["source_kind"], recorded,
+                    recorded[0]["criterion"], row["criterion_source"]]).encode()).hexdigest()
+                if edit["source_token"] == old_token:
+                    fields = json.loads(edit["fields"])
+                    row.update({k: fields[k] for k in ("operator", "notes") if k in fields})
+                    row["edited"] = True
+            if edit and not row["edited"] and row["row_key"] == "SYS-006":
+                former_rule = '逐项覆盖对应24/28轴：腰roll人员确认插销后零位±2°连续≥5秒，左右髋pitch零位±2°连续≥5秒；其他所选限位在参考±3°内，新鲜不重复反馈满足本次稳定时间（默认1秒）、跨度≤0.2°且本轮未越过外侧3°边界。记录本次参考及参数；跳过、中断不算合格。'
+                current_rule = by_key["SYS-006"]["criterion"]
+                suffix = _calibration_rule(calibration["report"]) if calibration else ""
+                former_rule += suffix
+                former_token = hashlib.sha256(_json([sn, row["row_key"], dof, row["source_kind"],
+                    inputs, former_rule, row["criterion_source"]]).encode()).hexdigest()
+                if edit["source_token"] == former_token:
+                    fields = json.loads(edit["fields"])
+                    if fields.get("criterion") == former_rule:
+                        fields["criterion"] = current_rule
+                    row.update(fields, edited=True)
             if dof == 28 and row["row_key"] == "SYS-011":
                 row["verdict"] = "不适用"
         if not pending_transaction:
@@ -852,6 +895,8 @@ def save_report_edits(store, sn, edits, station_id=""):
             fields = edit["fields"]
             if not isinstance(fields, dict) or fields.keys() - EDITABLE_FIELDS:
                 raise ValueError("仅允许修改结果内容，不能改SN、来源或项目编号")
+            if key == "SYS-013" and any(v != current[key][k] for k, v in fields.items() if k not in {"notes", "operator"}):
+                raise ValueError("灵巧手结果由六轴证据自动生成，只能修改人员和备注")
             if any(not isinstance(value, str) for value in fields.values()):
                 raise ValueError("结果内容必须为文字")
             if "verdict" in fields and fields["verdict"] not in VERDICTS:

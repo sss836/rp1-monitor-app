@@ -6,9 +6,11 @@ from datetime import datetime, timedelta, timezone
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from rp1_monitor.desktop import MonitorWindow
+from rp1_monitor.models import metric_spec
 
 
 def test_live_curve_respects_metric_cadence_and_missing_data(monkeypatch):
@@ -53,5 +55,29 @@ def test_live_curve_respects_metric_cadence_and_missing_data(monkeypatch):
     assert math.isnan(window.buffers[temp][-2][1])
     frame(3.0, {temp: 54.0}, source_kind="ros2", stream_id="stream-2")
     assert [value for _, value in window.buffers[temp]] == [54.0]
+    window.close()
+    app.processEvents()
+
+
+def test_curve_legend_follows_joint_names_without_losing_selection():
+    from rp1_monitor.joint_display import joint_profile
+
+    app = QApplication.instance() or QApplication([])
+    window = MonitorWindow("http://127.0.0.1:1")
+    keys = [f"joint.{i}.velocity" for i in (1, 11, 2, 3)]
+    frame = {"source_kind": "ros2", "robot_id": "TEST", "stream_id": "test",
+             "sampled_at": datetime.now(timezone.utc).isoformat(),
+             "values": {}, "ages_ms": {}, "catalog": [metric_spec(key) for key in keys],
+             "joint_names": [f"joint_{i+1}" for i in range(24)], "mapping_note": ""}
+    window.group.setCurrentIndex(1)
+    window.on_frame(frame)
+    assert [window.metric_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(4)] == [keys[i] for i in (0, 2, 3, 1)]
+    knee = window.metric_list.item(2)
+    knee.setCheckState(Qt.CheckState.Checked)
+    assert "left_knee_joint · 索引 3 · 反馈速度" == window.curves[keys[-1]].name() == knee.text()
+    reverse_names = list(reversed(joint_profile(24)[0]["deploy_joint_names"]))
+    window.on_frame({**frame, "joint_names": reverse_names})
+    assert window.metric_list.item(2).checkState() == Qt.CheckState.Checked
+    assert "right_shoulder_roll_joint · 索引 3 · 反馈速度" == window.curves[keys[-1]].name() == window.metric_list.item(2).text()
     window.close()
     app.processEvents()

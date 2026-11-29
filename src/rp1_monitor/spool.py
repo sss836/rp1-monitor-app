@@ -5,6 +5,7 @@ import json
 import shutil
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 from .models import TelemetryWindow
@@ -169,6 +170,7 @@ class Spool:
 
     def status(self) -> dict:
         with self._lock, self._connect() as connection:
+            connection.execute("BEGIN")
             count, size, lost = connection.execute(
                 "SELECT count,bytes,lost FROM stats WHERE id=1"
             ).fetchone()
@@ -178,10 +180,79 @@ class Spool:
                     "SELECT first_window,last_window,count FROM losses ORDER BY id DESC LIMIT 16"
                 )
             ]
-            return {
+            state = {
                 "pending_windows": count,
                 "pending_bytes": size,
                 "discarded_windows": lost,
                 "cache_payload_budget_bytes": self.max_bytes,
                 "recent_loss_ranges": ranges,
             }
+            self._include_review(connection, state)
+            return state
+
+    def _include_review(self, connection, state):
+        pass
+
+
+class RelaySpool(Spool):
+    """Keep rejected PC windows in the same durable queue until the server acknowledges them."""
+
+    def __init__(self, path, max_bytes, min_free_bytes):
+        super().__init__(path, max_bytes, min_free_bytes, discard_oldest=False)
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if "review_reason" not in {col[1] for col in db.execute("PRAGMA table_info(queue)")}:
+                db.execute("ALTER TABLE queue ADD COLUMN review_reason TEXT")
+                db.execute("ALTER TABLE queue ADD COLUMN retry_at INTEGER")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS ready_id ON queue(id) WHERE review_reason IS NULL"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS ready_stream ON queue(stream,sequence) WHERE review_reason IS NULL"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS review_due ON queue(retry_at,id) WHERE review_reason IS NOT NULL"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS review_sizes ON queue(review_reason,bytes) WHERE review_reason IS NOT NULL"
+            )
+
+    def _include_review(self, connection, state):
+        rows = connection.execute(
+            "SELECT review_reason,count(*),sum(bytes) FROM queue "
+            "WHERE review_reason IS NOT NULL GROUP BY review_reason"
+        ).fetchall()
+        state["review_reasons"] = {reason: count for reason, count, _ in rows}
+        state["review_windows"] = sum(count for _, count, _ in rows)
+        state["review_bytes"] = sum(size for _, _, size in rows)
+        state["pending_windows"] -= state["review_windows"]
+        state["pending_bytes"] -= state["review_bytes"]
+
+    def hold(self, stream, sequence, reason):
+        with self._lock, self._connect() as db:
+            db.execute(
+                "UPDATE queue SET review_reason=?, retry_at=? WHERE stream=? AND sequence=?",
+                (reason, int(time.time()) + 3600, str(stream), sequence),
+            )
+
+    def upload_windows(self, limit, *, newest_stream=None, review=False):
+        if review:
+            clause = "review_reason IS NOT NULL AND retry_at<=? ORDER BY retry_at,id"
+            args = (int(time.time()),)
+        elif newest_stream is not None:
+            clause = "review_reason IS NULL AND stream=? ORDER BY sequence DESC"
+            args = (str(newest_stream),)
+        else:
+            clause = "review_reason IS NULL ORDER BY id"
+            args = ()
+        with self._lock, self._connect() as db:
+            rows = db.execute(
+                f"SELECT stream,sequence,payload FROM queue WHERE {clause} LIMIT ?", (*args, limit)
+            ).fetchall()
+        windows = []
+        for stream, sequence, payload in rows:
+            try:
+                windows.append(TelemetryWindow.model_validate_json(payload))
+            except ValueError:
+                self.hold(stream, sequence, "摘要格式需核对")
+        return windows

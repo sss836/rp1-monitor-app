@@ -73,10 +73,14 @@ def test_package_tree_has_only_pc_source_bundled_wheels_docs_and_launchers(pc_so
     assert "Version: 0.4.5\n" in control
     assert "python3 (>= 3.12), python3 (<< 3.13), python3-venv" in control
     assert "libxcb-cursor0" in control and "libnss3" in control
+    assert "postgresql-16" in control
+    assert (app / "setup_local_postgres.sh").is_file()
     for path in ("usr/bin/rp1-monitor-app", "DEBIAN/postinst", "DEBIAN/postrm"):
         assert (stage / path).stat().st_mode & 0o777 == 0o755
-    assert "Exec=/usr/bin/rp1-monitor-app\n" in (stage / "usr/share/applications/rp1-monitor-app.desktop").read_text()
-    assert "Exec=/usr/bin/rp1-monitor-app factory\n" in (stage / "usr/share/applications/rp1-monitor-app-factory.desktop").read_text()
+    entries = list((stage / "usr/share/applications").glob("*.desktop"))
+    assert [entry.name for entry in entries] == ["rp1-monitor-app.desktop"]
+    assert "Name=RP1 整机监控\n" in entries[0].read_text()
+    assert "Exec=/usr/bin/rp1-monitor-app\n" in entries[0].read_text()
 
 
 @pytest.mark.parametrize("mode,command,flag", [
@@ -116,7 +120,7 @@ def test_launcher_explicit_runtime_override_preserves_existing_files(tmp_path):
     assert keep.read_text() == "keep existing raw fixture"
 
 
-def test_maintainer_scripts_are_offline_do_not_touch_user_data_or_start_services(tmp_path):
+def test_maintainer_scripts_install_wheels_offline_then_configure_local_database(tmp_path):
     for name, contents in (("postinst", builder.POSTINST), ("postrm", builder.POSTRM)):
         path = file_at(tmp_path, name, contents)
         subprocess.run(["sh", "-n", str(path)], check=True)
@@ -126,6 +130,8 @@ def test_maintainer_scripts_are_offline_do_not_touch_user_data_or_start_services
     assert "--no-index" in builder.POSTINST and "--find-links" in builder.POSTINST
     assert "PIP_CONFIG_FILE=/dev/null" in builder.POSTINST
     assert "--force-reinstall" in builder.POSTINST
+    assert builder.POSTINST.index('--force-reinstall') < builder.POSTINST.index('/bin/bash "$app_root/setup_local_postgres.sh"')
+    subprocess.run(["bash", "-n", str(ROOT / "scripts/setup_local_postgres.sh")], check=True)
     assert "rm -rf" not in builder.POSTINST
     assert "remove|purge)" in builder.POSTRM
     assert "rm -rf -- /opt/rp1-monitor-app/venv" in builder.POSTRM

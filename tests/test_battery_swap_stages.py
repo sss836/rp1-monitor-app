@@ -42,6 +42,7 @@ def test_stage_buttons_wait_for_new_soc_and_require_confirmation(dialog, monkeyp
     stream = str(uuid4())
     dialog.set_frame(frame(70, stream=stream, source="simulated"))
     dialog.start_button.click()
+    assert tuple(dialog.stage_buttons) == ("first", "second")
     first = dialog.stage_buttons["first"]
     first.click()
     assert not first.isEnabled()
@@ -55,15 +56,13 @@ def test_stage_buttons_wait_for_new_soc_and_require_confirmation(dialog, monkeyp
     assert first.isEnabled() and "70%" in first.text()
     assert len(dialog.observation_ids) == 1
     first.click()
-    dialog.stage_buttons["backup"].click()
-    assert "无SOC" in dialog.stage_buttons["backup"].text()
-    assert dialog.last_sample["soc"] == 70
     clock[0] = 13.0
     dialog.set_frame(frame(None, stream=stream, seconds=3, source="simulated"))
-    assert not dialog.interrupted
+    assert "当前不可用" in dialog.soc_label.text()
+    assert not dialog.interrupted and len(dialog.observation_ids) == 2
     clock[0] = 14.0
     dialog.set_frame(frame(98, stream=stream, seconds=4, source="simulated"))
-    assert "无（小电池阶段）" in dialog.soc_label.text() and len(dialog.observation_ids) == 3
+    assert "98%" in dialog.soc_label.text() and len(dialog.observation_ids) == 3
     second = dialog.stage_buttons["second"]
     second.click()
     clock[0] = 15.0
@@ -78,31 +77,39 @@ def test_stage_buttons_wait_for_new_soc_and_require_confirmation(dialog, monkeyp
     dialog.finish_button.click()
     rows = dialog.store.soc_observations(dialog.sn)
     assert [(row["stage"], row["soc"]) for row in rows if row["event"] == "stage"] == [
-        ("first", 70), ("backup", None), ("second", 99)]
+        ("first", 70), ("second", 99)]
     dialog.store.save_functional_check(dialog.sn, "battery_hot_swap", "incomplete", soc_observation_ids=dialog.observation_ids)
     report = next(row for row in dialog.store.report_rows(dialog.sn) if row["row_key"] == "SYS-008")
-    assert "第一块电池 70% → 小电池 无SOC（已标记 " in report["soc_summary"]
-    assert "→ 第二块电池 99%" in report["soc_summary"]
+    assert "第一块电池 70% → 第二块电池 99%" in report["soc_summary"]
+    assert "小电池" not in report["soc_summary"]
     assert "SIMULATED" in report["soc_summary"] and report["verdict"] == "待复核"
     summary_panel = ResultSummaryPanel(dialog.store)
     summary_panel.set_sn(dialog.sn)
     index = next(i for i, row in enumerate(summary_panel._visible_rows) if row["row_key"] == "SYS-008")
     summary_panel.table.setCurrentCell(index, 0)
-    assert "小电池 无SOC" in summary_panel.soc_summary.text()
+    assert "第一块电池 70% → 第二块电池 99%" in summary_panel.soc_summary.text()
     summary_panel.close()
     summary_panel.deleteLater()
 
 
-def test_backup_marker_keeps_disconnect_unknown_and_does_not_save_cached_soc(dialog):
-    dialog.set_frame(frame(96, stream=str(uuid4()), source="ros2"))
+def test_disconnect_keeps_second_battery_pending_until_fresh_soc(dialog, monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr("rp1_monitor.desktop_battery_swap.time.monotonic", lambda: clock[0])
+    stream = str(uuid4())
+    dialog.set_frame(frame(96, stream=stream, source="ros2"))
     dialog.start_button.click()
     dialog.mark_disconnected()
-    dialog.stage_buttons["backup"].click()
+    second = dialog.stage_buttons["second"]
+    second.click()
+    assert not second.isEnabled() and "当前不可用" in dialog.soc_label.text()
+    clock[0] = 11.0
+    dialog.set_frame(frame(96, stream=stream, seconds=1, source="ros2"))
+    assert second.isEnabled() and "96%" in second.text()
+    second.click()
     dialog.finish_button.click()
-    baseline, marker = dialog.store.soc_observations(dialog.sn)
-    assert baseline["soc"] == 96
-    assert marker["stage"] == "backup" and marker["soc"] is None
-    assert marker["uptime_seconds"] is None and "连续性未知" in marker["continuity"]
+    baseline, marker, _ = dialog.store.soc_observations(dialog.sn)
+    assert baseline["soc"] == 96 and marker["soc"] == 96
+    assert marker["stage"] == "second" and "曾断流" in marker["continuity"]
 
 
 @pytest.mark.parametrize("start_before_frame", [False, True])

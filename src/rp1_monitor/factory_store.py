@@ -73,6 +73,11 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_free_session(value):
+    import re
+    return isinstance(value, str) and re.fullmatch(r"TRIAL-\d{8}-\d{6}-[0-9a-f]{12}", value) is not None
+
+
 def _sn(value):
     if not isinstance(value, str):
         raise ValueError("SN必须是文字")
@@ -337,13 +342,13 @@ def hot_swap_soc_summary(observations, observation_ids):
         origin = "SIMULATED 模拟数据" if source == "simulated" else "ROS 2"
         first = f"{stages['first']['soc']:g}%" if "first" in stages else "SOC未标记"
         second = f"{stages['second']['soc']:g}%" if "second" in stages else "SOC未标记"
-        backup = "未标记"
+        stage_labels = [f"第一块电池 {first}"]
         if "backup" in stages:
             marker = stages["backup"]
-            backup = "已标记 " + (marker.get("created_at") or marker["sampled_at"])
-        lines = [
-            f"现场阶段（{robot} · {origin}）：第一块电池 {first} → 小电池 无SOC（{backup}） → 第二块电池 {second}",
-        ]
+            marked_at = marker.get("created_at") or marker["sampled_at"]
+            stage_labels.append(f"小电池 无SOC（已标记 {marked_at}）")
+        stage_labels.append(f"第二块电池 {second}")
+        lines = [f"现场阶段（{robot} · {origin}）：" + " → ".join(stage_labels)]
         unassigned = [f"{entry['soc']:g}%" for entry in entries
                       if entry.get("stage") not in {"first", "second"} and entry["soc"] is not None]
         if unassigned:
@@ -530,8 +535,13 @@ class FactoryStore:
 
     validate_sn = staticmethod(_sn)
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, free_test=False):
+        self.free_test = free_test
         self.directory = Path(directory).expanduser().resolve()
+        if free_test:
+            self.directory = self.directory.with_name(self.directory.name + "-free-tests")
+            if self.directory.is_symlink():
+                raise ValueError("临时测试目录不能是符号链接")
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.packages = self.directory / "segments"
         self.attachments = self.directory / "attachments"
@@ -582,6 +592,10 @@ class FactoryStore:
                 observed_at TEXT NOT NULL, completed INTEGER NOT NULL CHECK(completed IN (0,1)));
             CREATE TABLE IF NOT EXISTS sn_models (
                 sn TEXT PRIMARY KEY, dof INTEGER NOT NULL CHECK(dof IN (24,28)));
+            CREATE TABLE IF NOT EXISTS dexhand_checks (
+                id TEXT PRIMARY KEY, sn TEXT NOT NULL, robot_id TEXT NOT NULL,
+                source_kind TEXT NOT NULL, side TEXT NOT NULL, summary TEXT NOT NULL, capture TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS dexhand_sn ON dexhand_checks(sn);
             CREATE TABLE IF NOT EXISTS estop_pairing_checks (
                 sequence INTEGER PRIMARY KEY AUTOINCREMENT, sn TEXT NOT NULL,
                 observed_at TEXT NOT NULL, payload TEXT NOT NULL);
@@ -616,9 +630,16 @@ class FactoryStore:
         return report_settings(self)
 
     def export_result_summary(self, sn, output_dir):
+        if self.free_test:
+            raise ValueError("自由测试只保存本地临时结果")
         from .factory_result_summary import export_result_summary
 
         return export_result_summary(self, sn, output_dir)
+
+    def export_test_report(self, sn, output_dir, *, file_format="html"):
+        from .factory_test_report import export_test_report
+
+        return export_test_report(self, sn, output_dir, file_format=file_format)
 
     def model_dof(self, sn):
         with self.lock:
@@ -634,6 +655,8 @@ class FactoryStore:
             raise ValueError("机型必须是24或28轴")
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if dof != 28 and self.db.execute("SELECT 1 FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone():
+                raise ValueError("本SN已有28轴灵巧手测试记录，不能更改机型")
             checks = (self.calibration_check(sn), self.angle_calibration_check(sn), self.zero_reference_check(sn))
             if any(check and check["report"]["dof"] != dof for check in checks):
                 raise ValueError("机型与本SN已保存的标定检查不一致")
@@ -740,6 +763,9 @@ class FactoryStore:
             return dict(segment_count=len(ids), duration_satisfied=enough)
 
     def _check_identity(self, sn, robot_id, source_kind):
+        hand = self.db.execute("SELECT robot_id,source_kind FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone()
+        if hand and tuple(hand) != (robot_id, source_kind):
+            raise ValueError("该SN已有其他机器人或来源的灵巧手记录")
         previous_check = self.db.execute("SELECT robot_id FROM calibration_checks WHERE sn=? LIMIT 1", (sn,)).fetchone()
         if previous_check and (previous_check["robot_id"] != robot_id or source_kind == "simulated"):
             raise ValueError("该SN已有其他机器人或实机标定检查结果，拒绝混入")
@@ -768,7 +794,58 @@ class FactoryStore:
             if row:
                 observation = json.loads(row["payload"])
                 return {key: observation[key] for key in ("robot_id", "source_kind")}
-            return None
+            hand = self.db.execute("SELECT robot_id,source_kind FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone()
+            return dict(hand) if hand else None
+
+    def save_dexhand(self, sn, robot_id, source_kind, capture):
+        from .dexhand_test import RULE, evaluate
+
+        sn, robot_id = _sn(sn), _robot_id.validate_python(robot_id)
+        if source_kind not in ("ros2", "simulated"):
+            raise ValueError("灵巧手记录来源未知")
+        verdict, reason = evaluate(capture)
+        identifier = str(uuid4())
+        summary = dict(id=identifier, robot_id=robot_id, source_kind=source_kind, side=capture["side"],
+                       bus=capture["bus"], started_at=capture["started_at"], ended_at=capture["ended_at"],
+                       verdict=verdict, reason=reason, criterion=RULE)
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.model_dof(sn) != 28:
+                raise ValueError("灵巧手项目仅适用于28轴")
+            self._check_identity(sn, robot_id, source_kind)
+            self.db.execute("INSERT INTO dexhand_checks VALUES(?,?,?,?,?,?,?)",
+                            (identifier, sn, robot_id, source_kind, capture["side"], _json(summary), _json(capture)))
+        return summary
+
+    @staticmethod
+    def _dexhand_checks(history):
+        if not history:
+            return []
+        latest = {row["side"]: row["verdict"] for row in history}
+        statuses = {"通过": "pass", "不通过": "fail"}
+        return [dict(name=label, status=statuses.get(latest.get(side), "incomplete"))
+                for side, label in (("left", "左灵巧手"), ("right", "右灵巧手"))]
+
+    def dexhand_history(self, sn):
+        from .dexhand_test import RULE, evaluate
+
+        with self.lock:
+            history = []
+            for row in self.db.execute("SELECT id,summary FROM dexhand_checks WHERE sn=? ORDER BY rowid", (_sn(sn),)):
+                summary = json.loads(row["summary"])
+                if summary["verdict"] == "待复核" and summary["reason"] == "实测位置超出 0～10000 有效行程":
+                    raw = self.db.execute("SELECT capture FROM dexhand_checks WHERE id=?", (row["id"],)).fetchone()[0]
+                    try:
+                        capture = json.loads(raw)
+                        if any(capture[k] != summary[k] for k in ("side", "bus", "started_at", "ended_at")):
+                            raise ValueError("采集记录与摘要不匹配")
+                        verdict, reason = evaluate(capture)
+                    except (KeyError, TypeError, ValueError):
+                        verdict, reason = "待复核", "原始六轴轨迹缺失、无效或与本次记录不匹配"
+                    summary = dict(summary, recorded_summary=summary, verdict=verdict,
+                                   reason="原始轨迹复核 · " + reason, criterion=RULE)
+                history.append(summary)
+            return history
 
     def validate_soc_target(self, sn, robot_id, source_kind):
         """Check the intended SOC archive identity before starting observation."""
@@ -957,6 +1034,8 @@ class FactoryStore:
 
     def import_segment(self, manifest_path, data_path):
         manifest = FactorySegmentManifest.model_validate(_read_json(manifest_path)).model_dump(mode="json")
+        if is_free_session(manifest["sn"]) != self.free_test:
+            raise ValueError("自由测试片段与正式样品分开保存，请在对应的测试窗口取回")
         if manifest["state"] == "recording" or manifest["ended_at"] is None:
             raise ValueError("运行中的片段不能导入，请先结束或核对中断状态")
         if manifest["bytes"] > MAX_PACKAGE_BYTES or set(manifest["sample_counts"]) != {"motion", "health"} or any(
@@ -1040,12 +1119,12 @@ class FactoryStore:
                 if row is None or row["sn"] != sn or row["item"] != item:
                     raise ValueError("引用附件的SN或测试项不一致")
             if item == 4:
-                checks = self.functional_checks(sn)
-                if status == "pass" and not all(check["status"] == "pass" for check in checks.values()):
-                    raise ValueError("第4项通过须先人工确认远程急停和热换电均通过")
-                if not all(check["status"] in {"pass", "fail"} for check in checks.values()):
+                checks = list(self.functional_checks(sn).values()) + self._dexhand_checks(self.dexhand_history(sn))
+                if status == "pass" and not all(check["status"] == "pass" for check in checks):
+                    raise ValueError("第4项通过须先确认远程急停和热换电，并使已开始的灵巧手测试双手均通过")
+                if not all(check["status"] in {"pass", "fail"} for check in checks):
                     if completed and explicit_completed:
-                        raise ValueError("第4项完成须先填写远程急停和热换电的明确人工结论")
+                        raise ValueError("第4项完成须有远程急停和热换电的明确人工结论，以及已开始的灵巧手测试双手的明确结果")
                     completed = False
             payload = dict(result_id=str(uuid4()), sn=sn, item=item, status=status, notes=notes, segment_ids=segment_ids, attachment_ids=attachment_ids, created_at=_now(), conclusion_source="human", completed=completed)
             with self.db:
@@ -1296,14 +1375,16 @@ class FactoryStore:
                 if item == 1:
                     answer[-1]["estop_pairing"] = self.estop_pairing(sn)
                 if item == 4:
+                    answer[-1]["dexhand"] = self.dexhand_history(sn)
                     checks = self.functional_checks(sn)
-                    ready = all(check["status"] == "pass" for check in checks.values())
-                    performed = all(check["status"] in {"pass", "fail"} for check in checks.values())
+                    outcomes = list(checks.values()) + self._dexhand_checks(answer[-1]["dexhand"])
+                    ready = all(check["status"] == "pass" for check in outcomes)
+                    performed = all(check["status"] in {"pass", "fail"} for check in outcomes)
                     effective = answer[-1]
                     effective.update(functional_checks=checks, soc_observations=self.soc_observations(sn), functional_checks_satisfied=ready,
                                      functional_checks_completed=performed,
-                                     completion_blockers=[check["name"] for check in checks.values() if check["status"] == "incomplete"])
-                    if any(check["status"] == "fail" for check in checks.values()):
+                                     completion_blockers=[check["name"] for check in outcomes if check["status"] == "incomplete"])
+                    if any(check["status"] == "fail" for check in outcomes):
                         effective["status"] = "fail"
                     elif not ready and effective["status"] != "fail":
                         effective["status"] = "incomplete"
@@ -1314,7 +1395,7 @@ class FactoryStore:
 
     def roster(self):
         with self.lock:
-            rows = self.db.execute("SELECT sn FROM segments UNION SELECT sn FROM results UNION SELECT sn FROM attachments UNION SELECT sn FROM board_snapshots UNION SELECT sn FROM calibration_checks UNION SELECT sn FROM light_observations UNION SELECT sn FROM sn_models UNION SELECT sn FROM functional_checks UNION SELECT sn FROM soc_observations UNION SELECT sn FROM estop_pairing_checks ORDER BY sn").fetchall()
+            rows = self.db.execute("SELECT sn FROM segments UNION SELECT sn FROM results UNION SELECT sn FROM attachments UNION SELECT sn FROM board_snapshots UNION SELECT sn FROM calibration_checks UNION SELECT sn FROM light_observations UNION SELECT sn FROM sn_models UNION SELECT sn FROM functional_checks UNION SELECT sn FROM soc_observations UNION SELECT sn FROM estop_pairing_checks UNION SELECT sn FROM dexhand_checks ORDER BY sn").fetchall()
             return [dict(sn=row["sn"], segment_count=len(self.list_segments(row["sn"])), items=[dict(item=result["item"], status=result["status"], completed=result["completed"]) for result in self.results(row["sn"])]) for row in rows]
 
     def metrics(self, segment_id):
@@ -1364,6 +1445,8 @@ class FactoryStore:
             return dict(segment_id=manifest["segment_id"], sn=manifest["sn"], source_kind=manifest["source_kind"], state=manifest["state"], time_basis="robot_observed_at_with_original_source_at", count=count, raw_count=total, points=points, metrics=[{**metric_spec(key), "unit": units.get(key, metric_spec(key)["unit"])} for key in keys], missing_counts=manifest["missing_counts"], started_at=manifest["started_at"], ended_at=manifest["ended_at"])
 
     def export_reports(self, sn, output_dir):
+        if self.free_test:
+            raise ValueError("自由测试只保存本地临时结果")
         sn = _sn(sn)
         output = Path(output_dir).expanduser().resolve()
         output.mkdir(parents=True, exist_ok=True)
@@ -1442,6 +1525,13 @@ class FactoryStore:
                             write_row(["light_observation", sn, item, "", "灯板", "", light["observed_at"], "", "", "operator", "", "", "", "lit" if light["lit"] else "not_lit", "现场人工观察", ""], case_code=LIGHT_CASE_CODE)
                         for confirmation in result["calibration_confirmations"]:
                             write_row(["calibration_confirmation", sn, item, "", "整机标定", "", confirmation["observed_at"], "", "", "operator", "", "", "", "completed" if confirmation["completed"] else "incomplete", "现场人工确认；逐电机结果未知", ""], case_code=CALIBRATION_CASE_CODES[2])
+                        for hand in result.get("dexhand", []):
+                            raw = self.db.execute("SELECT capture FROM dexhand_checks WHERE id=?", (hand["id"],)).fetchone()[0]
+                            source = "simulated" if hand["source_kind"] == "simulated" else "socketcan"
+                            write_row(["dexhand", sn, item, hand["id"], hand["side"], "", hand["ended_at"],
+                                       "", hand["started_at"], source, "", "", "", hand["verdict"], hand["reason"],
+                                       _json({"robot_id": hand["robot_id"], "rule": hand["criterion"], "capture": json.loads(raw)})],
+                                      case_code="SYS-013")
                         for kind, check in result.get("functional_checks", {}).items():
                             head = check["latest"] or {}
                             write_row(["functional_check_state", sn, item, head.get("check_id", ""), kind, "", head.get("observed_at", ""), "", "", "operator", "", "", "", check["status"], check["name"] + "；人工结论，未记录时保持未完成", _json(check)], case_code=FUNCTION_CASE_CODES[kind])
@@ -1551,6 +1641,12 @@ class FactoryStore:
                           {"match": "范围一致", "different": "有差异", "unreadable": "未完成"}.get(motor.get("status"), "未知")]
                 parts.append('<tr>' + ''.join(f'<td>{esc(cell)}</td>' for cell in cells) + '</tr>')
             parts.append('</table></section>')
+        if result.get("dexhand"):
+            parts.append("<h2>SYS-013 灵巧手连接与动作复测记录</h2>")
+            for hand in result["dexhand"]:
+                label = "模拟数据" if hand["source_kind"] == "simulated" else "SocketCAN 实测"
+                parts.append(f'<p>{esc(hand["ended_at"])} · {label} · {esc(hand["bus"])} · '
+                             f'{esc(hand["verdict"])} · {esc(hand["reason"])}</p>')
         if result.get("functional_checks"):
             parts.append('<p>现场判据：远程急停使用独立急停遥控器／无线急停按钮切断电机电源，主控保持供电，核对电机断电、主控持续运行、保持及解除状态。电机反馈中断不等于主控掉电，也不能单独证明电机已断电。热换电允许全程连接网线，要求主控全程不断电、无重启，并核对通信及运行状态。未观测的现象不能据遥测恢复推断为通过。</p>')
             parts.append('<section><h2>整机功能测试：远程急停与热换电</h2><p>24轴与28轴均适用。人员在机器人现场操作并填写实际观察；上位机不触发急停、换电或策略。急停和换电子项不要求持续2小时；站立记录达到2小时，行走、跑步及特技无两小时时长要求。数据中断不能自动证明急停或换电成功，也不推断断电原因。</p><p>第4项有效结果同时考虑整项人工结论和以下两项最新人工结论；任一子项失败时第4项不通过；缺失或未完成时不能标记完成。两个子项均已明确填写通过或失败后，可标记测试已完成，已完成不代表通过。历史原始结论保留。</p><table><tr><th>功能</th><th>最新人工结论</th><th>记录时间</th><th>现场观察 / 备注</th><th>关联片段 / SOC证据</th></tr>')

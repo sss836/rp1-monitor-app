@@ -48,6 +48,7 @@ from .desktop_connection import (
 )
 from .desktop_theme import DIALOG_STYLE, install_light_theme
 from .health_view import build_health
+from .joint_display import indexed_joint_name, reported_joints
 from .models import metric_max_age_ms
 
 _PROBES = set()
@@ -207,9 +208,11 @@ class MonitorWindow(QMainWindow):
         self.station_token_file = None
         self.station_fingerprint = ""
         self.station_connections = {}
+        self.test_robot = None
         self.station_robot_id = None
         self.station_request_generation = 0
         self.catalog = []
+        self.curve_joint_names = ()
         self.buffers = defaultdict(lambda: deque(maxlen=600))
         self.buffer_robot_id = None
         self.buffer_source_kind = None
@@ -412,7 +415,7 @@ class MonitorWindow(QMainWindow):
         self.metric_list.itemChanged.connect(self.redraw)
         curve_layout.addWidget(self.metric_list, 1)
         note = QLabel(
-            "关节编号为ROS数组索引，物理映射待实机核对。\n策略目标不代表最终电机指令。\nSSH首次连接前请通过系统ssh确认主机指纹。"
+            "编号为采集数组索引，从 0 开始。关节名按 RP1 机型和上报名匹配。\n策略目标不代表最终电机指令。\nSSH首次连接前请通过系统ssh确认主机指纹。"
         )
         note.setWordWrap(True)
         note.setObjectName("subtitle")
@@ -913,6 +916,8 @@ class MonitorWindow(QMainWindow):
         self.station_robots.blockSignals(True)
         self.station_robots.clear()
         for robot_id, row in self.station_connections.items():
+            if self.test_robot and robot_id != self.test_robot:
+                continue
             source = row["robot"].get("source_kind")
             note = "模拟数据，非实机" if source == "simulated" else "ROS2，仍待实机验收"
             self.station_robots.addItem(f"{robot_id} · {note}" + (" · 已断开" if not row.get("connected") else ""), robot_id)
@@ -945,7 +950,7 @@ class MonitorWindow(QMainWindow):
         self.connection_mode.setCurrentIndex(0)
         self.begin_preview(relay_url, "relay")
 
-    def restore_station_connection(self, attach=True):
+    def restore_station_connection(self, attach=True, *, preferred=None):
         """Read the background list; refreshing never changes background connections."""
         if self._closing or not self.station_url or not self.station_token_file:
             return
@@ -967,12 +972,14 @@ class MonitorWindow(QMainWindow):
         def complete(state):
             if not current():
                 return
-            self.update_station_connections(state)
+            self.update_station_connections(state, preferred)
             self.connect_button.setEnabled(True)
             if not attach:
                 self.connection_label.setText("后台连接列表已只读刷新；本窗口预览保持不变")
                 return
-            row = self.station_connections.get(self.station_robots.currentData(), state)
+            wanted = self.test_robot or preferred
+            row = (self.station_connections.get(wanted, {}) if wanted else
+                   self.station_connections.get(self.station_robots.currentData(), state))
             if not row.get("connected"):
                 self.connection_label.setText("电脑后台尚未连接，请填写机器人SSH地址与密码")
                 self.ssh_password.setFocus()
@@ -1025,6 +1032,8 @@ class MonitorWindow(QMainWindow):
                     self.station_robots.blockSignals(False)
             if self.station_robot_id == robot_id:
                 self.clear_preview()
+                if self.test_robot:
+                    self.connection_mode.setCurrentIndex(self.connection_mode.findData("ssh_station"))
             self.update_station_connections(state, self.station_robots.currentData())
             self.connection_label.setText(f"后台机器人 {robot_id} 已断开；其它后台连接继续运行")
             if hasattr(self, "recordings_panel"):
@@ -1069,6 +1078,8 @@ class MonitorWindow(QMainWindow):
         generation = self.connection_generation
         self.connect_button.setEnabled(False)
         self.connection_label.setText("正在建立SSH、核对监听身份并接入电脑relay…")
+        if self.test_robot:
+            body["expected_robot_id"] = self.test_robot
         worker = StationConnector(self.station_url, self.station_token_file, body)
         self.probe = worker
 
@@ -1171,6 +1182,9 @@ class MonitorWindow(QMainWindow):
 
         def complete(identity):
             if not current():
+                return
+            if self.test_robot and identity["robot_id"] != self.test_robot:
+                fail(f"本窗口只连接 {self.test_robot}，当前识别到 {identity['robot_id']}。")
                 return
             if self.reader:
                 reader, self.reader = self.reader, None
@@ -1302,6 +1316,13 @@ class MonitorWindow(QMainWindow):
         if factory and hasattr(factory, "mark_disconnected"):
             factory.mark_disconnected()
 
+    def station_host_file(self, row):
+        from .ssh_transport import station_host_file
+
+        directory = Path(self.station_token_file).parent if self.station_token_file else Path("runtime/station")
+        robot_id = (row.get("robot") or {}).get("robot_id") if row.get("scoped_host") else None
+        return station_host_file(directory, robot_id)
+
     def calibration_connection(self):
         """Use only the selected station's existing binding, never the editable SSH field."""
         robot_id = (self.last_frame or {}).get("robot_id")
@@ -1315,9 +1336,10 @@ class MonitorWindow(QMainWindow):
             "connected": row.get("connected") is True,
             "target": row.get("target", ""),
             "ssh_port": row.get("ssh_port", 22),
-            "known_hosts": Path(self.station_token_file).with_name("known_hosts"),
+            "known_hosts": self.station_host_file(row),
             "relay_url": self.active_source_url,
             "generation": self.connection_generation,
+            "collector_port": row.get("collector_port", 8891),
         }
 
     def open_collector_manager(self):
@@ -1326,11 +1348,13 @@ class MonitorWindow(QMainWindow):
         dialog = getattr(self, "collector_dialog", None)
         selected = self.station_robots.currentData() or self.station_robot_id
         row = self.station_connections.get(selected, {})
+        if self.test_robot and not row.get("connected"):
+            self.connection_label.setText(f"请先在此窗口连接并核对 {self.test_robot}，再管理采集端。")
+            return
         context = {
             "target": row.get("target") or self.ssh_target.text().strip(),
             "robot_id": selected if row else "",
-            "known_hosts": (Path(self.station_token_file).with_name("known_hosts")
-                            if self.station_token_file else Path("runtime/station/known_hosts")),
+            "known_hosts": self.station_host_file(row),
         }
         if (dialog is not None and not dialog.isVisible() and not dialog.worker
                 and dialog.target.text().strip() != context["target"]):
@@ -1342,7 +1366,9 @@ class MonitorWindow(QMainWindow):
         dialog.raise_()
         dialog.activateWindow()
 
-    def populate_metrics(self):
+    def populate_metrics(self, *_, preserve=False):
+        checked = {self.metric_list.item(i).data(Qt.ItemDataRole.UserRole) for i in range(self.metric_list.count())
+                   if self.metric_list.item(i).checkState() == Qt.CheckState.Checked} if preserve else None
         self.metric_list.blockSignals(True)
         self.metric_list.clear()
         group = self.group.currentIndex()
@@ -1378,11 +1404,23 @@ class MonitorWindow(QMainWindow):
             )
             if match:
                 candidates.append(entry)
-        for index, entry in enumerate(candidates):
-            item = QListWidgetItem(entry["label"])
+        def sort_key(entry):
+            parts = entry["key"].split(".")
+            return (0, int(parts[1])) if parts[0] == "joint" else (1, 0)
+
+        for index, entry in enumerate(sorted(candidates, key=sort_key)):
+            key = entry["key"]
+            label = entry["label"]
+            if key.startswith("joint."):
+                joint = int(key.split(".")[1])
+                name = self.curve_joint_names[joint] if joint < len(self.curve_joint_names) else "映射待核对"
+                label = f"{name} · 索引 {joint} · {label.partition(' · ')[2] or label}"
+            item = QListWidgetItem(label)
+            item.setToolTip(label)
             item.setData(Qt.ItemDataRole.UserRole, entry["key"])
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            item.setCheckState(Qt.CheckState.Checked if index < 2 else Qt.CheckState.Unchecked)
+            selected = key in checked if checked is not None else index < 2
+            item.setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
             self.metric_list.addItem(item)
         self.metric_list.blockSignals(False)
         self.redraw()
@@ -1395,6 +1433,13 @@ class MonitorWindow(QMainWindow):
             factory.set_frame(frame)
         self.last_received = time.monotonic()
         previous = self.last_frame
+        joint_names = reported_joints(frame)
+        mapping_changed = joint_names != self.curve_joint_names
+        if mapping_changed:
+            for key in list(self.buffers):
+                if key.startswith("joint."):
+                    del self.buffers[key]
+            self.curve_joint_names = joint_names
         if (self.buffer_robot_id, self.buffer_source_kind) != (
             frame["robot_id"], frame["source_kind"]
         ):
@@ -1447,8 +1492,13 @@ class MonitorWindow(QMainWindow):
         )
         if warning:
             upload_state = "已入历史，实时状态待核对"
+        review = upload.get("review_windows", 0)
+        review_label = f" · 待核对 {review}" if review else ""
+        reasons = upload.get("review_reasons", {})
+        self.upload_label.setToolTip("；".join(f"{key} {count} 条" for key, count in reasons.items())
+                                     + "。原始摘要保留在电脑，满一小时后自动分批重试。" if review else (error or ""))
         self.upload_label.setText(
-            f"上位机上传：{upload_state} · 电脑待传 {upload.get('pending_windows', 0)} · 机器人待取 {upload.get('robot_pending_windows', 0)} · 机器人缓存丢弃 {upload.get('robot_discarded_windows', 0)}"
+            f"上位机上传：{upload_state} · 电脑待传 {upload.get('pending_windows', 0)}{review_label} · 机器人待取 {upload.get('robot_pending_windows', 0)} · 机器人缓存丢弃 {upload.get('robot_discarded_windows', 0)}"
             if upload.get("stage") == "upper_computer"
             else f"机器人待上位机接收：{upload.get('pending_windows', 0)} 窗口；不直连中央"
         )
@@ -1456,7 +1506,7 @@ class MonitorWindow(QMainWindow):
             "color:#ae283a;"
             if error
             else "color:#7d5206;"
-            if warning
+            if warning or review
             else "color:#176948;"
             if upload.get("last_success_at")
             else "color:#576c88;"
@@ -1474,16 +1524,18 @@ class MonitorWindow(QMainWindow):
                 and 0 <= age <= metric_max_age_ms(key)
             )
             self.buffers[key].append((timestamp, value if valid else np.nan))
-        if [item["key"] for item in frame["catalog"]] != [item["key"] for item in self.catalog]:
+        if mapping_changed or frame["catalog"] != self.catalog:
+            preserve = self.metric_list.count() > 0
             self.catalog = frame["catalog"]
-            self.populate_metrics()
+            self.populate_metrics(preserve=preserve)
         joints = sorted(
             {int(key.split(".")[1]) for key in frame["values"] if key.startswith("joint.")}
         )
         self.table.setRowCount(len(joints))
         for row, joint in enumerate(joints):
             names = frame.get("joint_names", [])
-            label = f"{joint} · {names[joint]}" if joint < len(names) else str(joint)
+            label = indexed_joint_name(joint, joint_names[joint] if joint < len(joint_names) else None,
+                                       names[joint] if joint < len(names) else None)
             cells = [label] + [
                 "—"
                 if frame["values"].get(f"joint.{joint}.{quantity}") is None
@@ -1535,9 +1587,9 @@ class MonitorWindow(QMainWindow):
         if len(selected) > 12:
             selected[-1].setCheckState(Qt.CheckState.Unchecked)
             return
-        keys = {item.data(Qt.ItemDataRole.UserRole) for item in selected}
+        labels = {item.data(Qt.ItemDataRole.UserRole): item.text() for item in selected}
         for key in list(self.curves):
-            if key not in keys:
+            if key not in labels or self.curves[key].name() != labels[key]:
                 self.plot.removeItem(self.curves.pop(key))
         colors = ["#2b59e8", "#ac5a00", "#168064", "#9b3bb8", "#c33655", "#087f8c"]
         for index, item in enumerate(selected):

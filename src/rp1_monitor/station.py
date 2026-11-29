@@ -5,6 +5,7 @@ import hmac
 import json
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -27,7 +28,7 @@ from .backend import BackendSettings, create_app
 from .cli import private_write
 from .models import DeviceRegistration, PreviewFrame, RobotId
 from .relay import RelaySettings, create_relay_app, read_json
-from .ssh_transport import HostKeyRequired, SshTunnel, parse_ssh_target
+from .ssh_transport import HostKeyRequired, SshTunnel, check_host_key, fingerprint, parse_ssh_target, station_host_file
 from .storage import robots, token_digest
 
 DEFAULT_PORT = 18980
@@ -62,6 +63,7 @@ class ConnectRequest(BaseModel):
     password: SecretStr = Field(min_length=1, max_length=4096)
     ssh_port: int = Field(default=22, ge=1, le=65535)
     collector_port: int = Field(default=8891, ge=1, le=65535)
+    expected_robot_id: RobotId | None = None
     confirmed_fingerprint: str = Field(default="", max_length=128)
 
 
@@ -104,6 +106,7 @@ class StationConnection:
     relay_thread: object = None
     relay_url: str = ""
     deploy_lock: object = field(default_factory=threading.Lock)
+    scoped_host: bool = False
 
 
 class StationManager:
@@ -153,8 +156,10 @@ class StationManager:
     def _projection(self, connection):
         connected = bool(connection and connection.tunnel and connection.tunnel.transport.is_active())
         return {"connected": connected, "robot": dict(connection.identity) if connection else None,
+                "scoped_host": bool(connection and connection.scoped_host),
                 "target": connection.target if connection else "",
                 "ssh_port": connection.collector[1] if connection else None,
+                "collector_port": connection.collector[2] if connection else None,
                 "relay_url": connection.relay_url if connection else "",
                 "central_url": self.central_url, "mode": "local_station", "robot_modified": False}
 
@@ -170,12 +175,22 @@ class StationManager:
         if not self.lock.acquire(blocking=False):
             raise ValueError("已有连接任务，请等待完成后再操作")
         candidate = connection = None
+        pending_trust = None
         try:
             with self.state_lock:
-                if any(item.collector == collector for item in self.connections.values()):
-                    raise ValueError("该采集端已有连接，请先断开对应机器人，避免两个接收器争用摘要")
+                for item in self.connections.values():
+                    if item.collector == collector:
+                        raise ValueError(f"该采集端已有连接（{item.identity['robot_id']}）。请在原窗口的设备设置断开该后台连接，再换网线。机器人上的行走记录继续。")
+            trusted = station_host_file(self.directory, query.expected_robot_id)
+            key_file = trusted
+            if query.expected_robot_id:
+                # Publish a newly accepted host key only after the collector confirms its identity.
+                pending_trust = tempfile.TemporaryDirectory(dir=self.directory)
+                key_file = Path(pending_trust.name) / "known_hosts"
+                if trusted.exists():
+                    shutil.copyfile(trusted, key_file)
             candidate = self.tunnel_factory(
-                query.target, query.password.get_secret_value(), self.directory / "known_hosts",
+                query.target, query.password.get_secret_value(), key_file,
                 ssh_port=query.ssh_port, collector_port=query.collector_port,
                 confirmed_fingerprint=query.confirmed_fingerprint,
             )
@@ -188,6 +203,25 @@ class StationManager:
                         raise ValueError("目标端口不是本项目机器人采集端")
             except (httpx.HTTPError, ValueError, KeyError):
                 raise ValueError("SSH已连接，但未读到正确采集端；请确认机器人监听程序已开启及8891端口") from None
+            if query.expected_robot_id and identity["robot_id"] != query.expected_robot_id:
+                raise ValueError(f"网线接到 {identity['robot_id']}，本窗口指定 {query.expected_robot_id}；请核对机器人。")
+            if not pending_trust and key_file.exists():
+                # Preserve the first robot's verified address key when its window later becomes bound.
+                import paramiko
+
+                robot_file = station_host_file(self.directory, identity["robot_id"])
+                keys = paramiko.HostKeys(str(robot_file)) if robot_file.exists() else paramiko.HostKeys()
+                address = host if query.ssh_port == 22 else f"[{host}]:{query.ssh_port}"
+                key = candidate.transport.get_remote_server_key()
+                if check_host_key(keys, address, key, fingerprint(key)):
+                    with tempfile.TemporaryDirectory(dir=self.directory) as temp:
+                        new_file = Path(temp) / "known_hosts"
+                        keys.save(str(new_file))
+                        new_file.chmod(0o600)
+                        new_file.replace(robot_file)
+            if pending_trust and key_file.exists():
+                key_file.chmod(0o600)
+                key_file.replace(trusted)
             with self.state_lock:
                 if identity["robot_id"] in self.connections:
                     raise ValueError("该机器人已有连接，请先断开原连接，避免两个接收器争用摘要")
@@ -228,7 +262,8 @@ class StationManager:
                     os.fsync(stream.fileno())
                 Path(stream.name).replace(self.directory / "devices.json")
             self.store.configure([device], authoritative=False)
-            connection = StationConnection(candidate, identity, query.target.strip(), collector)
+            connection = StationConnection(candidate, identity, query.target.strip(), collector,
+                                           scoped_host=bool(query.expected_robot_id))
             candidate = None
             try:
                 self._start_relay(connection, device)
@@ -248,6 +283,8 @@ class StationManager:
         finally:
             if candidate:
                 candidate.close()
+            if pending_trust:
+                pending_trust.cleanup()
             self.lock.release()
 
     def _start_relay(self, connection, device):

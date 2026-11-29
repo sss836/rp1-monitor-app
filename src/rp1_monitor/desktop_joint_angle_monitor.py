@@ -20,8 +20,43 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .joint_angle_monitor import ANKLE_SKEW_NS
+from .joint_display import joint_profile, limit_text
 from .desktop_postzero import _binding, _label
 from .postzero_transport import PostzeroCaptureError
+
+
+def _ankle_feedback(frame, mapping, elapsed, freshness):
+    """Describe the two independently measured shafts used by each ankle."""
+    readings, count = {}, 0
+    angles, stamps = frame.get("raw_angles_deg"), frame.get("raw_rx_monotonic_ns")
+    if angles is None or stamps is None:
+        return readings, count
+    for pair in mapping["closed_chain_pairs"]:
+        parts, received = [], []
+        for i in pair["motor_indices"]:
+            motor = mapping["motors"][i]
+            stamp = stamps[i]
+            value = "无有效回包"
+            if stamp is not None and angles[i] is not None:
+                age = (frame["frame_monotonic_ns"] - stamp) / 1e9 + elapsed
+                if age <= freshness:
+                    value = f"{angles[i]:+.2f}°"
+                    received.append(stamp)
+                    count += 1
+                else:
+                    value = "过期"
+            parts.append(f"{motor['interface']}/{motor['motor_id']} {value}")
+        if len(received) < 2:
+            reason = "反馈不全或过期"
+            age_text = "—"
+        else:
+            skew = max(received) - min(received)
+            reason = f"回包相差 {skew / 1e6:.0f} ms" if skew > ANKLE_SKEW_NS else "关节角未解出"
+            age_text = f"{(frame['frame_monotonic_ns'] - min(received)) / 1e9 + elapsed:.1f}"
+        for row in (pair["pitch_index"], pair["roll_index"]):
+            readings[row] = ("  ·  ".join(parts), reason, age_text)
+    return readings, count
 
 
 class JointAngleWorker(QThread):
@@ -74,7 +109,7 @@ class JointAngleMonitor(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
         layout.addWidget(_label(
-            "连续读取编码器位置，按机器人当前配置换算关节角度。"
+            "实时读取电机输出轴角，按配置计入软件零偏和方向；踝部用两台电机换算。限位为关节 URDF 设计值。"
             "请保持电机供电，退出运控、标零及其他电机工具。"
         ))
         form = QFormLayout()
@@ -105,15 +140,18 @@ class JointAngleMonitor(QWidget):
         self.status = _label()
         layout.addWidget(self.status)
 
-        self.table = QTableWidget(0, 3)
+        self.table = QTableWidget(0, 5)
         self.table.setAccessibleName("编码器关节角度和反馈年龄")
-        self.table.setHorizontalHeaderLabels(["关节名称", "当前角度 / °", "反馈年龄 / s"])
+        self.table.setHorizontalHeaderLabels(["关节名称", "换算关节角 / °", "机械设计限位（URDF）/ °", "反馈年龄 / s",
+                                              "踝部两台电机原始轴角（未加零偏）"])
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setMinimumHeight(300)
         layout.addWidget(self.table, 1)
 
@@ -200,14 +238,15 @@ class JointAngleMonitor(QWidget):
             self.table.setRowCount(len(names))
             for index, name in enumerate(names):
                 self.table.setItem(index, 0, QTableWidgetItem(name))
-                for column, value in ((1, "未知"), (2, "—")):
+                self.table.setItem(index, 2, QTableWidgetItem(limit_text(len(names), name)))
+                for column, value in ((1, "未知"), (3, "—"), (4, "—")):
                     item = QTableWidgetItem(value)
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                     self.table.setItem(index, column, item)
             self._status = "配置已核对，正在等待首轮反馈…"
         elif kind == "frame":
             self._frame = event
-            self._received_at = time.monotonic()
+            self._received_at = event["pc_received_monotonic_ns"] / 1e9 if "pc_received_monotonic_ns" in event else time.monotonic()
         elif kind == "error":
             self.stop_capture(event.get("message") or "编码器角度读取未完成。")
         elif kind == "complete":
@@ -220,6 +259,8 @@ class JointAngleMonitor(QWidget):
         # An early sample must remain readable until the following normal sweep.
         freshness = self.frame_freshness(sweep)
         frame_time = self._frame["frame_monotonic_ns"]
+        mapping, _ = joint_profile(self.table.rowCount())
+        ankles, shaft_count = _ankle_feedback(self._frame, mapping, elapsed, freshness)
         fresh = 0
         for index, (angle, stamp) in enumerate(zip(self._frame["positions_deg"], self._frame["rx_monotonic_ns"])):
             age = max(0, frame_time - stamp) / 1e9 + elapsed if stamp is not None else None
@@ -227,14 +268,17 @@ class JointAngleMonitor(QWidget):
             fresh += available
             value = f"{angle:+.2f}" if available else "未知"
             age_text = f"{age:.1f}" if available else "过期" if age is not None and angle is not None else "缺失"
-            for column, text in ((1, value), (2, age_text)):
+            shaft_text = "—"
+            if index in ankles:
+                shaft_text, reason, pair_age = ankles[index]
+                if not available:
+                    value, age_text = reason, pair_age
+            for column, text in ((1, value), (3, age_text), (4, shaft_text)):
                 item = self.table.item(index, column)
                 if item is not None and item.text() != text:
                     item.setText(text)
-        self.status.setText(
-            f"有效角度 {fresh}/{self.table.rowCount()} · 最近一轮 {sweep:.1f} 秒"
-            if fresh else "暂未收到新鲜角度反馈，读数为未知。"
-        )
+        self.status.setText(f"有效关节角 {fresh}/{self.table.rowCount()} · "
+                            f"踝部电机有效反馈 {shaft_count}/4 · 最近一轮 {sweep:.1f} 秒")
 
     @staticmethod
     def frame_freshness(sweep):
@@ -251,7 +295,8 @@ class JointAngleMonitor(QWidget):
         self._status = reason
         for index in range(self.table.rowCount()):
             self.table.item(index, 1).setText("未知")
-            self.table.item(index, 2).setText("—")
+            self.table.item(index, 3).setText("—")
+            self.table.item(index, 4).setText("—")
         self.refresh()
 
     def capture_finished(self):

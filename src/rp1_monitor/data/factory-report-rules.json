@@ -594,7 +594,7 @@
       "ended_at": "",
       "operator": "",
       "actual_result": "",
-      "criterion": "逐项覆盖对应24/28轴：腰roll人员确认插销后零位±2°连续≥5秒，左右髋pitch零位±2°连续≥5秒；其他所选限位在参考±3°内，新鲜不重复反馈满足本次稳定时间（默认1秒）、跨度≤0.2°且本轮未越过外侧3°边界。记录本次参考及参数；跳过、中断不算合格。",
+      "criterion": "标零位复查按机型记录。对侧行程（限位）为选测；未测、跳过单独记录。选择限位检查时，按本次记录的参考、容差和稳定时间核对，保留实测异常。",
       "criterion_source": "docs/CALIBRATION_CHECK.md；2026-11-04快照",
       "verdict": "未测试",
       "evidence": "",
@@ -753,6 +753,28 @@
       "verdict": "未测试",
       "evidence": "",
       "notes": "模板未预设机型，不能全局填不适用；读取数据结束记录，不停止策略。"
+    },
+    {
+      "record_id": "",
+      "station_id": "",
+      "sample_id": "",
+      "model": "",
+      "source_kind": "",
+      "suite": "SYS",
+      "category": "功能",
+      "level": "项目",
+      "case_code": "SYS-013",
+      "source_id": "dexhand_wave",
+      "test_name": "灵巧手连接与动作",
+      "started_at": "",
+      "ended_at": "",
+      "operator": "",
+      "actual_result": "",
+      "criterion": "28轴双手分别取得有效六轴反馈、实测完成一轮默认空载动作、六轴无故障、退出后六轴失能。两侧均通过后整项通过。",
+      "criterion_source": "RP1 灵巧手连接与动作测试 SOP；SDK 默认十秒动作",
+      "verdict": "未测试",
+      "evidence": "",
+      "notes": ""
     }
   ]
 }

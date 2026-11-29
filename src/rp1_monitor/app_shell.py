@@ -194,7 +194,7 @@ class RobotOverview(QWidget):
 class AppMonitorWindow(MonitorWindow):
     """Reuse collection, SSH, freshness and rendering; replace presentation only."""
 
-    def __init__(self, url, motor_map_config=None, thermal_policy=None, factory_directory=None):
+    def __init__(self, url, motor_map_config=None, thermal_policy=None, factory_directory=None, *, free_test=False):
         from .central_policy import CentralPolicy
 
         self.motor_map_config = motor_map_config or MotorMapConfig()
@@ -338,6 +338,7 @@ class AppMonitorWindow(MonitorWindow):
             lambda: self.active_source_url or self.url.text(), factory_directory,
             lambda: {**self.calibration_connection(), "station_url": self.station_url,
                      "station_token_file": self.station_token_file},
+            free_test=free_test,
         )
         self.pages.addWidget(self.factory_panel)
         from .desktop_motor_maintenance import MotorMaintenancePanel

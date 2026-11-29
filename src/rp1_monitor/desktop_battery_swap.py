@@ -47,7 +47,6 @@ class BatterySwapDialog(QDialog):
         self.last_uptime = None
         self.pending_stage = None
         self.stage_readings = {}
-        self.backup_active = False
         self.watching = False
         self.interrupted = False
         self.reboot_observed = False
@@ -76,11 +75,11 @@ class BatterySwapDialog(QDialog):
         self.notice = _label("等待实时SOC。截图与数值按当前SN追加保存，关闭窗口仍保留已保存证据。")
         self.notice.setAccessibleName("SOC监听状态")
         layout.addWidget(self.notice)
-        layout.addWidget(_label("第一块和第二块主电池：标记后等待新SOC，显示读数时点击保存。小电池：点击一次记录阶段，无SOC。"))
+        layout.addWidget(_label("换电前标记第一块电池，换电后标记第二块电池。按钮显示新SOC后，点击保存。"))
         stages = QHBoxLayout()
         self.stage_buttons = {}
-        for stage, label in BATTERY_SWAP_STAGES.items():
-            button = QPushButton(f"标记{label}" if stage != "backup" else "标记小电池（无SOC）")
+        for stage in ("first", "second"):
+            button = QPushButton(f"标记{BATTERY_SWAP_STAGES[stage]}")
             button.setEnabled(False)
             button.clicked.connect(lambda _checked=False, key=stage: self.mark_stage(key))
             stages.addWidget(button)
@@ -167,17 +166,17 @@ class BatterySwapDialog(QDialog):
         now = time.monotonic()
         self.received_monotonic = now if received_monotonic is None else received_monotonic
         self.received_at = (datetime.now(timezone.utc) - timedelta(seconds=max(0, now - self.received_monotonic))).isoformat()
-        sample = self.current_sample(backup=self.backup_active)
+        sample = self.current_sample()
         if sample is None:
             self.show_unknown("SOC缺失、数值无效或已过期；等待新鲜数据。")
             return
         self.show_sample(sample)
-        if self.watching and not self.backup_active:
+        if self.watching:
             self.capture(sample)
             if self.pending_stage:
                 self.update_stage_buttons()
 
-    def current_sample(self, *, backup=False):
+    def current_sample(self):
         if self.frame is None or self.received_monotonic is None:
             return None
         elapsed = time.monotonic() - self.received_monotonic
@@ -197,36 +196,30 @@ class BatterySwapDialog(QDialog):
             self.reboot_observed = True
         if uptime is not None:
             self.last_uptime = uptime
-        soc = None if backup else current("battery.soc")
-        if not backup and (soc is None or not 0 <= soc <= 100):
+        soc = current("battery.soc")
+        if soc is None or not 0 <= soc <= 100:
             return None
         continuity = ("观察到主控开机时长回退，存在重启证据" if self.reboot_observed else
                       "曾断流或采集流切换，连续供电未证实" if self.interrupted else
                       "当前预览持续接收；不代表已证明全程不断电")
-        sample = dict(session_id=self.session_id, robot_id=self.frame["robot_id"], source_kind=self.frame["source_kind"],
+        return dict(session_id=self.session_id, robot_id=self.frame["robot_id"], source_kind=self.frame["source_kind"],
                     event="baseline" if self.last_sample is None else "change", sampled_at=self.frame["sampled_at"],
                     received_at=self.received_at, soc=soc,
-                    previous_soc=self.last_sample["soc"] if not backup and self.last_sample else None,
-                    voltage=None if backup else current("battery.voltage"),
-                    current=None if backup else current("battery.current"), uptime_seconds=uptime,
-                    soc_age_ms=None if backup else ages["battery.soc"] + elapsed * 1000, continuity=continuity)
-        return {**sample, "stage": "backup"} if backup else sample
+                    previous_soc=self.last_sample["soc"] if self.last_sample else None,
+                    voltage=current("battery.voltage"), current=current("battery.current"), uptime_seconds=uptime,
+                    soc_age_ms=ages["battery.soc"] + elapsed * 1000, continuity=continuity)
 
     def show_sample(self, sample):
         source = "SIMULATED · 模拟数据 · 非实机" if sample["source_kind"] == "simulated" else "ROS2观测数据"
         self.identity_label.setText(f"SN：{self.sn}\n机器人：{sample['robot_id']} · {source}")
         before = sample["previous_soc"]
         soc = sample["soc"]
-        if soc is None:
-            self.soc_label.setText("SOC：无（小电池阶段）")
-        else:
-            self.soc_label.setText(f"主电池SOC：{before:g}% → {soc:g}%" if before is not None else f"主电池SOC：{soc:g}%")
+        self.soc_label.setText(f"主电池SOC：{before:g}% → {soc:g}%" if before is not None else f"主电池SOC：{soc:g}%")
         def show(value, unit):
             return "—" if value is None else f"{value:g}{unit}"
         self.values_label.setText(f"电压：{show(sample['voltage'], 'V')}　电流：{show(sample['current'], 'A')}\n主控开机时长：{show(sample['uptime_seconds'], 's')}")
-        timestamp = f"采集时间：{sample['sampled_at']}\n电脑接收时间：{sample['received_at']}"
-        if soc is not None:
-            timestamp += f"\nSOC观测年龄：{sample['soc_age_ms']:.0f}ms"
+        timestamp = (f"采集时间：{sample['sampled_at']}\n电脑接收时间：{sample['received_at']}"
+                     f"\nSOC观测年龄：{sample['soc_age_ms']:.0f}ms")
         self.time_label.setText(timestamp)
         self.continuity_label.setText(sample["continuity"])
         stage = sample.get("stage")
@@ -234,7 +227,7 @@ class BatterySwapDialog(QDialog):
         self.stage_label.setVisible(stage is not None)
 
     def show_unknown(self, message):
-        self.soc_label.setText("SOC：无（小电池阶段）" if self.backup_active else "SOC：—（当前不可用）")
+        self.soc_label.setText("SOC：—（当前不可用）")
         self.values_label.setText("电压：—　电流：—　主控开机时长：—")
         self.continuity_label.setText("数据连续性未知；已有截图保留")
         self.stage_label.hide()
@@ -251,11 +244,13 @@ class BatterySwapDialog(QDialog):
     def check_stale(self):
         if not self.watching:
             return
-        if self.current_sample(backup=True) is None:
+        if self.frame is None or self.received_monotonic is None or time.monotonic() - self.received_monotonic > 2:
             self.interrupted = True
             self.show_unknown("未收到新鲜主控预览，连续性未知。")
-        elif not self.backup_active and self.current_sample() is None:
+        elif self.current_sample() is None:
             self.show_unknown("未收到新鲜SOC，暂不截图；等待恢复。")
+        elif self.pending_stage:
+            self.update_stage_buttons()
 
     def start(self):
         if self.observation_ids or self.watching or self.target_error:
@@ -281,17 +276,14 @@ class BatterySwapDialog(QDialog):
         for stage, button in self.stage_buttons.items():
             label = BATTERY_SWAP_STAGES[stage]
             pending = self.pending_stage and self.pending_stage[0] == stage
-            if stage == "backup":
-                caption = "小电池已标记（无SOC）" if stage in self.stage_readings else "标记小电池（无SOC）"
-            elif stage in self.stage_readings:
+            if stage in self.stage_readings:
                 caption = f"{label} {self.stage_readings[stage]:g}%"
             elif pending:
                 caption = f"保存{label} {candidate['soc']:g}%" if candidate else f"{label}等待读数"
             else:
                 caption = f"标记{label}"
             button.setText(caption)
-            button.setEnabled(self.watching and stage not in self.stage_readings
-                              and not (self.backup_active and stage == "first") and (not pending or candidate is not None))
+            button.setEnabled(self.watching and stage not in self.stage_readings and (not pending or candidate is not None))
 
     def stage_candidate(self):
         if self.watching and self.pending_stage:
@@ -304,30 +296,13 @@ class BatterySwapDialog(QDialog):
         return None
 
     def mark_stage(self, stage):
-        if not self.watching or stage in self.stage_readings or (self.backup_active and stage == "first"):
-            return
-        if stage == "backup":
-            sample = self.current_sample(backup=True)
-            if sample is None:
-                if self.bound_robot_id is None:
-                    self.notice.setText("等待已核对的机器人连接后，再标记小电池阶段。")
-                    return
-                now = datetime.now(timezone.utc).isoformat()
-                self.interrupted = True
-                sample = dict(session_id=self.session_id, robot_id=self.bound_robot_id, source_kind=self.source_kind,
-                              sampled_at=now, received_at=now, event="stage", soc=None, previous_soc=None,
-                              voltage=None, current=None, uptime_seconds=None, soc_age_ms=None,
-                              continuity="人工标记小电池阶段；当前主控预览不可用，连续性未知")
-            self.backup_active = True
-            self.capture(sample, stage=stage)
+        if not self.watching or stage not in self.stage_buttons or stage in self.stage_readings:
             return
         if self.pending_stage and self.pending_stage[0] == stage:
             sample = self.stage_candidate()
             if sample is not None:
                 self.capture(sample, stage=stage)
             return
-        if stage == "second":
-            self.backup_active = False
         self.pending_stage = (stage, time.monotonic(), self.last_stamp)
         self.update_stage_buttons()
         self.notice.setText(f"{BATTERY_SWAP_STAGES[stage]}：等待标记后的SOC读数。")
@@ -364,22 +339,20 @@ class BatterySwapDialog(QDialog):
             self.finish_button.setEnabled(True)
             return
         self.observation_ids.append(row["observation_id"])
-        if sample["soc"] is not None:
-            self.last_sample = sample
+        self.last_sample = sample
         self.finish_button.setEnabled(True)
         if stage:
             self.stage_readings[stage] = sample["soc"]
             self.pending_stage = None
             self.update_stage_buttons()
-            self.notice.setText("已记录小电池阶段（无SOC）。" if stage == "backup" else
-                                f"已保存{BATTERY_SWAP_STAGES[stage]}的SOC读数 {sample['soc']:g}%。")
+            self.notice.setText(f"已保存{BATTERY_SWAP_STAGES[stage]}的SOC读数 {sample['soc']:g}%。")
         elif self.pending_stage is None:
             self.notice.setText(f"监听中 · 已保存{len(self.observation_ids)}张截图；起始SOC及每次变化均已关联SN：{self.sn}。")
 
     def finish(self):
         if self.target_error:
             return
-        sample = None if self.backup_active else self.current_sample()
+        sample = self.current_sample()
         if sample is not None and self.observation_ids and not self.error:
             self.capture(sample, final=True)
         self.watching = False

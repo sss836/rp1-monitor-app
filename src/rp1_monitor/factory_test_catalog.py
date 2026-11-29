@@ -63,6 +63,8 @@ def test_catalog(dof=24):
                     (3, CALIBRATION_CASE_CODES[3], "标定检查", "calibration_check")))
     rows.extend(dict(code=FUNCTION_CASE_CODES[key], category="FUNC", name=name, source_id=key,
                      item=4, applicable=True) for key, name in (("remote_estop", "远程急停"), ("battery_hot_swap", "热换电")))
+    rows.append(dict(code="SYS-013", category="FUNC", name="灵巧手连接与动作", source_id="dexhand_wave",
+                     item=4, applicable=dof == 28))
     rows.extend(dict(code=MOTION_CASE_CODES[key], category="MOTION", name=name, source_id=source,
                      item=5 if key == "stunt" else 4, applicable=not (key == "stunt" and dof == 28))
                 for key, name, source in (("standing", "站立", "standing"),

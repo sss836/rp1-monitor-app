@@ -77,11 +77,6 @@ class PassiveControl(reader.SessionControl):
         super().__init__(stdin, started_ns)
         self.deadline = started_ns + SESSION_LIMIT_NS
 
-    def check(self):
-        if time.monotonic_ns() >= self.deadline:
-            raise ValueError("被动角度观测已达到10秒会话上限")
-        super().check()
-
 
 def collect_round(connections, motors, control, previous_rx):
     for connection in connections.values():
@@ -136,13 +131,15 @@ def collect_round(connections, motors, control, previous_rx):
     return window_mono, result
 
 
-def run_session(dof, session_id, *, stdin=None, output=None):
+def run_session(dof, session_id, *, stdin=None, output=None, live=False):
     session_id = str(UUID(str(session_id)))
     stdin, output = stdin or sys.stdin, output or sys.stdout
     started_ns, connections = time.monotonic_ns(), {}
     cancelled, failed = False, False
     try:
         control = PassiveControl(stdin, started_ns)
+        if live:
+            control.deadline = started_ns + reader.LIVE_LIMIT_NS
         control.check()
         affinity = reader.restrict_affinity()
         motors, digest = reader.load_configuration(dof)
@@ -161,14 +158,18 @@ def run_session(dof, session_id, *, stdin=None, output=None):
             position_scale_rad=POSITION_SCALE_RAD, position_scale_verified=False,
         ))
         previous_rx = {}
-        for round_number in range(1, 4):
+        for round_number in (reader.count(1) if live else range(1, 4)):
+            if live and reader.load_configuration(dof) != (motors, digest):
+                raise ValueError("读取期间电机配置已改变")
             window_start, samples = collect_round(connections, motors, control, previous_rx)
             for motor, sample in zip(motors, samples):
+                if live:
+                    sample["emitted_monotonic_ns"] = time.monotonic_ns()
                 reader.emit(output, dict(
                     type="sample", session_id=session_id, index=motor["index"], round=round_number,
                     query_sent_monotonic_ns=window_start, **sample,
                 ))
-            if round_number < 3:
+            if live or round_number < 3:
                 control.pause(1)
     except reader.Cancelled:
         cancelled = True
@@ -192,8 +193,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Listen to existing LRO Type1 feedback only")
     parser.add_argument("--dof", type=int, choices=(24, 28), required=True)
     parser.add_argument("--sid", "--session-id", dest="session_id", type=UUID, required=True)
+    parser.add_argument("--live", action="store_true")
     args = parser.parse_args(argv)
-    return run_session(args.dof, args.session_id)
+    return run_session(args.dof, args.session_id, live=args.live)
 
 
 if __name__ == "__main__":
