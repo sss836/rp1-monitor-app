@@ -800,6 +800,8 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                        evidence=_reference(store, "estop_pairing_checks", head["check_id"]), _inputs=[head])
         for kind, key in (("standing", "SYS-009"), ("walking", "SYS-010/walking"),
                           ("running", "SYS-010/running"), ("stunt", "SYS-011")):
+            if kind == "stunt" and dof == 28:
+                continue
             selected = [segment for segment in segments if segment["test_type"] == kind]
             _motion_row(store, by_key[key], selected, summaries, conclusions.get(5 if kind == "stunt" else 4), stunt=kind == "stunt")
         walking, running, parent = by_key["SYS-010/walking"], by_key["SYS-010/running"], by_key["SYS-010"]
@@ -815,8 +817,12 @@ def report_rows(store, sn, *, include_robot_inputs=False):
         edits = {entry["row_key"]: entry for entry in store.db.execute("SELECT row_key,source_token,fields FROM report_edits WHERE sn=?", (sn,))}
         from .robot_result_sync import project_row, source_clocks
 
-        cached = {entry[0]: json.loads(entry[1]) for entry in store.db.execute(
-            "SELECT row_key,payload FROM robot_result_cache WHERE sn=?", (sn,))}
+        cached = {}
+        for entry in store.db.execute("SELECT row_key,payload FROM robot_result_cache WHERE sn=?", (sn,)):
+            remote = json.loads(entry["payload"])
+            if remote["row"].get("model_dof") != dof or (dof == 28 and entry["row_key"].split("/")[0] == "SYS-011"):
+                continue
+            cached[entry["row_key"]] = remote
         clocks = source_clocks(store, sn) if cached or include_robot_inputs else None
         pending_transaction = store.db.in_transaction
         for row in rows:
@@ -960,8 +966,20 @@ def _csv_text(value):
 
 
 def _csv_rows(store, sn):
+    from .factory_test_catalog import MOTION_CASE_CODES
+
+    store.report_identity(sn)
+
     rows = report_rows(store, sn)
     for row in rows:
+        if row["case_code"] in MOTION_CASE_CODES.values() and len(row["actual_result"]) > 65536:
+            # The wire cell is bounded. Keep manual text, including edits made
+            # to automatic descriptions, and move repeated generated lines only.
+            original = store.db.execute("""SELECT json_extract(snapshot,'$.actual_result')
+                FROM report_source_history WHERE sn=? AND record_id=? AND row_key=?""",
+                (sn, row["record_id"], row["row_key"])).fetchone()
+            if original and original[0] == row["actual_result"] and not row.get("robot_summary"):
+                row["actual_result"] = trace.compact_motion_text(row["actual_result"])
         if row.get("robot_subitem_summary"):
             row["actual_result"] += row["robot_subitem_summary"]
         if row.get("robot_summary"):

@@ -1,178 +1,40 @@
 @page {
-  size: A4;
-  margin: 15mm 13mm 16mm;
-  @top-right {
-    content: string(sample-id);
-    color: #55707b;
-    font: 7pt "Noto Sans CJK SC", sans-serif;
-  }
-  @bottom-center {
-    content: "RP1　整机测试报告　·　" counter(page) " / " counter(pages);
-    color: #55707b;
-    font: 7pt "Noto Sans CJK SC", sans-serif;
-  }
+  size: A4 portrait;
+  margin: 16mm 14mm 17mm;
+  @top-right { content: string(sample-id); font: 8pt "Noto Sans CJK SC",sans-serif; }
+  @bottom-center { content: "RP1　整机出厂测试报告　 ·　" counter(page) " / " counter(pages);
+                   font: 8pt "Noto Sans CJK SC",sans-serif; }
 }
-
-@page swap {
-  size: A4 landscape;
-}
-
+* { box-sizing: border-box; }
+body { font: 11pt/1.5 "Noto Sans CJK SC",sans-serif; color: black; background: white;
+       margin: 20px auto; padding: 0 18px; max-width: 930px; }
+h1 { font-size: 23pt; line-height: 1.3; margin: 0 0 4mm; }
+h2 { margin: 0 0 3mm; padding-bottom: 1.3mm; border-bottom: 1.3pt solid; font-size: 15pt; }
+h3 { font-size: 11pt; margin: 4mm 0 1mm; } h4 { margin: 3mm 0 1mm; }
+h1,h2,h3,h4 { break-after: avoid; }
+p { margin: 1mm 0 3mm; overflow-wrap: anywhere; }
+.alert { font-weight: bold; }
+.conclusion { border: 1pt solid; padding: 3mm; margin: 4mm 0 7mm; }
+table { border-collapse: collapse; width: 100%; table-layout: fixed; margin: 1mm 0 4mm; }
+th,td { border: .65pt solid black; text-align: left; vertical-align: top; padding: 2mm;
+        font-size: 9pt; line-height: 1.48; white-space: pre-line; overflow-wrap: anywhere; }
+th { font-weight: bold; } thead { display: table-header-group; }
+.overview th:nth-child(1) { width: 12%; } .overview th:nth-child(2) { width: 21%; }
+.overview th:nth-child(3) { width: 40%; } .self-check th:first-child { width: 17%; }
+.self-check th:nth-child(4) { width: 29%; } .project-details th:first-child { width: 20%; }
+.project-details th:nth-child(2) { width: 42%; }
+.stats th:first-child { width: 28%; } .stats td,.stats th { font-size: 8pt; padding: 1.3mm; }
+.battery td,.battery th { font-size: 8pt; padding: 1mm; }
+.pair { display: table; table-layout: fixed; width: 100%; border-spacing: 2mm; break-inside: avoid; }
+.chart { display: table-cell; width: 50%; vertical-align: top; font-size: 9pt; }
+.chart svg { display: block; width: 100%; } svg text { font: 10px sans-serif; }
+section { margin-top: 12mm; } .sample-id { string-set: sample-id content(); }
+.simulated .sample-id { string-set: sample-id content() "　/　模拟数据"; }
 @media print {
-  .sample-id {
-    string-set: sample-id content();
-  }
-
-  .simulated .sample-id {
-    string-set: sample-id content() "　/　模拟数据";
-  }
-
-  * {
-    box-sizing: border-box;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
-  }
-
-  body {
-    font-family: "Noto Sans CJK SC",sans-serif;
-    padding: 0;
-    margin: 0;
-    color: #16364a;
-    font-size: 10pt;
-  }
-
-  h1 {
-    font-size: 25pt;
-    color: #123b52;
-    margin: 0 0 5mm;
-  }
-
-  h2 {
-    font-size: 16pt;
-    margin: 0 0 3mm;
-    border-color: #277d83;
-    border-bottom-width: 1px;
-    padding-bottom: 1mm;
-  }
-
-  h3 {
-    font-size: 11pt;
-    margin: 3mm 0 1mm;
-    line-height: 1.4;
-  }
-
-  p {
-    margin: 2mm 0 4mm;
-  }
-
-  .alert {
-    padding: 2mm 3mm;
-    background: #fff1da;
-    border-left: 3px solid #b26a0b;
-    margin: 3mm 0 5mm;
-  }
-
-  th, td {
-    padding: 1.5mm 2mm;
-    line-height: 1.48;
-    font-size: 8pt;
-    border-color: #d4dfe4;
-  }
-
-  th {
-    background: #e6f0f2;
-    color: #173949;
-  }
-
-  table {
-    margin: 1mm 0 3mm;
-    width: 100%;
-    table-layout: fixed;
-  }
-
-  .overview td, .overview th {
-    font-size: 9pt;
-    padding: 2mm 1.8mm;
-  }
-
-  .overview th:nth-child(1) {
-    width: 13%;
-  }
-
-  .overview th:nth-child(2) {
-    width: 21%;
-  }
-
-  .overview th:nth-child(3) {
-    width: 11%;
-  }
-
-  .overview th:nth-child(4) {
-    width: 13%;
-  }
-
-  .details, .audit, .motion, .battery {
-    break-before: page;
-  }
-
-  .details article {
-    break-inside: avoid;
-  }
-
-  .details th:nth-child(1) {
-    width: 10%;
-  }
-
-  .details th:nth-child(2), .details th:nth-child(3) {
-    width: 8%;
-  }
-
-  .details th:nth-child(4) {
-    width: 40%;
-  }
-
-  .details th:nth-child(5) {
-    width: 21%;
-  }
-
-  .details th:nth-child(6) {
-    width: 13%;
-  }
-
-  .audit th:nth-child(1) {
-    width: 17%;
-  }
-
-  .audit th:nth-child(2) {
-    width: 22%;
-  }
-
-  .audit th:nth-child(5) {
-    width: 15%;
-  }
-
-  .motion svg {
-    max-width: 100%;
-    width: 95%;
-    margin: 1mm auto;
-  }
-
-  .motion tr {
-    break-inside: avoid;
-  }
-
-  .motion table {
-    break-inside: avoid;
-  }
-
-  .battery {
-    page: swap;
-  }
-
-  .battery th:nth-child(1) {
-    width: 15%;
-  }
-
-  .battery th {
-    font-size: 8.5pt;
-  }
+  body { margin: 0; padding: 0; font-size: 10pt; }
+  section { margin-top: 0; break-before: page; }
+  tr { break-inside: avoid; }
+}
+@media print {
+  .battery, .audit { break-before: auto; margin-top: 7mm; }
 }

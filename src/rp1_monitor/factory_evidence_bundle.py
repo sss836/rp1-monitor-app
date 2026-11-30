@@ -21,6 +21,7 @@ from uuid import UUID
 
 from . import factory_result_summary as summary
 from . import factory_traceability
+from .factory_motion_report import motion_report
 from .factory_store import ANGLE_CALIBRATION_SOURCE, ZERO_REFERENCE_SOURCE, _json, _sync_directory
 from .factory_test_catalog import MOTION_CASE_CODES
 from .factory_test_report import export_test_report
@@ -97,7 +98,7 @@ def _source(value):
     return "simulated" if value == "simulated" else "real"
 
 
-def _details(store, sn, source, include_sqlite, selected_cases, trace):
+def _details(store, sn, source, include_sqlite, selected_cases, trace, motion_files):
     def includes(case):
         return selected_cases is None or case in selected_cases
 
@@ -158,9 +159,10 @@ def _details(store, sn, source, include_sqlite, selected_cases, trace):
         entries.append(Entry(name, kind, src, store.attachments / uid, item["bytes"], item["sha256"]))
     if observations:
         raise ValueError("SOC 证据附件缺失")
+    dof = store.model_dof(sn)
     for row in sql("SELECT * FROM segments WHERE sn=?", (sn,)):
         segment = json.loads(row["manifest"])
-        if not includes(MOTION_CASE_CODES[segment["test_type"]]):
+        if (dof == 28 and segment["test_type"] == "stunt") or not includes(MOTION_CASE_CODES[segment["test_type"]]):
             continue
         uid = str(UUID(row["segment_id"]))
         if segment["sn"] != sn or segment["segment_id"] != uid:
@@ -171,11 +173,10 @@ def _details(store, sn, source, include_sqlite, selected_cases, trace):
         src = _source(segment["source_kind"])
         entries.append(Entry.memory(f"segments/{uid}/manifest.json", "segment_manifest", src, raw,
                                     hashlib.sha256(row["manifest"].encode()).hexdigest()))
-        with regular(folder / "segment.sqlite") as stream:
-            if os.fstat(stream.fileno()).st_size != segment["bytes"] or digest(stream) != segment["sha256"]:
-                raise ValueError("片段数据库 SHA256 不符")
-        entries.append(Entry.memory(f"segments/{uid}/summary.json", "segment_key_summary", src,
-                                    _json(store.segment_summary(uid)).encode()))
+        report = Entry.memory(f"segments/{uid}/summary.json", "segment_key_summary", src,
+                              _json(motion_report(store, segment)).encode())
+        entries.append(report)
+        motion_files[uid] = report.data
         if include_sqlite:
             entries.append(Entry(f"segments/{uid}/segment.sqlite", "segment_sqlite", src, folder / "segment.sqlite",
                                  segment["bytes"], segment["sha256"]))
@@ -199,13 +200,14 @@ def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=
             with store.lock:
                 store.db.backup(db)
             frozen.db = db
-            rows = summary._csv_rows(frozen, sn)
+            all_rows = summary._csv_rows(frozen, sn)
+            rows = all_rows
             if selected_cases is not None:
                 rows = [r for r in rows if r["case_code"] in selected_cases]
             raw = summary.build_result_csv(frozen, sn, rows=rows)
             if hashlib.sha256(raw).hexdigest() != csv_sha256:
                 raise ValueError("本地结果与提交版本不符，请重新核实")
-            trace = factory_traceability.manifest(db, sn, rows, csv_sha256, summary._rules()["_source_sha256"])
+            trace = factory_traceability.manifest(db, sn, all_rows, csv_sha256, summary._rules()["_source_sha256"])
             if selected_cases is not None:
                 from .factory_trace_upload import select_trace_projects
 
@@ -215,9 +217,11 @@ def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=
             source = _source("simulated" if any(row["source_kind"] == "simulated" for row in rows) else
                              (frozen.sn_identity(sn) or {}).get("source_kind"))
             entries = [Entry.memory("trace.json", "trace", source, summary._json(trace).encode(), trace_sha256)]
-            entries.extend(_details(frozen, sn, source, include_segment_sqlite, selected_cases, trace))
+            motion_files = {}
+            entries.extend(_details(frozen, sn, source, include_segment_sqlite, selected_cases, trace, motion_files))
             generated = datetime.fromisoformat(trace["created_at"])
-            html = export_test_report(frozen, sn, temp, file_format="html", generated=generated, selected_cases=selected_cases)
+            html = export_test_report(frozen, sn, temp, file_format="html", generated=generated,
+                                      selected_cases=selected_cases, motion_files=motion_files)
             pdf = temp / "report.pdf"
             # Font subsetting uses the process clock. Isolate the reproducible-build
             # environment from every other GUI and collection worker.

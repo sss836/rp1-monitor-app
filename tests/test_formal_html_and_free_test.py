@@ -84,7 +84,7 @@ def test_pdf_button_saves_edits_and_retries_a_failed_export(tmp_path, monkeypatc
     doc = QPdfDocument(None)
     assert doc.load(str(path)).value == 0
     first, last = doc.pagePointSize(0), doc.pagePointSize(doc.pageCount() - 1)
-    assert first.height() > first.width() and last.width() > last.height()
+    assert first.height() > first.width() and last.height() > last.width()
     content = "".join(doc.getAllText(i).text() for i in range(doc.pageCount()))
     for label in ("SN-PDF", "PDF核对记录", "SYS-008", "热换电", "运动记录与曲线"):
         assert label in content

@@ -885,6 +885,33 @@ class FactoryStore:
             paired = self.db.execute("SELECT robot_id FROM robot_sample_binding WHERE sample_id=?", (sn,)).fetchone()
             return {"robot_id": paired[0], "source_kind": "ros2"} if paired else None
 
+    def report_identity(self, sn):
+        """Historical stores predate the write-side identity checks. Never merge conflicting sources."""
+        sn = _sn(sn)
+        with self.lock:
+            rows = self.db.execute("""
+                SELECT sn,robot_id,source_kind FROM board_snapshots WHERE sn=:sn
+                UNION SELECT sn,robot_id,source_kind FROM manual_sample_origin WHERE sn=:sn
+                UNION SELECT sn,robot_id,source_kind FROM dexhand_checks WHERE sn=:sn
+                UNION SELECT sample_id,robot_id,'ros2' FROM robot_sample_binding WHERE sample_id=:sn
+                UNION SELECT sn,robot_id,'ros2' FROM calibration_checks WHERE sn=:sn
+                UNION SELECT json_extract(manifest,'$.sn'),json_extract(manifest,'$.robot_id'),
+                             json_extract(manifest,'$.source_kind') FROM segments WHERE sn=:sn
+                UNION SELECT COALESCE(json_extract(payload,'$.sn'),sn),json_extract(payload,'$.robot_id'),
+                             json_extract(payload,'$.source_kind') FROM board_evidence WHERE sn=:sn
+                UNION SELECT COALESCE(json_extract(payload,'$.sn'),sn),json_extract(payload,'$.robot_id'),
+                             json_extract(payload,'$.source_kind') FROM soc_observations WHERE sn=:sn
+                UNION SELECT json_extract(payload,'$.row.sample_id'),json_extract(payload,'$.row.robot_id'),
+                             CASE WHEN json_extract(payload,'$.row.source_kind')='simulated' THEN 'simulated'
+                                  ELSE 'ros2' END FROM robot_result_cache WHERE sn=:sn
+            """, {"sn": sn}).fetchall()
+            if not rows:
+                return None
+            sample, robot, source = rows[0]
+            if len(rows) != 1 or sample != sn or not robot or source not in ("ros2", "simulated"):
+                raise ValueError("该样品的历史记录含不同 SN、机器人或数据来源，无法合并出厂报告，请核对原始记录")
+            return {"robot_id": robot, "source_kind": source}
+
     def save_dexhand(self, sn, robot_id, source_kind, capture):
         from .dexhand_test import RULE, evaluate
 

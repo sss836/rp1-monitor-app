@@ -1,20 +1,26 @@
 """A portable, offline report for one formal whole-robot sample."""
 
+import json
+import logging
 import os
 import sqlite3
 import tempfile
 from collections import Counter
 from datetime import datetime
 from html import escape
+from itertools import zip_longest
 from pathlib import Path
 from uuid import uuid4
 
+from .board_check_view import board_check_view
+from .factory_duration_policy import duration_status
+from .factory_motion_report import motion_report
+from .factory_report_channels import report_channels
+from .logging_setup import new_incident
 from .factory_store import (
     BATTERY_SWAP_STAGES,
     STATUS_NAMES,
-    _svg,
     _sync_directory,
-    _verify_file,
     is_free_session,
 )
 from .factory_test_catalog import MOTION_CASE_CODES
@@ -26,11 +32,29 @@ def _text(value):
     return escape(str(value))
 
 
-def _table(headers, records, empty):
-    body = ["<tr>" + "".join(f"<td>{_text(cell)}</td>" for cell in row) + "</tr>" for row in records]
+def _cells(value):
+    # Split long evidence and notes into printable continuations.
+    raw = str(value) if value is not None and value != "" else "—"
+    pending = []
+    for line in raw.split("\n"):
+        for start in range(0, max(1, len(line)), 260):
+            part = line[start:start + 260]
+            if pending and (sum(map(len, pending)) + len(part) > 320 or len(pending) >= 7):
+                yield "\n".join(pending)
+                pending = []
+            pending.append(part)
+    if pending:
+        yield "\n".join(pending)
+
+
+def _table(headers, records, empty, css=""):
+    body = []
+    for row in records:
+        for cells in zip_longest(*(_cells(cell) for cell in row), fillvalue=""):
+            body.append("<tr>" + "".join(f"<td>{escape(value)}</td>" for value in cells) + "</tr>")
     if not body:
         return f"<p>{escape(empty)}</p>"
-    return ("<table><thead><tr>" + "".join(f"<th>{escape(label)}</th>" for label in headers)
+    return (f'<table class="{css}"><thead><tr>' + "".join(f"<th>{escape(label)}</th>" for label in headers)
             + "</tr></thead><tbody>" + "".join(body) + "</tbody></table>")
 
 
@@ -53,51 +77,117 @@ def _result_history(db, sn):
     """, (sn, sn)).fetchall()
 
 
-def _motion(store, segment):
-    identifier = segment["segment_id"]
-    kind = segment["test_type"]
-    name = {"standing": "站立", "walking": "行走", "running": "跑步", "stunt": "UFO 特技"}[kind]
-    parts = [f"<h3>{MOTION_CASE_CODES[kind]} · {name}</h3>",
-             f"<p>机器人 {_text(segment['robot_id'])} · {_text(segment['source_kind'])} · "
-             f"策略 {_text(segment.get('policy'))} · 片段 {_text(identifier)}<br>"
-             f"{_text(segment['started_at'])} 至 {_text(segment['ended_at'])}</p>"]
+_MOTION = {"standing": ("站立", "SYS-009"), "walking": ("行走", "SYS-010/walking"),
+           "running": ("跑步", "SYS-010/running"), "stunt": ("UFO 特技", "SYS-011")}
+
+
+def _number(value):
+    return format(value, ".6g") if isinstance(value, float) else value
+
+
+def _plot(trend):
+    points = trend["points"]
+    valid = [p for p in points if p[4]]
+    if not valid:
+        return ""
+    lo, hi = min(p[2] for p in valid), max(p[3] for p in valid)
+    t0, t1 = points[0][0], points[-1][0]
+
+    def x(t):
+        return 51 + (t - t0) / (t1 - t0) * 265 if t1 > t0 else 51
+
+    def y(v):
+        return 83 - (v - lo) / (hi - lo) * 65 if hi > lo else 50
+
+    extrema, line, dots = [], [], []
+    connected = False
+    for t, avg, minimum, maximum, count, total, gap in points:
+        if count:
+            px = x(t)
+            extrema.append(f"M{px:.2f},{y(minimum):.2f}V{y(maximum):.2f}")
+            coord = f"{px:.2f},{y(avg):.2f}"
+            joined = connected and not gap and count == total
+            line.append(("L" if joined else "M") + coord)
+            if not joined:
+                dots.append(f'<circle cx="{px:.2f}" cy="{y(avg):.2f}" r="1.7"/>')
+        connected = bool(count and count == total)
+    title = _text(trend["label"]) + (f' ({_text(trend["unit"])})' if trend["unit"] else "")
+    return (f'<div class="chart"><b>{title}</b><svg viewBox="0 0 330 104" role="img" aria-label="{title}">'
+            '<path d="M50 14V85H317" stroke="black" fill="none"/>'
+            f'<text x="47" y="{22 if hi != lo else 53}" text-anchor="end">{hi:.5g}</text>'
+            + (f'<text x="47" y="83" text-anchor="end">{lo:.5g}</text>' if hi != lo else "")
+            + f'<text x="50" y="100">{t0:.4g} s</text>'
+            + (f'<text x="317" y="100" text-anchor="end">{t1:.4g} s</text>' if t1 != t0 else "")
+            + f'<path d="{" ".join(extrema)}" stroke="black" stroke-width=".7" fill="none"/>'
+            f'<path d="{" ".join(line)}" stroke="black" stroke-width="1.5" fill="none"/>'
+            + "".join(dots) + '</svg></div>')
+
+
+def _motion(store, segment, motion_files):
+    uid, kind = segment["segment_id"], segment["test_type"]
+    name, row_key = _MOTION[kind]
+    parts = [f'<h3>{row_key} · {name} ({kind})</h3>',
+             f"<p>机器人 {_text(segment['robot_id'])} · 来源 {_text(segment['source_kind'])} · "
+             f"策略标签 {_text(segment.get('policy'))} · 状态 {_text(segment['state'])}<br>"
+             f"{_text(segment['started_at'])} 至 {_text(segment['ended_at'])}<br>片段 {_text(uid)}"
+             f"<br>原件 SHA256 {_text(segment['sha256'])}</p>"]
     try:
-        _verify_file(store.packages / identifier / "segment.sqlite", segment["bytes"], segment["sha256"])
-        summary = store.segment_summary(identifier)
-        counts = segment["valid_counts"]
-        parts.append(f"<p>记录时长 {_text(summary['duration_seconds'])} s · 运动有效采样 "
-                     f"{_text(counts.get('motion'))} 次 · 健康有效采样 {_text(counts.get('health'))} 次</p>")
-        available = [m["key"] for m in store.metrics(identifier) if m["available"]]
-        # Include feedback before health channels even when dozens of temperature channels exist.
-        motion = []
-        for quantity in ("position", "velocity", "torque", "policy_target"):
-            candidates = [k for k in available if k.startswith("joint.") and k.endswith("." + quantity)]
-            if candidates:
-                motion.append(min(candidates, key=lambda k: int(k.split(".")[1])))
-        if not motion:
-            motion = [k for k in available if k.startswith("imu.")][:3]
-        health = [k for k in ("battery.voltage", "battery.current", "battery.soc") if k in available]
-        selected = [keys for keys in (motion, health) if keys] or ([available[:3]] if available else [])
-        if not selected:
-            parts.append("<p>此片段没有有效曲线采样。</p>")
-        for keys in selected:
-            data = store.curves(identifier, keys, max_points=300)
-            ranges = []
-            figures = []
-            for metric in data["metrics"]:
-                key = metric["key"]
-                points = [p for p in data["points"] if p["values"][key]["total"]]
-                values = [p["values"][key] for p in points if p["values"][key]["valid"]]
-                if not values:
-                    continue
-                stat = summary.get("metrics", {}).get(key, {})
-                ranges.append((metric["label"], metric["unit"], stat.get("minimum", min(v["minimum"] for v in values)),
-                               stat.get("maximum", max(v["maximum"] for v in values)), stat.get("mean")))
-                figures.append(_svg(points, metric))
-            parts.append(_table(("指标", "单位", "最小值", "最大值", "记录均值"), ranges, "本组缺少有效数据。"))
-            parts.extend(figures)
+        report = json.loads(motion_files[uid]) if motion_files is not None else motion_report(store, segment)
     except (ValueError, OSError, sqlite3.Error) as exc:
-        parts.append(f'<p class="alert">本片段证据无法读取或校验失败。{_text(exc)}</p>')
+        incident = new_incident()
+        logging.getLogger("rp1.factory").exception("factory.report_segment_unavailable", extra={"incident": incident})
+        return "".join(parts) + f'<p>本片段证据无法读取或校验失败。{_text(exc)}（诊断编号 {incident}）</p>'
+    counts, totals = segment["valid_counts"], segment["sample_counts"]
+    parts.append(_table(("记录时长 / s", "时长要求", "运动有效 / 采样", "健康有效 / 采样", "异常次数"),
+                        [(_number(report["duration_seconds"]), duration_status(report),
+                          f'{counts.get("motion", "—")} / {totals.get("motion", "—")}',
+                          f'{counts.get("health", "—")} / {totals.get("health", "—")}',
+                          report.get("exception_count"))], ""))
+    if report["duration_basis"] == "last_recorded_elapsed":
+        parts.append("<p>旧片段未保存独立停止计时，表中秒数为末个已存样本相对开始的时刻。</p>")
+    if report.get("exception_windows"):
+        def events():
+            for window in report["exception_windows"]:
+                event = window.get("event") or {}
+                yield (_number(window.get("elapsed_seconds")), event.get("source"), event.get("metric"),
+                       event.get("value"), event.get("source_at"),
+                       json.dumps(event, ensure_ascii=False, sort_keys=True))
+        parts.append("<h4>已保存的异常窗口</h4>")
+        parts.append(_table(("经过时间 / s", "来源", "指标", "读数", "来源时间", "事件原文"), events(), ""))
+        parts.append(f'<p>另有 {_text(report.get("exception_windows_omitted"))} 次异常未保存前后快照。</p>')
+    basis = "采集端观测" if report["statistics_basis"] == "collector_observations" else "片段内保存的样本"
+    if {s["statistics_basis"] for s in report["metrics"].values()} == {"collector_observations", "stored_samples"}:
+        basis = "采集端观测；缺少采集端统计的指标按保存的样本计算，见指标栏标记"
+    stats, charts = report_channels(report["metrics"], report["trends"])
+    all_stats = list(report["metrics"].values())
+    missing = sum(s["missing"] for s in all_stats)
+    partial = sum(s["missing"] > 0 for s in all_stats)
+    absent = sum(s["valid"] == 0 for s in all_stats)
+    parts.append(f'<p>共 {len(all_stats)} 个统计通道，其中 {partial} 个有缺失、{absent} 个无有效观测，'
+                 f'累计缺失 {missing} 次指标观测。正文列出 {len(stats)} 项代表统计和 {len(charts)} 条实测趋势。'
+                 '全通道统计和趋势保存在本段证据中。</p>')
+    parts.append(f'<h4>指标统计</h4><p>统计来源为{basis}。时刻从本段开始计，缺失值记为“—”。</p>')
+    records = []
+    for key, reason in stats.items():
+        stat = report["metrics"][key]
+        label = f'{stat["label"]} {stat["unit"] or ""}\n{key}\n{reason}'
+        if stat["statistics_basis"] != report["statistics_basis"]:
+            label += "\n按保存样本"
+        times = [stat.get(k) for k in ("first_valid_elapsed", "last_valid_elapsed")]
+        records.append((label, _number(stat.get("minimum")), _number(stat.get("maximum")),
+                        _number(stat.get("mean")), f'{stat["valid"]} / {stat["missing"]}',
+                        " / ".join("—" if t is None else str(_number(t)) for t in times),
+                        _number(stat.get("maximum_valid_gap_seconds")), _number(stat.get("maximum_age_ms"))))
+    parts.append(_table(("指标 / 单位", "最小值", "最大值", "均值", "有效 / 缺失", "首 / 末有效 (s)",
+                         "最大间隔 (s)", "最大数据年龄 (ms)"), records, "本片段没有可核对的指标统计。", "stats"))
+    series = {t["key"]: t for t in report["trends"]}
+    charts = [_plot(series[key]) for key in charts]
+    if charts:
+        parts.append("<h4>实测趋势</h4><p>横轴为本段经过秒数，纵轴为各图所示单位。折线为分桶均值，竖线为桶内极值，缺失或断流处断开。</p>")
+        for i in range(0, len(charts), 2):
+            parts.append('<div class="pair">' + "".join(charts[i:i+2]) + '</div>')
+    else:
+        parts.append("<p>此片段没有有效曲线采样。</p>")
     return "".join(parts)
 
 
@@ -110,32 +200,108 @@ def _battery(check, observations):
     def readings():
         for obs in observations:
             backup = obs.get("stage") == "backup"
-            yield (obs["session_id"], obs["robot_id"], obs["source_kind"],
-                   BATTERY_SWAP_STAGES.get(obs.get("stage"), obs["event"]), obs["sampled_at"], obs["received_at"],
-                   "小电池无 SOC" if backup else obs.get("soc"), None if backup else obs.get("voltage"),
-                   None if backup else obs.get("current"), obs.get("uptime_seconds"), obs.get("continuity"))
-    return ("<h2>SYS-008 · 热换电</h2>" +
+            def reading(field):
+                value = obs.get(field)
+                return str(value) if value is not None else "—"
+            power = ("小电池无 SOC" if backup else
+                     f'SOC　{reading("soc")}%\n电压　{reading("voltage")} V\n电流　{reading("current")} A')
+            yield (f'{obs["session_id"]}\n{obs["robot_id"]} · {obs["source_kind"]}',
+                   BATTERY_SWAP_STAGES.get(obs.get("stage"), obs["event"]),
+                   f'采样　{obs["sampled_at"]}\n接收　{obs["received_at"]}', power,
+                   f'{reading("uptime_seconds")} s\n{reading("continuity")}')
+    return ("<h2>SYS-008 · 热换电记录</h2>" +
             _table(("人工确认时间", "结论", "现场备注", "关联换电会话"), history(), "没有保存换电人工结论。") +
-            _table(("会话", "机器人", "来源", "阶段 / 事件", "原采样时间", "接收时间", "SOC / %",
-                    "电压 / V", "电流 / A", "主控运行 / s", "连续性记录"), readings(), "没有保存换电观测数据。"))
+            _table(("会话 / 机器人 / 来源", "阶段 / 事件", "时间", "电池读数", "主控运行 / 连续性"),
+                   readings(), "没有保存换电观测数据。"))
 
 
-_STYLE = """
-body{font:15px/1.5 system-ui,sans-serif;color:#162d42;margin:32px auto;max-width:1120px;padding:0 24px}
-h1{margin-bottom:4px}h2{border-bottom:2px solid #275e88;margin-top:2em}h3{margin-top:2em}
-table{border-collapse:collapse;width:100%;margin:12px 0 20px;font-size:.88em}
-th,td{border:1px solid #c9d6df;text-align:left;vertical-align:top;padding:6px;overflow-wrap:anywhere;white-space:pre-line}
-th{background:#edf3f7}tbody tr:nth-child(even){background:#f8fafb}svg{width:100%;max-width:800px;display:block}
-.alert{color:#842c12;font-weight:bold}a{color:#16517c}
-@media print{body{margin:0;font-size:10pt;padding:0}thead{display:table-header-group}svg,tr{break-inside:avoid}h2,h3{break-after:avoid}}
-"""
+def _comparison(board, row):
+    if not board:
+        return "无同样品历史读数"
+    entries = [h for h in board["history"] if h["id"] == row["source_id"]]
+    # Import order can differ from observation order.
+    current = entries[-1]["created_at"] if entries else None
+    if row.get("robot_summary"):
+        current = row["ended_at"]
+    if not current:
+        return "无同样品历史读数"
+    try:
+        cutoff = datetime.fromisoformat(current.replace("Z", "+00:00"))
+        dated = [(datetime.fromisoformat(h["created_at"].replace("Z", "+00:00")), h) for h in entries]
+        prior = max((item for item in dated if item[0] < cutoff), key=lambda item: item[0], default=None)
+    except (TypeError, ValueError):
+        prior = None
+    if prior is None:
+        return "无同样品历史读数"
+    prior = prior[1]
+    view = board_check_view(row["source_id"], prior)
+    return "\n".join([prior["created_at"], view.summary, *view.readings])
+
+
+def _actual(row):
+    from .factory_traceability import compact_motion_text
+
+    actual = row.get("actual_result")
+    if actual and row["category"] == "运控" and row.get("evidence") and not row.get("robot_summary"):
+        actual = compact_motion_text(actual, "逐指标统计及趋势见运动记录与曲线。")
+    lines = [row.get("zero_reference_summary"), row.get("soc_summary"), actual,
+             row.get("robot_subitem_summary"), row.get("robot_summary")]
+    if row.get("notes"):
+        lines.append("备注　" + row["notes"])
+    if row.get("started_at") or row.get("ended_at"):
+        lines.append("时间　" + (row.get("started_at") or "—") + " 至 " + (row.get("ended_at") or "—"))
+    if row.get("operator"):
+        lines.append("人员　" + row["operator"])
+    if row.get("source_kind"):
+        lines.append("来源　" + row["source_kind"])
+    if row.get("original_verdict") and row["original_verdict"] != row["verdict"]:
+        lines.append("来源结论　" + row["original_verdict"])
+    return "\n".join(dict.fromkeys(line for line in lines if line))
+
+
+def _conclusions(projects, rows):
+    verdicts = {}
+    for project in projects:
+        code, verdict = project["case_code"], project["verdict"]
+        children = [r for r in rows if r["case_code"] == code and r["level"] == "子项"]
+        if verdict == "通过" and any(r["verdict"] != "通过" for r in children):
+            verdict = "不通过" if any(r["verdict"] == "不通过" for r in children) else "待复核"
+        verdicts[code] = verdict
+    return verdicts
+
+
+def _chapters(rows, board, verdicts):
+    children = [r for r in rows if r["case_code"] == "SYS-001" and r["level"] == "子项"]
+    groups = ("主控、镜像与通信接口", "USB 与电池管理", "串口、主板、IMU 与 BMS 恢复")
+    for i in range(0, len(children), 6):
+        yield f'<section><h2>基础自检明细（{i // 6 + 1}/{(len(children) + 5) // 6}）</h2>'
+        yield f'<h3>{groups[i // 6]}</h3><p>历史对照取本机此前保存的同样品、同机器人检查记录。</p>'
+        yield _table(("项目 / 复核结论", "本次实测", "历史对照", "测试标准"),
+                     ((f'{r["source_id"]}\n{r["test_name"]}\n{r["verdict"]}', _actual(r),
+                       _comparison(board, r), r["criterion"]) for r in children[i:i+6]), "", "self-check")
+        yield "</section>"
+    for title, categories in (("主控与标定测试", ("主控", "标定")), ("功能与运控测试", ("功能", "运控"))):
+        selected = [r for category in categories for r in rows if r["category"] == category
+                    and (r["level"] == "项目" or r["case_code"] != "SYS-001")]
+        if not selected:
+            continue
+        yield f'<section><h2>{title}</h2>'
+        records = []
+        for r in selected:
+            verdict = verdicts[r["case_code"]] if r["level"] == "项目" else r["verdict"]
+            actual = _actual(r)
+            if verdict != r["verdict"]:
+                actual = "父项填报　" + r["verdict"] + "；子项仍有未通过或未完成记录。\n" + actual
+            records.append((f'{r["row_key"]}\n{r["test_name"]}\n{verdict}', actual, r["criterion"]))
+        yield _table(("测试项目 / 现场结论", "实际测试结果", "测试标准"), records, "", "project-details")
+        yield "</section>"
 
 
 def _local_report_only(url):
     raise ValueError("整机报告仅使用内嵌数据")
 
 
-def export_test_report(store, sn, output_dir, *, file_format="html", generated=None, selected_cases=None):
+def export_test_report(store, sn, output_dir, *, file_format="html", generated=None, selected_cases=None, motion_files=None):
     if file_format not in ("html", "pdf"):
         raise ValueError("报告格式须为 HTML 或 PDF")
     sn = store.validate_sn(sn)
@@ -143,12 +309,15 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         raise ValueError("自由测试只保存本地临时结果")
     with store.lock, store.db:
         store.db.execute("BEGIN IMMEDIATE")
+        identity = store.report_identity(sn) or {}
         rows = store.report_rows(sn)
         check = store.functional_checks(sn)["battery_hot_swap"]
         observations = store.soc_observations(sn)
         segments = store.list_segments(sn)
+        board = store.board_snapshot(sn)
         history = _result_history(store.db, sn)
-        identity = store.sn_identity(sn) or {}
+        if store.model_dof(sn) == 28:
+            segments = [s for s in segments if s["test_type"] != "stunt"]
     generated = generated or datetime.now().astimezone()
     if selected_cases is not None:
         rows = [r for r in rows if r["case_code"] in selected_cases]
@@ -159,44 +328,68 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         if "SYS-008" not in selected_cases:
             observations = []
     projects = [r for r in rows if r["level"] == "项目"]
-    totals = Counter(r["verdict"] for r in projects)
+    verdicts = _conclusions(projects, rows)
+    totals = Counter(verdicts.values())
+    applicable = [v for v in verdicts.values() if v != "不适用"]
+    status = ("不通过" if "不通过" in applicable else "通过" if applicable and all(v == "通过" for v in applicable)
+              else "未完成" if applicable else "不适用")
     simulated = (identity.get("source_kind") == "simulated" or
                  any(r.get("source_kind") == "simulated" for r in [*rows, *segments, *observations]))
-    print_style = (Path(__file__).parent / "data/factory-report-print.css").read_text(encoding="utf-8")
+    style = (Path(__file__).parent / "data/factory-report-print.css").read_text(encoding="utf-8")
     body_class = "simulated" if simulated else "real"
     parts = ['<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
-             f'<title>RP1 整机测试报告 · {_text(sn)}</title><style>{_STYLE}{print_style}</style></head><body class="{body_class}">',
-             f"<h1>RP1 整机测试报告</h1><p>样品 SN <b class='sample-id'>{_text(sn)}</b> · {_text(rows[0]['model'])} · "
-             f"机器人 {_text(identity.get('robot_id'))} · 上位机 {_text(rows[0]['station_id'])}<br>"
-             f"生成时间 {generated.isoformat(timespec='seconds')}</p>"]
-    if selected_cases is not None:
-        parts.append("<p>本次上传项目：" + _text("、".join(sorted(selected_cases))) + "</p>")
+             f'<title>RP1 整机出厂测试报告 · {_text(sn)}</title><style>{style}</style></head><body class="{body_class}">',
+             '<h1>RP1 整机出厂测试报告</h1>',
+             f"<p>样品 SN　<b class='sample-id'>{_text(sn)}</b>　　 机器人　{_text(identity.get('robot_id'))}　　 "
+             f"机型　RP1 · {_text(rows[0]['model'])}<br>上位机　{_text(rows[0]['station_id'])}　　 "
+             f"编制时间　{_text(generated.isoformat(timespec='seconds'))}</p>"]
     if simulated:
-        parts.append('<p class="alert">包含模拟数据（simulated），实机验收请核对来源。</p>')
-    parts.extend(['<section class="overview"><h2>测试项目</h2><p>' + "　".join(f"{_text(k)} {v} 项" for k, v in totals.items()) + "</p>",
-                  _table(("编号", "项目", "最终结论", "测试人员", "开始时间", "结束时间"),
-                         ((r["case_code"], r["test_name"], r["verdict"], r["operator"], r["started_at"], r["ended_at"])
-                          for r in projects), "暂无项目。"), '</section><section class="details"><h2>逐项结果与关键数据</h2>'])
-    for r in rows:
-        actual = "\n".join(filter(None, (r.get("zero_reference_summary"), r.get("soc_summary"), r["actual_result"], r.get("robot_subitem_summary"))))
-        parts.append(f"<article><h3>{_text(r['row_key'])} · {_text(r['test_name'])}</h3>")
-        parts.append(_table(("来源", "来源结论", "最终结论", "实际结果", "测试标准", "备注"),
-                            [(r["source_kind"], r.get("original_verdict", r["verdict"]), r["verdict"],
-                              actual, r["criterion"], "\n".join(filter(None, (r["notes"], r.get("robot_summary")))))], "") + "</article>")
-    parts.extend(['</section><section class="audit"><h2>结论历史</h2>',
-                  _table(("项目 / 来源 ID", "上位机记录时间", "记录类型", "当时结论", "人员 / 账号", "来源或改判原因"),
-                         history, "没有已归档的结论变更记录。"), "</section>"])
+        parts.append('<p class="alert">模拟数据（simulated）</p>')
+    if selected_cases is not None:
+        parts.append("<p>本次上传项目　" + _text("、".join(sorted(selected_cases))) + "</p>")
+    scope = "所选项目结论" if selected_cases is not None else "测试结论"
+    parts.append(f'<p class="conclusion"><strong>{scope}　{status}</strong>　'
+                 + "　".join(f"{_text(k)} {v} 项" for k, v in totals.items()) + "</p><h2>逐项测试结果</h2>")
+    overview = []
+    for r in projects:
+        verdict = verdicts[r["case_code"]]
+        if verdict != r["verdict"]:
+            verdict += "（父项填报" + r["verdict"] + "）"
+        overview.append((r["category"], r["case_code"], r["test_name"], verdict))
+        if r["case_code"] == "SYS-010":
+            overview.extend(("", child["source_id"], child["test_name"], child["verdict"])
+                            for child in rows if child["case_code"] == "SYS-010" and child["level"] == "子项")
+    parts.append(_table(("类别", "编号", "测试项目", "现场结论"), overview, "暂无项目。", "overview"))
+    parts.extend(_chapters(rows, board, verdicts))
     if selected_cases is None or set(selected_cases).intersection(MOTION_CASE_CODES.values()):
-        parts.append('<section class="motion"><h2>运动记录与曲线</h2>')
-        if segments:
-            parts.append("<p>曲线按片段展示。横轴为记录开始后的秒数，纵轴单位见图。折线显示分桶均值，竖线标记桶内极值，采样缺失处保留断点。</p>")
-            parts.extend(_motion(store, seg) for seg in segments)
-        else:
+        parts.append('<section><h2>运动记录与曲线</h2><p>现场结论按动作分别列出。下列片段按原始类型和记录时间保留历次观测。</p>')
+        by_key = {r["row_key"]: r for r in rows}
+        action_records = []
+        ordered = []
+        for kind, (name, key) in _MOTION.items():
+            if key not in by_key:
+                continue
+            verdict = by_key[key]["verdict"]
+            recorded = sorted((s for s in segments if s["test_type"] == kind),
+                              key=lambda s: (s["started_at"], s["segment_id"]))
+            detail = "不适用" if verdict == "不适用" else "无片段，数据未知"
+            if recorded:
+                detail = "本轮未测，仅列历史记录" if verdict == "未测试" else "见片段明细"
+            action_records.append((f"{name} / {kind}", verdict, len(recorded), detail))
+            ordered.extend((s, detail) for s in recorded)
+        parts.append(_table(("动作 / 原始类型", "现场结论", "本机片段", "统计与曲线"), action_records, ""))
+        if not ordered:
             parts.append("<p>本机尚未取回此 SN 的运动片段。</p>")
+        for segment, detail in ordered:
+            if detail == "本轮未测，仅列历史记录":
+                parts.append("<p><strong>历史片段，本轮未测</strong></p>")
+            parts.append(_motion(store, segment, motion_files))
         parts.append("</section>")
     if selected_cases is None or "SYS-008" in selected_cases:
         parts.extend(['<section class="battery">', _battery(check, observations), "</section>"])
-    parts.append("</body></html>")
+    parts.extend(['<section class="audit"><h2>结论历史</h2>',
+                  _table(("项目 / 来源 ID", "上位机记录时间", "记录类型", "当时结论", "人员 / 账号", "来源或改判原因"),
+                         history, "没有已归档的结论变更记录。"), "</section></body></html>"])
     output = Path(output_dir).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     label = "".join(c if c.isalnum() or c in "._-" else "_" for c in sn[:40])

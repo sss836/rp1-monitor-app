@@ -462,7 +462,7 @@ class NativePlatformService:
             raise NativePlatformError("factory_mfg_only")
         if store.sn_domain(sn)["system"] != system:
             raise NativePlatformError("sn_domain_mismatch")
-        bound = store.sn_identity(sn) or {}
+        bound = store.report_identity(sn) or {}
         if bound.get("robot_id") and bound["robot_id"] != metadata["robot_id"]:
             raise NativePlatformError("factory_robot_identity_mismatch")
         simulated = (metadata["source_kind"] == "simulated" or SIMULATED.search(raw.decode("utf-8-sig"))
