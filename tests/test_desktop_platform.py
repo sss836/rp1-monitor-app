@@ -430,17 +430,17 @@ def test_startup_is_full_local_and_platform_login_is_optional(ui):
     assert window.reader is None
     assert not window.station_url
     assert window.account_label.text() == "未登录（本地可用）"
-    assert window.username_edit.isVisible() and window.password_edit.isVisible()
+    assert not window.username_edit.isVisible() and not window.password_edit.isVisible()
     assert not window.account_dialog.isVisible()
     assert window.platform_mode.currentData() == "LOCAL"
-    window.research_nav.click()
-    assert window.platform_stack.currentWidget() is window.local_workbench
-    assert "顶栏登录" in window.platform_notice.text()
-    assert not window.research_nav.isChecked()
-    window.open_account()
+    assert window.research_nav.isHidden() and window.factory_nav.isHidden()
+    assert window.robot_window_button.isVisible() and window.screen_button.isHidden()
+    window.account_button.click()
     assert window.account_dialog.isVisible() and not window.account_dialog.isModal()
+    assert window.username_edit.isVisible() and window.password_edit.isVisible()
+    assert window.logout_button.isHidden()
     assert window.platform_stack.currentWidget() is window.local_workbench
-    window.offline_button.click()
+    window.account_dialog.reject()
     assert window.platform_stack.currentWidget() is window.local_workbench
     assert not window.account_dialog.isVisible()
 

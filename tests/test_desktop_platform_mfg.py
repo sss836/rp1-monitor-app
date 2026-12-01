@@ -21,6 +21,8 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):  
                               platform_state_directory=state, factory_directory=tmp_path / "factory")
     w.show()
     try:
+        assert not w.username_edit.isVisible()
+        w.account_button.click()
         assert not w.login_system.isEnabled() and w.username_edit.isVisible() and w.password_edit.isVisible()
         w.login()
         assert not service.calls and "个人账号" in w.platform_notice.text()

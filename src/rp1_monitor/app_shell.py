@@ -287,6 +287,7 @@ class AppMonitorWindow(MonitorWindow):
         switch.setObjectName("secondary")
         switch.clicked.connect(self.open_settings)
         context_row.addWidget(switch)
+        self.device_actions = context_row
         body.addWidget(device_context)
         self.app_title = label("整机概览", "pageTitle")
         body.addWidget(self.app_title)
