@@ -23,7 +23,7 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):  
     try:
         assert not w.username_edit.isVisible()
         w.account_button.click()
-        assert not w.login_system.isEnabled() and w.username_edit.isVisible() and w.password_edit.isVisible()
+        assert w.username_edit.isVisible() and w.password_edit.isVisible()
         w.login()
         assert not service.calls and "个人账号" in w.platform_notice.text()
         w.username_edit.setText("test-operator")
@@ -39,16 +39,15 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):  
         w.logout()
         wait_for(app, lambda: w.platform_worker is None)
         assert not w.username_edit.text() and not w.session["authenticated"]
-        monkeypatch.setattr("rp1_monitor.desktop_platform.QInputDialog.getText", lambda *a: ("test-only-phrase", True))
-        w._unlock_station()
-        assert w.login_system.isEnabled()
-        w.login_system.setCurrentIndex(1)
-        assert not w.password_edit.isHidden()
+        assert w.version_button.isVisible() and w.version_button.text() == "软件更新"
+        w.version_button.click()
+        assert w.update_dialog.isVisible()
+        w.update_dialog.close()
         w._set_session({**service.login_session, "system": "MFG", "expires_at":
                         (datetime.now(timezone.utc) + timedelta(hours=11, minutes=43)).isoformat(),
                         "user": {**service.login_session["user"], "name": "合成用户"}})
         assert "量产测试系统 · 合成用户 · 测试执行员 · 剩余 11:" in w.account_label.text()
-        assert w.research_nav.isHidden() and not w.login_system.isEnabled()
+        assert w.research_nav.isHidden()
     finally:
         w.close()
         w.deleteLater()

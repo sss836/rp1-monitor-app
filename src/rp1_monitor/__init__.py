@@ -1,3 +1,3 @@
 """RP1 read-only whole-robot monitoring."""
 
-__version__ = "0.4.6+20261201.2"
+__version__ = "0.4.6+20261201.3"

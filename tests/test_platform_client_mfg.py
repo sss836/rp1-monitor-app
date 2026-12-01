@@ -27,10 +27,12 @@ def test_login_permissions_headers_presence(tmp_path):
         assert app.state.presence["source_id"] == "TEST-PC"
         assert app.state.presence["workstation_type"] == "RD" and app.state.presence["software_version"] == __version__
         app.state.user["mfg_roles"] = ["MFG_QA"]
-        assert not client.current_me()["can_submit_factory"]
+        with pytest.raises(NativePlatformError, match="mfg_station_only"):
+            client.current_me()
+        assert not client.cookies and not client.session()["authenticated"]
         app.state.user["system"] = "RD"
         with pytest.raises(NativePlatformError, match="invalid_login_response"):
-            client.current_me()
+            client.login(**app.state.account)
         assert not client.cookies and not client.session()["authenticated"]
         assert all(ver == __version__ and "/feishu/" not in path and "/desktop/token" not in path
                    for _, path, ver in app.state.calls)

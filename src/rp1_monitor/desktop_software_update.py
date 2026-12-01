@@ -74,7 +74,7 @@ class SoftwareUpdateDialog(QDialog):
         self.status.clear()
         self.progress.setValue(0)
         self.about.setText(f"当前运行版本 {__version__}")
-        self.window.version_button.setText(__version__)
+        self.window.version_button.setText("软件更新")
         self.window.version_button.setStyleSheet("")
 
     def check(self):
@@ -104,7 +104,7 @@ class SoftwareUpdateDialog(QDialog):
             self.details.setText(channel + "通道 · " + label)
         blocked = value["upload_allowed"] is False
         self.window.version_button.setStyleSheet("color:#a52625;font-weight:bold" if blocked else "")
-        self.window.version_button.setText(f"{__version__} · " + ("版本过低，暂不能上传" if blocked else label))
+        self.window.version_button.setText("软件更新 · 版本过低" if blocked else "软件更新 · 有新版" if self.release else "软件更新")
         cached = value["staged"]
         cache_text = "\n".join(r["release"]["version"] for r in cached) or "无"
         self.about.setText(f"当前运行版本 {__version__}\nMANIFEST 摘要 {value['manifest_digest']}\n上次检查 {self.last_check}\n缓存版本\n{cache_text}")

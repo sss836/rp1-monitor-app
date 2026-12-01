@@ -28,6 +28,7 @@ class NativePlatformError(BridgeError):
             "sn_plan_model_mismatch": "计划机型与已选机型不符，请核对实物。",
             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
             "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
+            "mfg_station_only": "整机上位机仅支持量产岗位或系统管理员登录。",
             "mfg_session_required": "该 SN 为量产测试，请登录量产系统。",
             "rd_session_required": "该 SN 为研发测试，请登录研发系统。",
             "cancelled": "操作已取消，已冻结的待传任务仍保留。",
@@ -174,6 +175,9 @@ class PlatformSessionClient(JsonHttpClient):
                 or not all(isinstance(item, str) for item in user["mfg_roles"])):
             self.clear()
             raise NativePlatformError("invalid_login_response")
+        if self.system == "MFG" and {"MFG_OPERATOR", "MFG_ADMIN"}.isdisjoint(user["mfg_roles"]):
+            self.clear()
+            raise NativePlatformError("mfg_station_only")
         try:
             UUID(str(user["id"]))
         except (ValueError, TypeError, AttributeError):

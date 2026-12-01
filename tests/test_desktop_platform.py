@@ -264,7 +264,7 @@ def test_fixed_site_ca_and_explicit_overrides(app, ui, monkeypatch, address, ca,
     window.login()
     wait_for(app, lambda: window.platform_worker is None)
     expected_ca = ca or (str(SITE_PLATFORM_CA) if address == DEFAULT_PLATFORM_URL and not system_ca else None)
-    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca, "system": "RD", "workstation_type": "RD"})
+    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca, "system": "MFG", "workstation_type": "MFG"})
     if expected_ca == str(SITE_PLATFORM_CA):
         context = ssl.create_default_context(cafile=expected_ca)
         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
