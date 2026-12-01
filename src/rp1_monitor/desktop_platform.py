@@ -62,7 +62,7 @@ from PySide6.QtWidgets import (
 from . import __version__
 from .app_shell import APP_STYLE, AppMonitorWindow
 from .desktop import GridBackground
-from .display_presence import INTERVAL_MS, DisplayPublisher, observation
+from .display_presence import DisplayPublisher, observation
 from .platform_settings import PlatformSettings
 
 _WORKERS = set()
@@ -460,7 +460,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.factory_panel.store.workstation_type = self.workstation_type
         self.display_publisher = DisplayPublisher()
         self.display_timer = QTimer(self)
-        self.display_timer.setInterval(INTERVAL_MS)
+        self.display_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.display_timer.timeout.connect(self._tick_display_presence)
         self.setWindowTitle("RP1 整机测试工作台")
         self.setMinimumSize(1080, 720)
@@ -1064,6 +1064,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 expiry = "有效期未返回"
             suffix = " · 须先修改密码" if user.get("must_change_password") else ""
             if value.get("system") == "MFG":
+                factory_roles = value.get("mfg_roles", [])
+                if "MFG_ADMIN" in factory_roles:
+                    role = "量产测试管理员"
+                elif "MFG_OPERATOR" in factory_roles:
+                    role = "量产测试执行者"
                 self.account_label.setText(f"量产测试系统 · {name} · {role} · 剩余 {self._remaining_session()}")
             else:
                 self.account_label.setText(f"{name} · {role}{suffix}")
@@ -1218,9 +1223,15 @@ class PlatformMonitorWindow(AppMonitorWindow):
             return
         if isinstance(value, dict) and self._valid_session():
             if value.get("_display_session") is not None:
-                self.display_publisher.replace(value["_display_session"])
-                self.display_timer.start()
-                self._tick_display_presence()
+                incoming = value["_display_session"]
+                current = self.display_publisher.session
+                if (self._request_action == "profile" and current and current.valid()
+                        and incoming.installation == current.installation and current.manufacturing == incoming.manufacturing):
+                    incoming.stop()
+                else:
+                    self.display_publisher.replace(incoming)
+                    self.display_timer.start(incoming.interval_ms)
+                    self._tick_display_presence()
             elif value.get("_display_setup_failed"):
                 self.display_notice.setText("大屏状态上报未初始化，请核对上位机状态目录。")
                 self.display_notice.show()
@@ -1437,7 +1448,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if session is None or not self._valid_session() or self._platform_closing:
             self._stop_display_presence()
             return
-        self.display_notice.setText("大屏展示 · " + session.notice)
+        self._refresh_display_notice()
         self.display_notice.show()
         if not session.valid():
             self.display_timer.stop()
@@ -1464,7 +1475,14 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_notice.setText("已退出平台账号。已开始的本地采集、记录和控制继续运行；平台操作须重新登录。")
         self.open_local_workbench()
 
+    def _refresh_display_notice(self):
+        session = self.display_publisher.session
+        if session:
+            label = "工厂大屏 · 每 5 分钟自动共享" if session.manufacturing else "大屏展示"
+            self.display_notice.setText(label + " · " + session.notice)
+
     def _check_session_expiry(self):
+        self._refresh_display_notice()
         if not self.session.get("authenticated"):
             return
         try:

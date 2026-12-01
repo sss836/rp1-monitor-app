@@ -20,7 +20,8 @@ from .factory_bridge import (
     timestamp,
 )
 
-INTERVAL_MS = 10_000
+RD_INTERVAL_MS = 10_000
+MFG_INTERVAL_MS = 300_000
 MAX_ROBOTS = 32
 LOCAL_PATH = "/api/v1/station/display-presence"
 CENTRAL_PATH = "/api/v1/whole-machine/presence/"
@@ -134,6 +135,9 @@ def asset_bindings(raw, origin):
 class DisplaySession:
     def __init__(self, source, directory, *, ca_file, allow_http):
         self.workstation_type = getattr(source, "workstation_type", "RD") if getattr(source, "system", "RD") == "MFG" else None
+        self.manufacturing = getattr(source, "system", "RD") == "MFG"
+        self.interval_ms = MFG_INTERVAL_MS if self.manufacturing else RD_INTERVAL_MS
+        self.source_id = getattr(source, "workstation", None)
         self.owner = str(source.user["id"])
         self.generation = source.generation
         self.expires_at = timestamp(source.expires_at)
@@ -146,7 +150,7 @@ class DisplaySession:
         self.csrf = source.csrf()
         self.cancelled = Event()
         self.known = {}
-        self.notice = "等待本机实机状态"
+        self.notice = "等待首次共享" if self.manufacturing else "等待本机实机状态"
         try:
             self.assets = asset_bindings(os.environ.get("RP1_PLATFORM_PRESENCE_ASSETS", ""), source.base_url)
             self.binding_warning = ""
@@ -168,9 +172,15 @@ class DisplaySession:
         payload = {"station_name": self.station_name, "robots": rows}
         if self.workstation_type:
             payload.update(software_version=__version__, workstation_type=self.workstation_type)
+        headers = {"Content-Type": "application/json", "X-CSRF-Token": self.csrf, "X-RP1-Client-Version": __version__}
+        if self.manufacturing:
+            headers["X-RP1-System"] = "MFG"
+            payload["sharing_interval_seconds"] = MFG_INTERVAL_MS // 1000
+            if self.source_id:
+                payload["source_id"] = self.source_id
         self.transport.request("PUT", CENTRAL_PATH + self.installation,
             body=json.dumps(payload, ensure_ascii=False).encode(),
-            headers={"Content-Type": "application/json", "X-CSRF-Token": self.csrf, "X-RP1-Client-Version": __version__}, cancel_event=self.cancelled)
+            headers=headers, cancel_event=self.cancelled)
         return True
 
 
@@ -216,13 +226,13 @@ class DisplayPublisher:
                 observed[robot_id] = {key: previous[key] for key in ("robot_id", "model") if key in previous} | {"online": False}
         rows = sorted(observed.values(), key=lambda row: not row["online"])[:MAX_ROBOTS]
         session.known = {row["robot_id"]: row for row in rows}
-        if not rows:
+        if not rows and not session.manufacturing:
             return
         rows = [row | {"asset_id": session.assets[row["robot_id"]]}
                 if row["robot_id"] in session.assets else row for row in rows]
         try:
             if session.send(rows):
-                session.notice = session.binding_warning or "已上报实机展示状态"
+                session.notice = session.binding_warning or ("最近共享 " + datetime.now().strftime("%H:%M:%S"))
         except BridgeError as exc:
             if exc.status == 403 and exc.code == "whole_machine_asset_unavailable" and any("asset_id" in row for row in rows):
                 session.assets = {}

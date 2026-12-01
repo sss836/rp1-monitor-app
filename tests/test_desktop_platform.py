@@ -331,16 +331,18 @@ def test_factory_light_test_requires_receipt_and_explicit_observation(app, ui, m
     assert [row["lit"] for row in factory.store.light_observations(factory.sn)] == [True]
 
 
-def test_display_publication_starts_after_valid_login_and_stops_at_logout_and_expiry(app, ui, monkeypatch):
+@pytest.mark.parametrize("manufacturing, interval", [(True, 300_000), (False, 10_000)])
+def test_display_publication_starts_after_valid_login_and_stops_at_logout_and_expiry(app, ui, monkeypatch, manufacturing, interval):
     window, service = ui
     stopped, pulses = [], []
-    display = SimpleNamespace(owner="person-a", generation=1, notice="测试显示", valid=lambda: True,
+    display = SimpleNamespace(owner="person-a", generation=1, manufacturing=manufacturing, interval_ms=interval, notice="测试显示", valid=lambda: True,
                               stop=lambda: stopped.append(True))
     monkeypatch.setattr(service, "display_session", lambda: display, raising=False)
     monkeypatch.setattr(window.display_publisher, "tick", lambda **values: pulses.append(values))
     assert not window.display_timer.isActive() and not pulses
     sign_in(app, window, service)
-    assert window.display_timer.isActive() and pulses
+    assert window.display_timer.isActive() and len(pulses) == 1
+    assert window.display_timer.interval() == interval
     assert window.display_publisher.session is display and window.platform_worker is None
     window.logout()
     assert stopped == [True] and not window.display_timer.isActive()

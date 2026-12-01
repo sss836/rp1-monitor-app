@@ -81,6 +81,7 @@ class PlatformSessionClient(JsonHttpClient):
             raise ValueError("未知系统")
         self.system = system
         self.workstation_type = workstation_type or system
+        self.workstation = None
         self.user = None
         self.expires_at = None
         self.generation = 0
@@ -92,6 +93,7 @@ class PlatformSessionClient(JsonHttpClient):
 
     def clear(self):
         self.cookies.clear()
+        self.workstation = None
         self.user, self.expires_at = None, None
         self.generation += 1
 
@@ -128,6 +130,8 @@ class PlatformSessionClient(JsonHttpClient):
         if not public and not self.session()["authenticated"]:
             raise NativePlatformError("login_required", 401)
         headers = {"X-RP1-Client-Version": __version__}
+        if self.system == "MFG":
+            headers["X-RP1-System"] = "MFG"
         if method not in {"GET", "HEAD"}:
             if not public:
                 if not self.csrf():
@@ -193,7 +197,8 @@ class PlatformSessionClient(JsonHttpClient):
         if self.system == "MFG" and workstation:
             from .factory_bridge import source_id
 
-            body["workstation"] = source_id(workstation)
+            self.workstation = source_id(workstation)
+            body["workstation"] = self.workstation
         with registry.using(password):
             try:
                 return self._adopt(self.call("POST", "/api/v1/auth/login", payload=body, public=True))
@@ -208,10 +213,17 @@ class PlatformSessionClient(JsonHttpClient):
         if not isinstance(current, dict) or current.get("id") != previous.get("id"):
             self.clear()
             raise NativePlatformError("invalid_login_response")
-        return self._adopt(response)
+        # A profile refresh for the same authenticated session must not restart its five-minute timer.
+        generation = self.generation
+        same_identity = current == previous and response.get("expires_at") == self.expires_at
+        result = self._adopt(response)
+        if same_identity:
+            self.generation = generation
+            result = self.session()
+        return result
 
     def change_password(self, current_password, new_password):
-        if self.system == "MFG":
+        if self.system == "MFG" and not (self.user or {}).get("password_change_supported"):
             raise NativePlatformError("mfg_password_reset_by_admin")
         with registry.using(current_password, new_password):
             self.call("POST", "/api/v1/auth/change-password", payload={
@@ -231,6 +243,7 @@ class PlatformSessionClient(JsonHttpClient):
         if not self.session()["can_submit_factory"]:
             raise NativePlatformError("forbidden", 403)
         headers = {"X-RP1-Client-Version": __version__, "Content-Type": content_type, "X-CSRF-Token": self.csrf()}
+        headers["X-RP1-System"] = "MFG"
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         try:

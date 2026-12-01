@@ -17,7 +17,14 @@ def test_login_permissions_headers_presence(tmp_path):
         assert session["can_submit_factory"] and not session["can_review_factory"] and not session["can_submit_research"]
         assert client.csrf() and client.current_me()["authenticated"]
         display = client.display_session(tmp_path)
-        display.send([])
+        from rp1_monitor.display_presence import DisplayPublisher
+        publisher = DisplayPublisher()
+        publisher.replace(display)
+        publisher.tick()
+        publisher.worker.join(2)
+        assert display.interval_ms == 300_000
+        assert app.state.presence["robots"] == [] and app.state.presence["sharing_interval_seconds"] == 300
+        assert app.state.presence["source_id"] == "TEST-PC"
         assert app.state.presence["workstation_type"] == "RD" and app.state.presence["software_version"] == __version__
         app.state.user["mfg_roles"] = ["MFG_QA"]
         assert not client.current_me()["can_submit_factory"]
@@ -27,6 +34,16 @@ def test_login_permissions_headers_presence(tmp_path):
         assert not client.cookies and not client.session()["authenticated"]
         assert all(ver == __version__ and "/feishu/" not in path and "/desktop/token" not in path
                    for _, path, ver in app.state.calls)
+
+
+def test_unchanged_profile_keeps_sharing_generation(tmp_path, monkeypatch):
+    app = fake_mfg_backend()
+    with run_fake(app) as url:
+        client = PlatformSessionClient(url, allow_http=True, system="MFG")
+        signed_in = client.login(**app.state.account)
+        display = client.display_session(tmp_path)
+        monkeypatch.setattr(client, "call", lambda *args: {"user": dict(client.user), "expires_at": client.expires_at})
+        assert client.current_me()["generation"] == signed_in["generation"] == display.generation
 
 
 def test_new_errors_have_actionable_messages():
