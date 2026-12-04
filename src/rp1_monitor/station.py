@@ -87,6 +87,11 @@ class NativeRobotRequest(BaseModel):
     relay_url: str = Field(min_length=10, max_length=256)
 
 
+class FactoryLatestRequest(NativeRobotRequest):
+    sn: str | None = Field(default=None, min_length=1, max_length=96)
+    entries: list[dict] = Field(default_factory=list, max_length=128)
+
+
 class MotorParameterRequest(NativeRobotRequest):
     request: dict = Field(max_length=12)
     sudo_password: SecretStr = Field(min_length=1, max_length=4096)
@@ -358,13 +363,31 @@ class StationManager:
             if self.selected_robot_id == robot_id:
                 self.selected_robot_id = next(reversed(self.connections), None)
 
-    def _authenticated_connection(self, robot_id, relay_url):
+    def _authenticated_connection(self, robot_id, relay_url, *, require_robo=True):
         connection = self.connections.get(robot_id)
         if (not connection or connection.relay_url != relay_url or connection.identity.get("source_kind") != "ros2"
                 or not connection.tunnel or not connection.tunnel.transport.is_active()
-                or parse_ssh_target(connection.target)[0] != "robo"):
+                or (require_robo and parse_ssh_target(connection.target)[0] != "robo")):
             raise ValueError("所选实机没有匹配的已认证SSH连接，请在设备设置重新连接")
         return connection
+
+    def factory_latest(self, query):
+        from .collector_manager import CollectorManager
+        from .factory_client import FactoryClient
+
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url, require_robo=False)
+            tunnel = connection.tunnel
+        identity = FactoryClient(tunnel.url, timeout=5).probe()
+        if (identity.get("robot_id"), identity.get("source_kind")) != (query.robot_id, "ros2"):
+            raise ValueError("采集端的机器人身份或来源已变更，请重新连接后读取测试结果")
+        result = CollectorManager.request_over_ssh(tunnel.transport, {
+            "action": "factory-latest", "robot_id": query.robot_id, "sn": query.sn, "entries": query.entries,
+        })
+        if (result.get("robot_id") != query.robot_id or (query.sn is not None and result.get("sn") != query.sn)
+                or "sn" not in result or not isinstance(result.get("entries"), list)):
+            raise ValueError("机器人返回的测试结果身份或格式不匹配")
+        return result
 
     def deploy_connection(self, robot_id, relay_url):
         from .factory_client import FactoryClient
@@ -708,6 +731,16 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         except ValueError as exc:
             raise failure("disconnect_robot", "E-STATION-DISCONNECT", 422, str(exc), robot_id) from None
         return manager.status(robot_id)
+
+    @app.post("/api/v1/station/factory-latest", dependencies=[Depends(reader)])
+    def factory_latest(query: FactoryLatestRequest):
+        try:
+            return manager.factory_latest(query)
+        except ValueError as error:
+            raise failure("factory_latest", "E-FACTORY-LATEST", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("factory_latest", "E-FACTORY-LATEST", 503,
+                          "机器人测试结果同步回执未确认，请重新读取", query.robot_id) from None
 
     @app.get("/api/v1/station/deploy-connection", dependencies=[Depends(reader)])
     def deploy_connection(robot_id: RobotId, relay_url: str):

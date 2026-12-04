@@ -337,15 +337,19 @@ class JointInspectionPanel(QWidget):
             return "请先停止编码器角度读取，再开始标零位复查。"
         return self.encoder_capture_problem()
 
-    def open_zero_reference_check(self, sn, save_report):
+    def open_zero_reference_check(self, sn, save_report, *, dof=None):
         from .desktop_zero_reference_check import ZeroReferenceCheckDialog
 
         if self.zero_reference_dialog:
             self.zero_reference_dialog.raise_()
             self.zero_reference_dialog.activateWindow()
             return
+        if dof is None:
+            dof = self.calibration_context().get("configured_dof")
+        if dof not in (24, 28):
+            raise ValueError("标零位复查需要明确样品轴数")
         dialog = ZeroReferenceCheckDialog(
-            sn, save_report, self.calibration_context, self.connection_context, self.zero_reference_problem, self,
+            sn, save_report, self.calibration_context, self.connection_context, self.zero_reference_problem, self, dof=dof,
         )
         self.zero_reference_dialog = dialog
         dialog.finished.connect(self.zero_reference_finished)

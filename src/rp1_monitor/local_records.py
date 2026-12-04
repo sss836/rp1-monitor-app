@@ -107,12 +107,15 @@ class RecordSummary:
     platform_link: str = ""
     reviewer: str = ""
     review_comment: str = ""
+    selected_cases: list = field(default_factory=list)
 
 
 class LocalRecordIndex:
     def __init__(self, store, ledger):
         self.store, self.ledger = store, ledger
-        self.path = store.directory / "local-records-cache.sqlite"
+        # V1 used the legacy CSV row IDs and provenance. Its hashes can differ at
+        # the same store generation, including while an older workbench is open.
+        self.path = store.directory / "local-records-cache-v2.sqlite"
         with private_db(self.path) as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS summaries(sn TEXT PRIMARY KEY,generation INTEGER NOT NULL,payload TEXT NOT NULL)"
@@ -138,6 +141,10 @@ class LocalRecordIndex:
                         "SELECT min(created_at),max(created_at) FROM results WHERE sn=?", (sn,)
                     ).fetchone()
                     times.extend(v for v in result_times if v)
+                    robot_times = store.db.execute(
+                        "SELECT min(observed_at),max(observed_at) FROM robot_result_cache WHERE sn=?", (sn,)
+                    ).fetchone()
+                    times.extend(value for value in robot_times if value)
                     domain = dict(
                         store.db.execute("SELECT * FROM sn_domain WHERE sn=?", (sn,)).fetchone()
                     )
@@ -179,6 +186,7 @@ class LocalRecordIndex:
             s.last_export = exports.get(s.sn, {})
             row = uploads.get(s.sn)
             if row:
+                s.selected_cases = json.loads(row["selected_cases"]) if row.get("selected_cases") else []
                 s.upload_state = row["status"]
                 s.review_state = row.get("review_state") or (
                     row["status"]
@@ -195,7 +203,7 @@ class LocalRecordIndex:
                         else "/?view=factory&kind=whole&domain=FACTORY&factory_archive="
                     )
                     s.platform_link = row["platform_url"] + suffix + row["archive_id"]
-                if s.current_csv_sha256 != row["csv_sha256"]:
+                if s.current_csv_sha256 != (row.get("original_csv_sha256") or row["csv_sha256"]):
                     s.upload_state = "changed"
             if any(
                 filters.get(k) and getattr(s, k) != filters[k]

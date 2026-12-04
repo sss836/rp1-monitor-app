@@ -274,7 +274,7 @@ class ResultSummaryPanel(QWidget):
         for index, source in enumerate(self._visible_rows):
             row = self._effective(source)
             pending = row["row_key"] in self._drafts.get(self.sn, {})
-            edited = "未保存" if pending else ("已编辑" if row.get("edited") else "来源结果")
+            edited = "未保存" if pending else ("已编辑" if row.get("edited") else "机器人摘要" if row.get("robot_summary") else "来源结果")
             code = row.get("source_id") if row.get("level") == "子项" else row.get("case_code")
             name = ("    " if row.get("level") == "子项" else "") + str(row.get("test_name", ""))
             for column, value in enumerate((code, name, row.get("verdict"), edited, row.get("source_kind"))):
@@ -312,12 +312,13 @@ class ResultSummaryPanel(QWidget):
         row = self._effective(source) if source else {}
         if source:
             simulation = "（模拟数据，不代表实机验收）" if row.get("source_kind") == "simulated" else ""
+            origin = (row["robot_summary"] + "\n") if row.get("robot_summary") else ""
             self.identity_label.setText(
                 f"SN：{self.sn}　机型：{row.get('model', '')}　分类：{row.get('category', '')}\n"
                 f"本地编号：{row.get('case_code', '')}　层级：{row.get('level', '')}\n"
                 f"原始来源ID：{row.get('source_id') or '—'}　记录ID：{row.get('record_id') or '—'}\n"
                 f"数据来源：{row.get('source_kind') or '未知'} {simulation}\n"
-                f"来源结论：{row.get('original_verdict') or '未知'}；人工修改记录：{row.get('edit_token', 0)}（导出时自动附带追溯清单）"
+                f"{origin}来源结论：{row.get('original_verdict') or '未知'}；人工修改记录：{row.get('edit_token', 0)}（导出时自动附带追溯清单）"
             )
         else:
             self.identity_label.setText("请先打开整机SN，再选择项目。")
@@ -366,7 +367,7 @@ class ResultSummaryPanel(QWidget):
         if index >= 0:
             self.table.item(index, 1).setText(("    " if row.get("level") == "子项" else "") + str(effective.get("test_name", "")))
             self.table.item(index, 2).setText(str(effective.get("verdict", "")))
-            self.table.item(index, 3).setText("未保存" if row["row_key"] in drafts else ("已编辑" if row.get("edited") else "来源结果"))
+            self.table.item(index, 3).setText("未保存" if row["row_key"] in drafts else ("已编辑" if row.get("edited") else "机器人摘要" if row.get("robot_summary") else "来源结果"))
         self.notice.setText(f"当前SN有 {len(drafts)} 项未保存编辑；原值与每次修改会自动留底。")
         self._update_actions()
 

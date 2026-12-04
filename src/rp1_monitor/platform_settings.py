@@ -29,8 +29,7 @@ class PlatformSettings:
         override = "RP1_MFG_URL" if system == "MFG" else "RP1_PLATFORM_URL"
         url = os.environ.get(override) or self.values[prefix + "_url"]
         ca = self.values[prefix + "_ca_file"] or ""
-        if system == "RD":
-            ca = os.environ.get("RP1_PLATFORM_CA", ca)
+        ca = os.environ.get("RP1_MFG_CA" if system == "MFG" else "RP1_PLATFORM_CA", ca)
         return url, ca
 
     def save(self, **changes):

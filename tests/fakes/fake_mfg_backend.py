@@ -1,7 +1,6 @@
 """Loopback-only contract fixture with no external Feishu or production services."""
 
 import asyncio
-import base64
 import csv
 import hashlib
 import io
@@ -11,12 +10,11 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode
 from uuid import uuid4
 
 import uvicorn
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, Response
 
 ARCHIVES = "/api/v1/factory/robot-result-archives"
 PLAN = "/api/v1/factory/sn-plan"
@@ -26,8 +24,10 @@ def fake_mfg_backend():
     app = FastAPI()
     state = app.state
     state.calls, state.failures, state.plans, state.exceptions = [], {}, {}, []
-    state.archives, state.keys, state.challenges, state.codes = {}, {}, {}, {}
+    state.archives, state.keys = {}, {}
+    state.account = {"username": "test-operator", "password": "synthetic-test-password"}
     state.sessions = set()
+    state.csv_bytes, state.trace_bytes = {}, {}
     state.accept_simulated = False
     state.user = {"kind": "HUMAN", "id": str(uuid4()), "name": "工位测试员", "role": "TEST_EXECUTOR",
                   "system": "MFG", "mfg_roles": ["MFG_OPERATOR"], "must_change_password": False}
@@ -47,7 +47,7 @@ def fake_mfg_backend():
                 await asyncio.sleep(2)
             else:
                 return error(*failure)
-        if path in ("/api/v1/auth/feishu/desktop/start", "/api/v1/auth/feishu/callback", "/api/v1/auth/desktop/token"):
+        if path == "/api/v1/auth/login":
             return await call_next(request)
         if request.cookies.get("rp1_session") not in state.sessions:
             return error(401, "login_required")
@@ -56,26 +56,12 @@ def fake_mfg_backend():
             return error(403, "csrf_invalid")
         return await call_next(request)
 
-    @app.get("/api/v1/auth/feishu/desktop/start")
-    def start(redirect: str, state: str, code_challenge: str, code_challenge_method: str, workstation: str):
-        if code_challenge_method != "S256":
-            return error(400, "invalid_challenge")
-        app.state.challenges[state] = (redirect, code_challenge)
-        return RedirectResponse("/api/v1/auth/feishu/callback?" + urlencode({"state": state}))
-
-    @app.get("/api/v1/auth/feishu/callback")
-    def callback(state: str):
-        redirect, challenge = app.state.challenges.pop(state)
-        code = secrets.token_urlsafe()
-        app.state.codes[code] = challenge
-        return RedirectResponse(redirect + "?" + urlencode({"code": code, "state": state}))
-
-    @app.post("/api/v1/auth/desktop/token")
-    def token(body: dict):
-        expected = state.codes.pop(body["code"], None)
-        actual = base64.urlsafe_b64encode(hashlib.sha256(body["code_verifier"].encode()).digest()).decode().rstrip("=")
-        if actual != expected:
-            return error(401, "invalid_login_response")
+    @app.post("/api/v1/auth/login")
+    def login(body: dict):
+        if (body.get("username") != state.account["username"] or body.get("password") != state.account["password"]
+                or set(body) - {"username", "password", "workstation"}):
+            return error(401, "invalid_credentials")
+        state.workstation = body.get("workstation")
         session = secrets.token_urlsafe()
         state.sessions.add(session)
         response = JSONResponse(login_result())
@@ -101,6 +87,7 @@ def fake_mfg_backend():
         state.exceptions.append(body)
         return {"data": body}
 
+    @app.post(ARCHIVES + "/partial")
     @app.post(ARCHIVES)
     async def archive(request: Request):
         meta = dict(request.query_params)
@@ -119,12 +106,14 @@ def fake_mfg_backend():
                                     "size_bytes": len(raw), "status": "PENDING", "revision": 1,
                                     "formal_statistics_eligible": False})
         state.archives[item["id"]] = item
+        state.csv_bytes[item["id"]] = raw
         return {"data": item}
 
     @app.post(ARCHIVES + "/{archive_id}/trace")
     async def trace(archive_id: str, request: Request):
         assert archive_id in state.archives
-        digest = hashlib.sha256(await request.body()).hexdigest()
+        state.trace_bytes[archive_id] = await request.body()
+        digest = hashlib.sha256(state.trace_bytes[archive_id]).hexdigest()
         return {"data": {"id": archive_id, "trace_sha256": digest, "formal_statistics_eligible": False}}
 
     @app.get(ARCHIVES + "/{archive_id}")

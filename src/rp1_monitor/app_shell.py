@@ -758,7 +758,7 @@ class AppMonitorWindow(MonitorWindow):
                 "hint": "标零位复查读取编码器角度，报告保存在本轮SN。对侧行程检查使用独立入口。",
             }
             self.navigate(8)
-            panel.open_zero_reference_check(sn, save_report)
+            panel.open_zero_reference_check(sn, save_report, dof=factory.store.model_dof(sn))
             return
         routes = {
             "board": (6, self.operations_panel.board_panel.refresh, "新运行的单项自检将自动保存到发起时选定的SN；已经做完的自检可点击“将当前自检结果保存到此SN”，无需重测。"),

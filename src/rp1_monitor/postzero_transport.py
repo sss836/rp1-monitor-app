@@ -7,7 +7,9 @@ from pathlib import Path
 
 from .calibration_mapping import version_bound_mapping
 from .joint_angle_monitor import ANKLE_SKEW_NS, RAW_FLOAT32_MAX, SESSION_LIMIT_NS, valid_raw_utc
-from .postzero import CONFIGURATION_SHA256, MAX_LINE_BYTES, _pairs, read_event, validate_session_id
+from .postzero_reader import supported_zero
+from .postzero import CONFIGURATION_SHA256 as CONFIGURATION_SHA256
+from .postzero import MAX_LINE_BYTES, _pairs, read_event, validate_session_id
 from .ssh_transport import parse_ssh_target
 
 MAX_STDOUT_BYTES = 512 * 1024
@@ -97,7 +99,7 @@ class _JointMonitorEvents:
         if kind == "metadata":
             if (self.metadata or self.failed or type(event.get("dof")) is not int or event["dof"] != self.dof
                     or event.get("joint_names") != self.binding["joint_names"]
-                    or event.get("configuration_sha256") != CONFIGURATION_SHA256[self.dof]):
+                    or not supported_zero(self.dof, event.get("configuration_sha256"))):
                 raise ValueError("角度反馈机型或关节映射不匹配")
             self.metadata = True
         elif kind == "frame":

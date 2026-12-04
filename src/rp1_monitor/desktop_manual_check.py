@@ -356,7 +356,7 @@ class ManualCalibrationDialog(QDialog):
             self.guide.set_outcome(None)
             self.refresh()
             return
-        self.plan = builtin_manual_plan(self.dof.currentData())
+        self.plan = builtin_manual_plan(self.dof.currentData(), (self.metadata or {}).get("configuration_sha256"))
         self.guide.set_plan(self.plan)
         if self.report is None:
             self.table.setRowCount(len(self.plan['outcomes']))
@@ -1088,7 +1088,11 @@ class ManualCalibrationDialog(QDialog):
                     or not event.get('configuration_sha256')):
                 self.on_error('控制端配置或电机清单不匹配。')
                 return
+            if self.report and self._report_configuration_digest != event["configuration_sha256"]:
+                self.on_error("配置版本与已有报告不同，请在新窗口开始检查。")
+                return
             self.metadata = event
+            self.load_plan()
             self._configuration_digest = event['configuration_sha256']
             if self.worker:
                 self.worker.password = ''

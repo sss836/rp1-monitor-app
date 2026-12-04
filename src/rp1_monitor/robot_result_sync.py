@@ -1,0 +1,258 @@
+"""Mirror bounded result summaries through the native station's verified robot connection."""
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from uuid import NAMESPACE_URL, uuid5
+
+import httpx
+
+from . import factory_traceability as trace
+from .deploy_policy import station_headers
+from .factory_client import _local_url
+from .factory_result_summary import VERDICTS, report_rows
+from .factory_store import is_free_session
+
+_FIELDS = ("case_code", "source_id", "test_name", "level", "category", "source_kind", "verdict",
+           "actual_result", "started_at", "ended_at", "operator", "notes", "soc_summary",
+           "criterion", "criterion_source", "station_id")
+_SOURCES = {"human", "ros2", "socketcan", "hardware", "version_bound_encoder_observation",
+            "version_bound_zero_reference_observation"}
+
+
+def _utc(value):
+    if isinstance(value, str):
+        try:
+            stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if stamp.tzinfo and stamp.utcoffset() is not None:
+                return stamp.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            pass
+    return None
+
+
+def _input_times(items, attachments):
+    # Inspect the saved result boundary, never the later report-opening/import time.
+    for index, item in enumerate(items):
+        if isinstance(item, list):
+            yield from _input_times(item, attachments)
+        elif isinstance(item, dict):
+            head = item.get("result") if isinstance(item.get("result"), dict) else item
+            for key in ("observed_at", "ended_at", "finished_at", "created_at", "saved_at"):
+                stamp = _utc(head.get(key))
+                if stamp:
+                    yield stamp
+        elif isinstance(item, str) and item in attachments:
+            body = items[index + 1] if index + 1 < len(items) else None
+            receipt = body.get("result") if isinstance(body, dict) else None
+            if not isinstance(receipt, dict) or not any(_utc(receipt.get(k)) for k in ("observed_at", "ended_at", "finished_at")):
+                yield attachments[item]
+
+
+def _entry(sn, robot_id, dof, row, stamp):
+    if not stamp or row["source_kind"] not in _SOURCES or row["verdict"] == "未测试":
+        return None
+    data = {key: row[key] for key in _FIELDS if key in row}
+    for key in _FIELDS:
+        limit = 4000 if key in {"actual_result", "criterion", "notes", "soc_summary"} else 256
+        if key in data and len(data[key]) > limit:
+            data[key] = data[key][:limit - 10] + "…（摘要已截短）"
+    data.update(sample_id=sn, robot_id=robot_id, model_dof=dof, row_key=row["row_key"])
+    timestamp = stamp.isoformat()
+    identity = json.dumps([timestamp, data], sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    return dict(row_key=row["row_key"], observed_at=timestamp,
+                record_id=hashlib.sha256(identity).hexdigest(), row=data)
+
+
+def source_clocks(store, sn):
+    attachments = {}
+    for row in store.db.execute("SELECT payload FROM attachments WHERE sn=? AND item=1", (sn,)):
+        attachment = json.loads(row[0])
+        stamp = _utc(attachment.get("created_at"))
+        if stamp:
+            attachments[attachment["sha256"]] = stamp
+    edits = {row["row_key"]: row for row in store.db.execute(
+        "SELECT row_key,changed_at FROM report_edit_history "
+        "WHERE sn=? AND origin='local_edit' ORDER BY sequence", (sn,))}
+    return attachments, edits
+
+
+def _remote_source(store, sn, row, remote):
+    row.update({key: value for key, value in remote["row"].items() if key in _FIELDS and key != "station_id"})
+    reference = f"机器人 {remote['row']['robot_id']} 保存的结果摘要 · {remote['observed_at']} · {remote['record_id']}"
+    if station_id := remote["row"].get("station_id"):
+        reference += f" · 原记录工位 {station_id}"
+    row.update(evidence=reference, robot_summary=reference, original_verdict=row["verdict"],
+               edited=False, source_token=hashlib.sha256(("robot:" + remote["record_id"]).encode()).hexdigest(),
+               record_id=str(uuid5(NAMESPACE_URL, f"rp1-robot-result:{sn}:{row['row_key']}:{remote['record_id']}")))
+    # Record the imported summary and its original identity in the exportable audit.
+    trace.remember_source(store.db, sn, dict(row, evidence_inputs=[remote]))
+
+
+def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, syncing):
+    attachments, edit_times = clocks
+    # SOC captures are supporting evidence; only a human hot-swap conclusion
+    # (or a saved report decision) replaces a previously completed test.
+    timed_inputs = inputs[:1] if row["row_key"] == "SYS-008" else inputs
+    times = list(_input_times(timed_inputs, attachments))
+    last_edit = edit_times.get(row["row_key"])
+    if row["edited"] and last_edit:
+        stamp = _utc(last_edit["changed_at"])
+        if stamp:
+            times.append(stamp)
+    content = row
+    if row["edited"] and not row["source_kind"]:
+        content = dict(row, source_kind="human")
+    local = _entry(sn, robot_id, dof, content, max(times, default=None))
+    if remote and (not local or _rank(remote) > _rank(local)):
+        _remote_source(store, sn, row, remote)
+        local = None
+        if edit and edit["source_token"] == row["source_token"] and last_edit:
+            row.update(json.loads(edit["fields"]), edited=True)
+            local = _entry(sn, robot_id, dof, row, _utc(last_edit["changed_at"]))
+    if syncing:
+        row["_robot_candidate"] = local
+        row["_robot_inputs"] = inputs
+
+
+def _remember(store, sn, remote):
+    for key, entry in remote.items():
+        stamp, record_id = _rank(entry)
+        store.db.execute("""INSERT INTO robot_result_cache VALUES (?,?,?,?,?)
+            ON CONFLICT(sn,row_key) DO UPDATE SET observed_at=excluded.observed_at,
+            record_id=excluded.record_id,payload=excluded.payload
+            WHERE (excluded.observed_at,excluded.record_id) >
+                  (robot_result_cache.observed_at,robot_result_cache.record_id)""",
+            (sn, key, stamp.isoformat(), record_id, trace.encoded(entry)))
+
+
+def _entries(store, sn, robot_id):
+    dof = store.model_dof(sn)
+    entries = []
+    for row in report_rows(store, sn, include_robot_inputs=True):
+        inputs = row.get("_robot_inputs", ())
+        if row.get("_robot_candidate"):
+            entries.append(row["_robot_candidate"])
+        if row["row_key"] == "SYS-013":
+            for hand in inputs:
+                side = hand["side"]
+                child = dict(row, row_key="SYS-013/" + side, level="子项", source_id=side,
+                             test_name=("左手" if side == "left" else "右手") + "动作测试",
+                             started_at=hand["started_at"], ended_at=hand["ended_at"], notes="", operator="",
+                             actual_result=hand["reason"], verdict=hand["verdict"])
+                entry = _entry(sn, robot_id, dof, child, _utc(hand["ended_at"]))
+                if entry:
+                    entries.append(entry)
+        if row.get("zero_reference_summary"):
+            zero = store.zero_reference_check(sn)
+            states = {item["status"] for item in zero["report"]["results"]}
+            child = dict(row, row_key="SYS-006/zero_reference", level="子项", source_id="zero_reference",
+                         test_name="标零位复查", source_kind=zero["source_kind"],
+                         started_at="", ended_at="", operator="", notes="",
+                         verdict="不通过" if "failed" in states else "通过" if states == {"passed"} else "待复核",
+                         actual_result=row["zero_reference_summary"])
+            entry = _entry(sn, robot_id, dof, child, _utc(zero["saved_at"]))
+            if entry:
+                entries.append(entry)
+    return entries
+
+
+def generation(store, sn):
+    with store.lock:
+        row = store.db.execute("SELECT generation FROM record_dirty WHERE sn=?", (sn,)).fetchone()
+        return row[0] if row else 0
+
+
+def is_pending(store, sn):
+    if not sn or store.free_test:
+        return False
+    with store.lock:
+        row = store.db.execute("SELECT synced_generation FROM robot_sample_binding WHERE sample_id=?", (sn,)).fetchone()
+        return generation(store, sn) > (row[0] if row and row[0] is not None else 0)
+
+
+def station_exchange(context, *, sn=None, entries=()):
+    body = {"robot_id": context["robot_id"], "relay_url": context["relay_url"], "entries": list(entries)}
+    if sn is not None:
+        body["sn"] = sn
+    with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
+        response = client.post(_local_url(context["station_url"]) + "/api/v1/station/factory-latest",
+                               headers=station_headers(context), json=body)
+        if response.status_code != 200:
+            try:
+                detail = response.json().get("detail")
+            except (ValueError, AttributeError):
+                detail = None
+            raise ValueError(detail if isinstance(detail, str) else f"读取或保存机器人结果返回 HTTP {response.status_code}")
+        return response.json()
+
+
+def _rank(entry):
+    stamp = _utc(entry.get("observed_at"))
+    if not stamp or not isinstance(entry.get("record_id"), str):
+        raise ValueError("机器人记录缺少有效时间或编号")
+    return stamp, entry["record_id"]
+
+
+def _validate(result, robot_id, expected_sn=None):
+    if not isinstance(result, dict) or result.get("robot_id") != robot_id or "sn" not in result:
+        raise ValueError("机器人最新记录回执身份不符")
+    sn, rows = result["sn"], result.get("entries")
+    if expected_sn is not None and sn != expected_sn:
+        raise ValueError("机器人登记的SN已改变，请重新读取")
+    if not isinstance(rows, list) or (not sn and rows):
+        raise ValueError("机器人摘要列表无效")
+    seen = {}
+    for entry in rows:
+        row = entry.get("row") if isinstance(entry, dict) else None
+        if (not isinstance(row, dict) or row.get("sample_id") != sn or row.get("robot_id") != robot_id
+                or row.get("source_kind") not in _SOURCES or row.get("verdict") not in VERDICTS - {"未测试"}
+                or any(not isinstance(row[k], str) for k in _FIELDS if k in row)
+                or not isinstance(row.get("row_key"), str) or not row["row_key"]
+                or row["row_key"] != entry.get("row_key") or row["row_key"] in seen):
+            raise ValueError("机器人记录归属或来源不符")
+        _rank(entry)
+        seen[row["row_key"]] = entry
+    return seen
+
+
+def synchronize(store, context, *, exchange=station_exchange):
+    """Local durable evidence is the queue. Compare actual result times after every reconnect."""
+    if store.free_test:
+        raise ValueError("自由测试保存在本机临时目录")
+    robot_id = context["robot_id"]
+    result = exchange(context)
+    remote = _validate(result, robot_id)
+    sn = result["sn"]
+    if sn is None:
+        return result, 0
+    if store.validate_sn(sn) != sn or is_free_session(sn):
+        raise ValueError("机器人登记的样品SN无效")
+    with store.lock, store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        store._check_identity(sn, robot_id, "ros2")
+        store.db.execute("INSERT OR IGNORE INTO robot_sample_binding(sample_id,robot_id) VALUES(?,?)", (sn, robot_id))
+        _remember(store, sn, remote)
+        existing = store.db.execute("SELECT dof FROM sn_models WHERE sn=?", (sn,)).fetchone()
+        if existing is None and remote:
+            latest = max(remote.values(), key=_rank)["row"]
+            if latest.get("model_dof") in (24, 28):
+                store.db.execute("INSERT INTO sn_models VALUES(?,?)", (sn, latest["model_dof"]))
+        local = _entries(store, sn, robot_id)
+        version = generation(store, sn)
+    changes = [e for e in local if e["row_key"] not in remote or _rank(e) > _rank(remote[e["row_key"]])]
+    if changes:
+        result = exchange(context, sn=sn, entries=changes)
+        remote = _validate(result, robot_id, sn)
+        for e in changes:
+            if e["row_key"] not in remote or _rank(remote[e["row_key"]]) < _rank(e):
+                raise ValueError("机器人尚未确认最新记录，等待重试")
+    with store.lock, store.db:
+        store.db.execute("BEGIN IMMEDIATE")
+        unchanged = generation(store, sn) == version
+        _remember(store, sn, remote)
+        if unchanged:
+            version = generation(store, sn)
+        store.db.execute("UPDATE robot_sample_binding SET synced_generation=max(coalesce(synced_generation,0),?) "
+                         "WHERE sample_id=? AND robot_id=?", (version, sn, robot_id))
+    return result, version

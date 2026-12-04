@@ -9,6 +9,16 @@ import hashlib
 import json
 import math
 from pathlib import Path
+if __package__:
+    from .postzero_reader import RP134_ZERO, RP134_ROBOT
+else:  # In-memory SSH helper.
+    from postzero_reader import RP134_ZERO, RP134_ROBOT
+
+
+RP134_OFFSETS = {
+    "left_knee_joint": 0.0374, "right_knee_joint": -0.0374,
+    "left_wrist_roll_joint": 2.5879, "right_wrist_roll_joint": -2.5879,
+}
 
 # Frozen from the individually hashed local deploy files. No YAML parser or SDK.
 _PROFILES = json.loads(r'''{"24":{"robot_config_path":"src/inference/robots/rp1_24dof/robot.yaml","robot_config_sha256":"9f1ff9c6b7399b6b82e280304a008b50222cbbdfdba1bf806c07742b13a8428a","zero_config_path":"scripts/config/set_zero_rp1_24dof.yaml","zero_config_sha256":"81f9a92fa9cf0e91273fbb5817acea2566a298fe8ee06eb5ef6c0e1fd8c5a9a5","motors":{"motor_id":[2,3,4,5,6,7,1,2,3,4,5,6,7,1,1,2,3,4,5,1,2,3,4,5],"motor_interface_type":["canfd","canfd","canfd","canfd"],"motor_interface":["can1","can2","can0","can3"],"motor_num":[7,7,5,5],"motor_type":["LRO","LRO","LRO","LRO"],"motor_model":[3,3,2,3,1,1,3,3,3,2,3,1,1,3,2,1,1,1,1,2,1,1,1,1],"motor_zero_offset":[-2.8623,2.6157,-2.7541,0.0723,0.488,-0.763,2.9102,2.8623,-2.6157,2.7541,-0.0723,-0.7696,0.4932,0.0,2.8894,2.9931,2.8798,-1.5966,2.7881,-2.8894,-2.9931,-2.8798,1.5966,-2.7881],"master_id_offset":16},"robot":{"motor_sign":[1,1,1,1,1,1,-1,1,1,1,1,1,1,-1,1,1,1,1,1,1,1,1,1,1],"urdf2motor":[0,1,2,3,4,5,7,8,9,10,11,12,13,6,14,15,16,17,18,19,20,21,22,23],"close_chain_motor_idx":[4,5,11,12],"type":"rp1"}},"28":{"robot_config_path":"src/inference/robots/rp1/robot.yaml","robot_config_sha256":"0cdc96af415557a62ea93508af31d31b7fb3a359b053493f0b3c2efb446e9588","zero_config_path":"scripts/config/set_zero_rp1.yaml","zero_config_sha256":"a91ef44a2d83083765802f75cfa5af83708ada9f9c5dccc356e6c7122dff877f","motors":{"motor_id":[2,3,4,5,6,7,1,2,3,4,5,6,7,1,1,2,3,4,5,6,7,1,2,3,4,5,6,7],"motor_interface_type":["canfd","canfd","canfd","canfd"],"motor_interface":["can1","can2","can0","can3"],"motor_num":[7,7,7,7],"motor_type":["LRO","LRO","LRO","LRO"],"motor_model":[3,3,2,3,1,1,3,3,3,2,3,1,1,3,2,1,1,1,1,0,0,2,1,1,1,1,0,0],"motor_zero_offset":[-2.8623,2.6157,-2.7541,0.0723,0.488,-0.763,2.9102,2.8623,-2.6157,2.7541,-0.0723,-0.7696,0.4932,0.0,2.8894,2.9931,2.8798,-1.5966,2.7881,0.0,0.0,-2.8894,-2.9931,-2.8798,1.5966,-2.7881,0.0,0.0],"master_id_offset":16},"robot":{"motor_sign":[1,1,1,1,1,1,-1,1,1,1,1,1,1,-1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"urdf2motor":[0,1,2,3,4,5,7,8,9,10,11,12,13,6,14,15,16,17,18,19,20,21,22,23,24,25,26,27],"close_chain_motor_idx":[4,5,11,12],"type":"rp1"}}}''')
@@ -110,7 +120,7 @@ def _match_motors(motors, expected):
             raise ValueError("电机软件偏移与版本绑定配置不符")
 
 
-def version_bound_mapping(dof, motors=None, *, root=None):
+def version_bound_mapping(dof, motors=None, *, root=None, configuration_sha256=None):
     """Return a fresh candidate named binding; optionally verify deploy files.
 
     ``motors`` follows postzero_reader.load_configuration()'s physical entries.
@@ -120,11 +130,24 @@ def version_bound_mapping(dof, motors=None, *, root=None):
     """
     profile = _profile(dof)
     physical = _physical(profile)
+    modern = configuration_sha256 == RP134_ZERO[dof]
+    if configuration_sha256 not in (None, profile["zero_config_sha256"], RP134_ZERO[dof]):
+        raise ValueError("未知标零配置")
+    if modern:
+        deploy_names = _names(dof)
+        for joint, offset in RP134_OFFSETS.items():
+            index = profile["robot"]["urdf2motor"][deploy_names.index(joint)]
+            physical[index]["software_offset_rad"] = offset
     if motors is not None:
         _match_motors(motors, physical)
     sources = dict(_SOURCE_SHA256)
     sources[profile["robot_config_path"]] = profile["robot_config_sha256"]
     sources[profile["zero_config_path"]] = profile["zero_config_sha256"]
+    if modern:
+        sources[profile["robot_config_path"]] = RP134_ROBOT[dof]
+        sources[profile["zero_config_path"]] = RP134_ZERO[dof]
+        sources["src/inference/src/robot_interface.cpp"] = (
+            "9b8d4089cc472f2c782fa9282de828a4940cab17d39330b8daa040546b71c3ad")
     if root is not None:
         if motors is None:
             raise ValueError("机器人版本核对必须提供当前电机列表")
@@ -215,7 +238,12 @@ def encoder_observation_mapping(dof, motors, root):
     try:
         base = Path(root).resolve(strict=True)
         relative = profile["robot_config_path"]
-        if _encoder_source_digest(base, relative) != _UNVERIFIED_POLICY_CONFIG_SHA256[dof]:
+        robot_digest = _encoder_source_digest(base, relative)
+        if robot_digest == RP134_ROBOT[dof]:
+            return _encoder_observation_binding(
+                version_bound_mapping(dof, motors, root=base, configuration_sha256=RP134_ZERO[dof]),
+                policy_gains=False)
+        if robot_digest != _UNVERIFIED_POLICY_CONFIG_SHA256[dof]:
             return _encoder_observation_binding(
                 version_bound_mapping(dof, motors, root=base), policy_gains=False)
         bound = _encoder_observation_binding(
@@ -229,11 +257,20 @@ def encoder_observation_mapping(dof, motors, root):
     return bound
 
 
+def _expected_binding(dof, sources):
+    zero_path = _profile(dof)["zero_config_path"]
+    if not isinstance(sources, dict):
+        raise ValueError("缺少标零配置来源")
+    if sources.get(zero_path) == RP134_ZERO[dof]:
+        return version_bound_mapping(dof, configuration_sha256=RP134_ZERO[dof])
+    return version_bound_mapping(dof)
+
+
 def _validated(mapping, *, expected=None):
     if not isinstance(mapping, dict):
         raise ValueError("需要版本绑定标定映射")
     if expected is None:
-        expected = version_bound_mapping(mapping.get("dof"))
+        expected = _expected_binding(mapping.get("dof"), mapping.get("source_sha256"))
     for key in ("schema_version", "source_kind", "candidate", "hardware_verified", "dof",
                 "joint_names", "deploy_joint_names", "motors", "rows", "closed_chain_pairs",
                 "joint_motor_indices", "motor_sign", "urdf2motor", "close_chain_motor_idx",
@@ -400,7 +437,7 @@ def encoder_joint_angle(mapping, joint, samples, previous=None):
     dof = mapping.get("dof")
     relative = _profile(dof)["robot_config_path"]
     expected = _encoder_observation_binding(
-        version_bound_mapping(dof),
+        _expected_binding(dof, mapping["source_sha256"]),
         policy_gains=mapping["source_sha256"].get(relative) == _UNVERIFIED_POLICY_CONFIG_SHA256[dof])
     _validated(mapping, expected=expected)
     row = next((row for row in mapping["rows"] if row["name"] == joint), None)

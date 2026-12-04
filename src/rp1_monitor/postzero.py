@@ -10,13 +10,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
+from .postzero_reader import LEGACY_ZERO as CONFIGURATION_SHA256, supported_zero
+
 SCHEMA = "rp1.postzero.v1"
 MAX_LINE_BYTES = 64 * 1024
 MAX_RECORD_BYTES = 512 * 1024
-CONFIGURATION_SHA256 = {
-    24: "81f9a92fa9cf0e91273fbb5817acea2566a298fe8ee06eb5ef6c0e1fd8c5a9a5",
-    28: "a91ef44a2d83083765802f75cfa5af83708ada9f9c5dccc356e6c7122dff877f",
-}
 EVENT_KEYS = {
     "metadata": {"type", "schema", "session_id", "dof", "source_kind", "position_basis",
                  "timestamp_basis", "firmware109_verified", "protocol_evidence", "started_monotonic_ns",
@@ -107,7 +105,7 @@ def validate_metadata(event, dof=None, session_id=None, capture_mode=None):
         raise ValueError("复查机型不匹配")
     if session_id is not None and event["session_id"] != session_id:
         raise ValueError("复查会话不匹配")
-    if event.get("configuration_sha256") != CONFIGURATION_SHA256[event["dof"]]:
+    if not supported_zero(event["dof"], event.get("configuration_sha256")):
         raise ValueError("复查配置哈希无效")
     _integer(event.get("started_monotonic_ns"), 1, 2**63 - 1)
     affinity = event.get("affinity")

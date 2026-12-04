@@ -551,6 +551,12 @@ class FactoryPanel(QScrollArea):
 
             self.local_records = LocalRecordsPage(self)
             self.work_tabs.addTab(self.local_records, "本机测试记录")
+            from .desktop_robot_results import RobotResultsPanel
+
+            self.robot_results = RobotResultsPanel(self)
+            layout.insertWidget(2, self.robot_results.status)
+            self.work_tabs.addTab(self.robot_results, "机器人最新结果")
+            self.duration_timer.timeout.connect(self.robot_results.poll)
         layout.addWidget(self.notice)
         layout.addWidget(_text(f"自由测试临时目录：{self.store.directory}" if free_test else
                                f"本地目录：{self.store.directory}"))
@@ -779,6 +785,10 @@ class FactoryPanel(QScrollArea):
             self._open_checked_sn(sn, model)
 
     def _open_checked_sn(self, sn, model):
+        remote = getattr(self, "robot_results", None)
+        if remote and remote.sample and sn != remote.sample and remote._connection()[0] == remote.key:
+            self.notice.setText(f"已连接机器人登记的样品 SN 为 {remote.sample}，请在本机测试记录中查看其他样品。")
+            return
         try:
             if sn not in {row["sn"] for row in self.store.roster()}:
                 self.store.set_model_dof(sn, model)
@@ -803,6 +813,7 @@ class FactoryPanel(QScrollArea):
             self.key_data_note.setText("已切换SN，请选择本SN的记录查看关键统计。")
             self.curve_note.setText("已切换SN，请选择对应日志查看曲线。电脑原文件保留。")
         self.sn = sn
+        self._update_manual_origin()
         self.model.blockSignals(True)
         self.model.setCurrentIndex(self.model.findData(self.store.model_dof(sn)))
         self.model.blockSignals(False)
@@ -1240,19 +1251,35 @@ class FactoryPanel(QScrollArea):
         self._job(lambda: self.store.save_functional_check(sn, "remote_estop", status,
             "人员点击确认现场急停测试结果；急停切断电机电源，主控保持供电。"), saved)
 
+    def _update_manual_origin(self):
+        frame = self.live_frame
+        if frame is not None and not isinstance(frame, dict):
+            frame = frame.model_dump()
+        if (self.sn and frame and frame.get("robot_id") and frame.get("source_kind") in {"ros2", "simulated"}
+                and (frame.get("upload") or {}).get("collector_connected") is not False):
+            self.store.manual_preview = (self.sn, frame["robot_id"], frame["source_kind"])
+        else:
+            self.store.manual_preview = None
+
     def set_frame(self, frame):
         if self.closing or self.closed:
             return
         self.live_frame = frame
         self.live_frame_received = time.monotonic()
+        self._update_manual_origin()
         if hasattr(self, "workbench"):
             self.workbench.refresh_status()
         if self.battery_swap_dialog:
             self.battery_swap_dialog.set_frame(frame)
 
     def mark_disconnected(self):
+        if self.closing or self.closed:
+            return
         self.live_frame = None
         self.live_frame_received = None
+        self._update_manual_origin()
+        if hasattr(self, "robot_results"):
+            self.robot_results.disconnected()
         if self.tunnel is None:
             self._motion_epoch += 1
             self._motion_problem = "主界面连接已断开"
@@ -2321,7 +2348,8 @@ class FactoryPanel(QScrollArea):
         if self.battery_swap_dialog:
             self.battery_swap_dialog.reject()
         self.duration_timer.stop()
-        if self.busy or self.board_queue or self._motion_worker is not None:
+        if (self.busy or self.board_queue or self._motion_worker is not None
+                or getattr(getattr(self, "robot_results", None), "worker", None)):
             self._drain_board_sync()
             return False
         if self.tunnel:

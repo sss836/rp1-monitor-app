@@ -3,6 +3,7 @@
 import json
 import logging
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from . import __version__
@@ -14,13 +15,15 @@ class NativePlatformError(BridgeError):
     def __init__(self, code, status=None):
         super().__init__(code, status)
         messages = {
-            "password_login_disabled": "请使用飞书扫码登录量产系统。",
+            "password_login_disabled": "量产服务尚未启用个人账号登录，请联系后台管理员。",
+            "mfg_password_reset_by_admin": "请联系量产后台管理员重置个人账号密码。",
+            "login_rate_limited": "登录尝试过于频繁，请稍后使用个人账号重试。",
+            "https_required": "量产账号登录需要 HTTPS 和受信任的服务器证书。",
             "review_in_feishu_only": "请在飞书审批中审核。",
             "simulated_not_accepted": "模拟数据不能上传到量产台账。",
             "upload_version_too_old": "当前版本过低，任务保留，请先升级上位机后重试。",
             "sn_domain_mismatch": "请核对 SN 测试性质并登录对应系统。",
             "idempotency_conflict": "内容与原提交不一致，请重新核实后提交。",
-            "desktop_login_timeout": "扫码登录已超时，请重新登录。",
             "sn_plan_exception_required": "该 SN 不在量产计划中，请先登记班组长姓名和原因。",
             "sn_plan_model_mismatch": "计划机型与已选机型不符，请核对实物。",
             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
@@ -45,6 +48,8 @@ class NativePlatformError(BridgeError):
             "recording_export_directory_full": "导出证据目录达到磁盘预算；未删除已有证据，请检查存储空间。",
             "recording_export_disk_reserve": "磁盘可用空间不足预留预算，已停止导出并移除未完成副本。",
             "recording_not_ended": "只能导出已经封口的PostgreSQL记录；此状态不代表硬件测试完成。",
+            "factory_robot_identity_mismatch": "填写的机器人编号与本地样品绑定不同，请核对后提交。",
+            "invalid_selected_cases": "请重新预览并勾选原 CSV 中已有的整机项目。",
             "factory_csv_changed_since_preview": "结果CSV与核实预览时的SHA256不同；未创建上传任务，请重新预览核实。",
             "csv_file_required": "请选择原17列整机结果CSV文件，文件名须以.csv结尾。",
             "invalid_17_column_csv": "结果文件须保持原17列顺序，最多1000行数据，每字段不超过65536字符；未上传。",
@@ -65,6 +70,10 @@ class NativePlatformError(BridgeError):
 
 class PlatformSessionClient(JsonHttpClient):
     def __init__(self, url, *, ca_file=None, allow_http=False, timeout=15, system="RD", workstation_type=None):
+        parts = urlsplit(url)
+        if system == "MFG" and parts.scheme != "https" and not (
+                allow_http and parts.scheme == "http" and parts.hostname in {"127.0.0.1", "::1", "localhost"}):
+            raise NativePlatformError("https_required")
         super().__init__(url, ca_file=ca_file, allow_http=allow_http, timeout=timeout,
                          response_bytes=MAX_RESPONSE_BUDGET_BYTES)
         self._ca_file, self._allow_http = ca_file, allow_http
@@ -153,6 +162,9 @@ class PlatformSessionClient(JsonHttpClient):
         if not isinstance(user, dict) or not user.get("id") or user.get("kind") != "HUMAN":
             self.clear()
             raise NativePlatformError("invalid_login_response")
+        if self.system == "RD" and user.get("system") not in {None, "RD"}:
+            self.clear()
+            raise NativePlatformError("invalid_login_response")
         if self.system == "MFG" and (user.get("system") != "MFG"
                 or not isinstance(user.get("mfg_roles"), list)
                 or not all(isinstance(item, str) for item in user["mfg_roles"])):
@@ -173,26 +185,34 @@ class PlatformSessionClient(JsonHttpClient):
         self.generation += 1
         return self.session()
 
-    def desktop_token_login(self, code, code_verifier):
+    def login(self, username, password, *, workstation=None):
+        if self.session()["authenticated"]:
+            self.logout()
         self.clear()
-        if self.system != "MFG":
-            raise NativePlatformError("invalid_login_response")
-        return self._adopt(self.call("POST", "/api/v1/auth/desktop/token",
-                                     payload={"code": code, "code_verifier": code_verifier}, public=True))
+        body = {"username": username, "password": password}
+        if self.system == "MFG" and workstation:
+            from .factory_bridge import source_id
 
-    def login(self, username, password):
-        if self.system == "MFG":
-            raise NativePlatformError("password_login_disabled", 410)
+            body["workstation"] = source_id(workstation)
         with registry.using(password):
-            self.clear()
-            return self._adopt(self.call(
-                "POST", "/api/v1/auth/login", payload={"username": username, "password": password}, public=True,
-            ))
+            try:
+                return self._adopt(self.call("POST", "/api/v1/auth/login", payload=body, public=True))
+            except Exception:
+                self.clear()
+                raise
 
     def current_me(self):
-        return self._adopt(self.call("GET", "/api/v1/auth/me"))
+        previous = self.session()["user"] or {}
+        response = self.call("GET", "/api/v1/auth/me")
+        current = response.get("user") if isinstance(response, dict) else None
+        if not isinstance(current, dict) or current.get("id") != previous.get("id"):
+            self.clear()
+            raise NativePlatformError("invalid_login_response")
+        return self._adopt(response)
 
     def change_password(self, current_password, new_password):
+        if self.system == "MFG":
+            raise NativePlatformError("mfg_password_reset_by_admin")
         with registry.using(current_password, new_password):
             self.call("POST", "/api/v1/auth/change-password", payload={
                 "current_password": current_password, "new_password": new_password,

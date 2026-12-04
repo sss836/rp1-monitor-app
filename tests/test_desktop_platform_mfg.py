@@ -6,7 +6,7 @@ from rp1_monitor.desktop_platform import PlatformMonitorWindow, platform_link
 from rp1_monitor.platform_settings import PlatformSettings
 
 
-def test_station_lock_and_scan_cancellation(app, tmp_path, monkeypatch):  # noqa: F811
+def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):  # noqa: F811
     state = tmp_path / "station-platform"
     settings = PlatformSettings(state)
     settings.set_password("test-only-phrase")
@@ -14,18 +14,29 @@ def test_station_lock_and_scan_cancellation(app, tmp_path, monkeypatch):  # noqa
     assert settings.path.stat().st_mode & 0o777 == 0o600
     assert "test-only-phrase" not in settings.path.read_text()
     service = MockPlatform()
-    service.block_action = "desktop_login"
+    service.login_session = {**service.login_session, "system": "MFG",
+                             "can_submit_factory": True, "can_submit_research": False,
+                             "user": {**service.login_session["user"], "name": "合成用户"}}
     w = PlatformMonitorWindow("http://127.0.0.1:1", platform_service=service,
                               platform_state_directory=state, factory_directory=tmp_path / "factory")
     w.show()
     try:
-        assert not w.login_system.isEnabled() and w.username_edit.isHidden()
+        assert not w.login_system.isEnabled() and w.username_edit.isVisible() and w.password_edit.isVisible()
         w.login()
-        wait_for(app, service.entered.is_set)
-        assert w.scan_cancel.isVisible()
-        w.scan_cancel.click()
+        assert not service.calls and "个人账号" in w.platform_notice.text()
+        w.username_edit.setText("test-operator")
+        w.password_edit.setText("test-account-password")
+        w.login()
         wait_for(app, lambda: w.platform_worker is None)
-        assert service.cancel_count == 1
+        assert service.calls[:2] == [
+            ("configure", {"url": "https://mfg.invalid", "ca_file": None, "system": "MFG", "workstation_type": "MFG"}),
+            ("login", {"username": "test-operator", "password": "test-account-password", "workstation": "SYNTHETIC-PC"}),
+        ]
+        assert not w.password_edit.text() and "test-account-password" not in settings.path.read_text()
+        assert "合成用户" in w.account_label.text() and w.research_nav.isHidden()
+        w.logout()
+        wait_for(app, lambda: w.platform_worker is None)
+        assert not w.username_edit.text() and not w.session["authenticated"]
         monkeypatch.setattr("rp1_monitor.desktop_platform.QInputDialog.getText", lambda *a: ("test-only-phrase", True))
         w._unlock_station()
         assert w.login_system.isEnabled()

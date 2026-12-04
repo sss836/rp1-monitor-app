@@ -8,16 +8,17 @@ import json
 import shlex
 from pathlib import Path
 
+from .postzero_reader import LEGACY_ZERO, RP134_ZERO, RP134_ROBOT
 from .ssh_transport import parse_ssh_target
 
 CALIBRATION_ROOT = "/home/robo/roboparty_deploy"
 CALIBRATION_SCRIPT = CALIBRATION_ROOT + "/scripts/set_zero.py"
 CALIBRATION_CONFIG = CALIBRATION_ROOT + "/scripts/config/set_zero_rp1_24dof.yaml"
 CALIBRATION_SCRIPT_SHA256 = "5103d897636801c471a0670deff9b7ac70cc3d5d781a8aa065a82f8a27faa921"
-CALIBRATION_CONFIG_SHA256 = "81f9a92fa9cf0e91273fbb5817acea2566a298fe8ee06eb5ef6c0e1fd8c5a9a5"
+CALIBRATION_CONFIG_SHA256 = LEGACY_ZERO[24]
 CALIBRATION_CONFIRMATION = "CALIBRATE 24"
 CALIBRATION_CONFIG_28 = CALIBRATION_ROOT + "/scripts/config/set_zero_rp1.yaml"
-CALIBRATION_CONFIG_28_SHA256 = "a91ef44a2d83083765802f75cfa5af83708ada9f9c5dccc356e6c7122dff877f"
+CALIBRATION_CONFIG_28_SHA256 = LEGACY_ZERO[28]
 CALIBRATION_RUNTIME_RECEIPT = "/home/robo/.local/state/rp1-monitor/calibration/runtime-build.json"
 CALIBRATION_DRIVER_SOURCE_SHA256 = {
     "src/motors/src/drivers/lro/lro_motor_driver.cpp":
@@ -86,6 +87,10 @@ def preflight_parameters(robot_id, dof=24):
         "CONFIG": CALIBRATION_CONFIG if dof == 24 else CALIBRATION_CONFIG_28,
         "SCRIPT_SHA256": CALIBRATION_SCRIPT_SHA256,
         "CONFIG_SHA256": CALIBRATION_CONFIG_SHA256 if dof == 24 else CALIBRATION_CONFIG_28_SHA256,
+        "NEW_CONFIG_SHA256": RP134_ZERO[dof],
+        "NEW_ROBOT_SHA256": RP134_ROBOT[dof],
+        "ROBOT_CONFIG": CALIBRATION_ROOT + "/src/inference/robots/"
+                        + ("rp1_24dof" if dof == 24 else "rp1") + "/robot.yaml",
         "CONFIRMATION": f"CALIBRATE {dof}",
         "DOF": dof,
         "EXPECTED_COUNTS": [7, 7, 5, 5] if dof == 24 else [7, 7, 7, 7],

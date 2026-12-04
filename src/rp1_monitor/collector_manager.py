@@ -11,8 +11,9 @@ from pathlib import Path, PurePosixPath
 
 from .ssh_transport import check_host_key, parse_ssh_target
 
-ACTIONS = {"status", "install", "update", "start", "stop", "uninstall"}
+ACTIONS = {"status", "install", "update", "start", "stop", "uninstall", "set_sample_sn"}
 MAX_BUNDLE_BYTES = 128 * 1024 * 1024
+_UNREAD = object()
 
 
 def default_bundle_path():
@@ -30,7 +31,7 @@ def _runtime_command():
         "try:\n"
         " request=json.loads(sys.stdin.read())\n result=namespace['main'](request)\n"
         "except Exception as error:\n result={'ok':False,'error':str(error)}\n"
-        "print(json.dumps(result,ensure_ascii=False))\n"
+        "print(json.dumps(result,ensure_ascii=False,separators=(',',':')))\n"
     )
     import shlex
 
@@ -131,12 +132,19 @@ class CollectorManager:
                     output.write(data)
         return {"bundle_id": bundle_id, "bundle_sha256": digest}
 
-    def _request(self, request):
-        channel = self.transport.open_session(timeout=10)
+    @staticmethod
+    def request_over_ssh(transport, request):
+        limit = (9 if request["action"] == "factory-latest" else 2) * 1024**2
+        body = json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        if len(body) > limit:
+            raise ValueError("采集端管理请求超过上限")
+        channel = transport.open_session(timeout=10)
         raw_out, raw_err = bytearray(), bytearray()
         try:
             channel.exec_command(_runtime_command())
-            channel.sendall(json.dumps(request).encode("utf-8"))
+            if request["action"] == "factory-latest":
+                channel.settimeout(15)
+            channel.sendall(body)
             channel.shutdown_write()
             deadline = time.monotonic() + (240 if request["action"] in {"install", "update"} else 45)
             while True:
@@ -144,7 +152,7 @@ class CollectorManager:
                     raw_out.extend(channel.recv(65536))
                 if channel.recv_stderr_ready():
                     raw_err.extend(channel.recv_stderr(65536))
-                if len(raw_out) + len(raw_err) > 2 * 1024 * 1024:
+                if len(raw_out) + len(raw_err) > limit:
                     raise ValueError("采集端管理响应超过上限，请检查机器人安装日志")
                 if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
                     break
@@ -173,7 +181,11 @@ class CollectorManager:
         finally:
             channel.close()
 
-    def run(self, action, bundle_path=None, robot_id="", confirm_delete=False):
+    def _request(self, request):
+        return self.request_over_ssh(self.transport, request)
+
+    def run(self, action, bundle_path=None, robot_id="", confirm_delete=False, *,
+            sample_sn=None, expected_sample_sn=_UNREAD):
         if action not in ACTIONS:
             raise ValueError("不支持的采集端操作")
         if action == "uninstall" and confirm_delete is not True:
@@ -184,6 +196,16 @@ class CollectorManager:
             request["robot_id"] = robot_id
         if action == "uninstall":
             request["confirm_delete"] = True
+        if action in {"install", "set_sample_sn"}:
+            from .factory_store import _sn
+
+            request["sample_sn"] = _sn(sample_sn)
+        elif sample_sn is not None:
+            raise ValueError("修改样品 SN 请使用单独的登记操作")
+        if action == "set_sample_sn":
+            if expected_sample_sn is _UNREAD or not robot_id:
+                raise ValueError("登记样品 SN 前请刷新状态并核对机器人编号")
+            request["expected_sample_sn"] = expected_sample_sn
         bundle = None
         if action in {"install", "update"}:
             bundle = Path(bundle_path) if bundle_path else default_bundle_path()
