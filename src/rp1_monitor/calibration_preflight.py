@@ -71,14 +71,31 @@ def check_processes(proc=Path("/proc")):
 
 
 def check_files(*, require_driver=True):
-    for filename, expected in ((SCRIPT, SCRIPT_SHA256), (CONFIG, CONFIG_SHA256)):
+    def reviewed_bytes(filename, expected):
         path = Path(filename)
         if str(path.resolve()) != filename or not path.is_file():
             raise ValueError("标定文件路径与审查版本不符")
-        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+        raw = path.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest not in expected:
             raise ValueError("标定脚本或配置已变化，请先重新审查：" + filename)
+        return raw, digest
+
+    reviewed_bytes(SCRIPT, (SCRIPT_SHA256,))
+    raw, digest = reviewed_bytes(CONFIG, (CONFIG_SHA256, NEW_CONFIG_SHA256))
     import yaml  # Parse data only; never import motors_py during preflight.
-    validate_configuration(yaml.safe_load(Path(CONFIG).read_text(encoding="utf-8")))
+    config = yaml.safe_load(raw)
+    validate_configuration(config)
+    robot = Path(ROBOT_CONFIG)
+    if digest == NEW_CONFIG_SHA256:
+        reviewed_bytes(ROBOT_CONFIG, (NEW_ROBOT_SHA256,))
+    elif robot.exists():
+        if robot.resolve() != robot or not robot.is_file():
+            raise ValueError("机器人关节配置路径与审查版本不符")
+        document = yaml.safe_load(robot.read_bytes())
+        motors = document.get("motors") if isinstance(document, dict) else None
+        if not isinstance(motors, dict) or motors.get("motor_zero_offset") != config["motor_zero_offset"]:
+            raise ValueError("标零配置与 inference 的电机偏移不匹配")
     driver = (Path(ROOT) / "install/roboparty_motors/lib"
               / ("python%d.%d" % sys.version_info[:2]) / "site-packages")
     if require_driver and not any(driver.glob("motors_py*.so")):
@@ -86,6 +103,7 @@ def check_files(*, require_driver=True):
     if not all((Path("/sys/class/net") / name).exists()
                for name in ("can0", "can1", "can2", "can3")):
         raise ValueError("四路CAN接口不完整；不会自动配置或启用接口")
+    return digest
 
 
 def check_runtime(*, build_if_needed=False):
@@ -116,7 +134,9 @@ def main():
     check_files(require_driver=False)
     check_processes()
     check_runtime(build_if_needed=True)
-    check_files()
+    confirmed_digest = check_files()
+    revision = "RP1.3.4" if confirmed_digest == NEW_CONFIG_SHA256 else "旧版"
+    print("标零偏移配置：" + revision + "，请与实物修订号核对。", flush=True)
     print("\n目标标签：" + ROBOT_ID + "；远端主机：" + socket.gethostname(), flush=True)
     print("上位机核对的%d关节LRO配置：" % DOF + CONFIG, flush=True)
     print("配置及脚本哈希与上位机核对版本一致，不代表已核验实际电机接线和摆位。", flush=True)
@@ -131,7 +151,8 @@ def main():
     if answer != CONFIRMATION:
         print("已取消，未启动电机标定。", flush=True)
         return
-    check_files()
+    if check_files() != confirmed_digest:
+        raise ValueError("现场确认后标零配置发生变化")
     check_processes()
     check_runtime()
     os.chdir(ROOT)

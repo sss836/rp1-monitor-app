@@ -807,6 +807,8 @@ class ControlSession:
         plan = manual_check_plan.validate_manual_plan(command.get("plan"), self.dof)
         self.tick()
         mapping = joint_mapping.version_bound_mapping(self.dof, self.motors, root=reader.ROOT)
+        if plan["zero_configuration_sha256"] not in mapping["source_sha256"].values():
+            raise ValueError("人工检查计划与当前标零配置不符")
         self.tick()
         if plan["joint_names"] != mapping["joint_names"]:
             raise ValueError("人工检查关节名称与deploy映射不符")

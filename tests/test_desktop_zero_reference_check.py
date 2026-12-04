@@ -10,6 +10,8 @@ from PySide6.QtWidgets import QApplication
 
 from rp1_monitor import desktop_joint_angle_monitor
 from rp1_monitor.desktop_joints import JointInspectionPanel
+from rp1_monitor.postzero_reader import RP134_ZERO
+from rp1_monitor.zero_reference_check import ZeroReferenceCheck
 from rp1_monitor.postzero import CONFIGURATION_SHA256
 
 
@@ -34,14 +36,15 @@ class FakeWorker(QObject):
         self.received.emit(dict(type=kind, session_id=self.session_id, **fields))
 
 
-@pytest.fixture
-def dialog_setup(monkeypatch, tmp_path):
+@pytest.fixture(params=[(24, False), (28, False), (24, True), (28, True)])
+def dialog_setup(monkeypatch, tmp_path, request):
+    dof, modern = request.param
     app = QApplication.instance() or QApplication([])
     known_hosts = tmp_path / "known_hosts"
     known_hosts.touch()
     connection = dict(robot_id="RP1-A", target="robo@192.168.137.250", connected=True, known_hosts=known_hosts)
     context = dict(robot_id="RP1-A", stream_id=str(uuid4()), source_kind="ros2", connected=True,
-                   can_preflight=True, configured_dof=24)
+                   can_preflight=True, configured_dof=dof)
     monkeypatch.setattr(desktop_joint_angle_monitor, "JointAngleWorker", FakeWorker)
     archived = []
 
@@ -52,8 +55,9 @@ def dialog_setup(monkeypatch, tmp_path):
     panel = JointInspectionPanel(lambda: connection)
     panel.calibration_context = lambda: context
     panel.show()
-    panel.open_zero_reference_check("sample-24", save)
+    panel.open_zero_reference_check(f"sample-{dof}", save, dof=dof)
     dialog = panel.zero_reference_dialog
+    dialog.test_digest = (RP134_ZERO if modern else CONFIGURATION_SHA256)[dof]
     app.processEvents()
     try:
         yield panel, dialog, context, archived
@@ -75,24 +79,25 @@ def start(dialog):
     dialog.site_ready.setChecked(True)
     dialog.reader.start.click()
     worker = dialog.reader.worker
-    assert worker.dof == 24
+    assert worker.dof == dialog.dof
     assert dialog.reader.password.text() == ""
-    rows = dialog.engine.report()["results"]
-    worker.send("metadata", dof=24, joint_names=[row["joint"] for row in rows],
-                configuration_sha256=CONFIGURATION_SHA256[24])
+    assert dialog.engine is None
+    rows = ZeroReferenceCheck(worker.dof, dialog.test_digest).report()["results"]
+    worker.send("metadata", dof=worker.dof, joint_names=[row["joint"] for row in rows],
+                configuration_sha256=dialog.test_digest)
     return worker
 
 
 def frame(worker, sequence, *, valid=True, received_ns=None):
     frame_ns = sequence * 1_000_000_000
-    stamps = [frame_ns - (24 - index) * 1_000_000 for index in range(24)]
+    stamps = [frame_ns - (worker.dof - index) * 1_000_000 for index in range(worker.dof)]
     worker.send(
         "frame", sequence=sequence, frame_monotonic_ns=frame_ns, sweep_s=1.0,
-        positions_deg=[1.25 if valid else None] * 24,
-        rx_monotonic_ns=stamps if valid else [None] * 24,
-        raw_angles_deg=[0.0 if valid else None] * 24,
-        raw_rx_monotonic_ns=stamps if valid else [None] * 24,
-        raw_received_at=[f"2026-11-12T04:00:{sequence:02d}.000001000Z" if valid else None] * 24,
+        positions_deg=[1.25 if valid else None] * worker.dof,
+        rx_monotonic_ns=stamps if valid else [None] * worker.dof,
+        raw_angles_deg=[0.0 if valid else None] * worker.dof,
+        raw_rx_monotonic_ns=stamps if valid else [None] * worker.dof,
+        raw_received_at=[f"2026-11-12T04:00:{sequence:02d}.000001000Z" if valid else None] * worker.dof,
         pc_received_monotonic_ns=received_ns if received_ns is not None else time.monotonic_ns(),
     )
 
@@ -120,7 +125,8 @@ def test_confirmed_samples_advance_and_archive_to_original_sn(dialog_setup):
     worker.finished.emit()
     assert len(archived) == 1
     record = archived[0]
-    assert record["sn"] == "sample-24" and record["stream_id"] == context["stream_id"]
+    assert record["configuration_sha256"] == dialog.test_digest
+    assert record["sn"] == f"sample-{worker.dof}" and record["stream_id"] == context["stream_id"]
     assert record["report"]["results"][0]["status"] == "passed"
     assert record["report"]["phase"] != "complete"
 

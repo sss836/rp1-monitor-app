@@ -20,9 +20,9 @@ from PySide6.QtWidgets import (
 from .desktop_joint_angle_monitor import JointAngleMonitor
 from .desktop_manual_check import joint_title
 from .desktop_postzero import _label
+from .postzero_reader import RP134_ZERO
 from .zero_reference_check import ZeroReferenceCheck
 
-DOF = 24
 STATUSES = {
     "pending": "未检查",
     "awaiting_confirmation": "待确认工装",
@@ -63,8 +63,9 @@ class _ZeroReferenceReader(JointAngleMonitor):
 
 
 class ZeroReferenceCheckDialog(QDialog):
-    def __init__(self, sn, save_report, calibration_context, connection_context, blocked, parent=None):
+    def __init__(self, sn, save_report, calibration_context, connection_context, blocked, parent=None, *, dof):
         super().__init__(parent)
+        self.dof = dof
         self.sn = sn
         self.save_report = save_report
         self.calibration_context = calibration_context
@@ -85,7 +86,7 @@ class ZeroReferenceCheckDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 16, 20, 16)
         layout.setSpacing(8)
-        identity = _label(f"整机 SN {sn} · {self.identity[0] or '尚未连接机器人'} · RP1 24 关节")
+        identity = _label(f"整机 SN {sn} · {self.identity[0] or '尚未连接机器人'} · RP1 {dof} 关节")
         identity.setObjectName("sectionTitle")
         layout.addWidget(identity)
         layout.addWidget(_label(
@@ -95,7 +96,7 @@ class ZeroReferenceCheckDialog(QDialog):
         self.site_ready = QCheckBox("机器人已固定，电机处于失能状态，运控和标零工具已退出")
         layout.addWidget(self.site_ready)
         self.reader = _ZeroReferenceReader(
-            calibration_context, connection_context, self.read_problem, self, fixed_dof=DOF,
+            calibration_context, connection_context, self.read_problem, self, fixed_dof=dof,
         )
         self.reader.table.hide()
         self.reader.start.setText("开始复查")
@@ -162,18 +163,27 @@ class ZeroReferenceCheckDialog(QDialog):
         return self.blocked() or ("" if self.site_ready.isChecked() else "请先确认机器人已固定且电机失能。")
 
     def capture_started(self):
-        self.engine = ZeroReferenceCheck(DOF)
+        self.engine = None
         self.run_id = str(uuid4())
         self.configuration_sha256 = None
         self._end_reason = None
         self._shown_index = None
         self._armed_at_ns = 0
         self.archive_status.clear()
-        self.render()
+        self._report = {}
+        self.table.setRowCount(0)
+        self.current.setText("正在读取机器人标零配置…")
+        self.detail.clear()
+        self.update_controls()
 
     def on_event(self, event):
         if event["type"] == "metadata":
             self.configuration_sha256 = event["configuration_sha256"]
+            self.engine = ZeroReferenceCheck(self.dof, self.configuration_sha256)
+            revision = "RP1.3.4" if self.configuration_sha256 == RP134_ZERO[self.dof] else "旧版"
+            self.archive_status.setText(f"已核对 {self.dof} 轴 · {revision} 标零配置")
+        elif self.engine is None:
+            return
         elif event["type"] == "frame":
             if self._armed_at_ns and event.get("pc_received_monotonic_ns", 0) <= self._armed_at_ns:
                 return
@@ -280,19 +290,27 @@ class ZeroReferenceCheckDialog(QDialog):
         if self.reader.worker is None or self._end_reason is not None:
             return
         self._end_reason = reason
-        self.engine.pause()
+        if self.engine is not None:
+            self.engine.pause()
         self.reader.stop_capture("正在结束读取…")
-        self.render()
+        if self.engine is not None:
+            self.render()
 
     def capture_stopped(self):
         self._end_reason = self._end_reason or self.reader._status or "读取连接已结束"
+        if self.engine is None:
+            self.archive_status.setText("未取得标零配置，本轮没有复查记录。")
+            self.update_controls()
+            if self._close_requested:
+                super().reject()
+            return
         self.engine.pause()
         report = self.engine.report()
         if self.configuration_sha256 and any(row["attempts"] or row["samples"] for row in report["results"]):
             robot, stream, preview_source = self.identity
             self._pending_save = dict(
                 kind="zero_reference_check", sn=self.sn, robot_id=robot, stream_id=stream,
-                preview_source=preview_source, dof=DOF, configuration_sha256=self.configuration_sha256,
+                preview_source=preview_source, dof=self.dof, configuration_sha256=self.configuration_sha256,
                 run_id=self.run_id, saved_at=datetime.now(timezone.utc).isoformat(),
                 report=report, end_reason=self._end_reason,
             )

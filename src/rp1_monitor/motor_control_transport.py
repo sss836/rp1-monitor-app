@@ -18,7 +18,8 @@ from pathlib import Path
 from uuid import UUID
 
 from .manual_calibration_check import validate_report as validate_manual_report
-from .postzero_reader import CONFIGURATIONS, QUERY_TIMEOUT_NS
+from .postzero_reader import CONFIGURATIONS as CONFIGURATIONS
+from .postzero_reader import QUERY_TIMEOUT_NS, supported_zero
 from .ssh_transport import parse_ssh_target
 
 PASSWORD_PROMPT = b"RP1_MOTOR_CONTROL_SUDO_PASSWORD:"
@@ -188,7 +189,7 @@ def validate_event(raw, session_id, dof):
     if kind == "metadata":
         motors = event.get("motors")
         if (event.get("dof") != dof or event.get("position_basis") != "motor_output_sdk_rad"
-                or event.get("configuration_sha256") != CONFIGURATIONS[dof][1]
+                or not supported_zero(dof, event.get("configuration_sha256"))
                 or not isinstance(motors, list) or len(motors) != dof):
             raise MotorControlError("控制端机型或配置不匹配")
         identities = set()

@@ -24,12 +24,31 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
+LEGACY_ZERO = {
+    24: "81f9a92fa9cf0e91273fbb5817acea2566a298fe8ee06eb5ef6c0e1fd8c5a9a5",
+    28: "a91ef44a2d83083765802f75cfa5af83708ada9f9c5dccc356e6c7122dff877f",
+}
+# roboparty_deploy ae879a3 and its src/inference gitlink bfd5833.
+RP134_ZERO = {
+    24: "299cd88bd4548915ed1a5b9637cdcce6695a479f349c26cdbb6119d05d6ff2cf",
+    28: "25fb79136195c4385fa415a0f56371c31df3ddcbf8d61425e4dd9f720c1d6412",
+}
+RP134_ROBOT = {
+    24: "cd9dd7fd1abec8c593c2f8619e9be79d98e8412b8a8df9552878b0114605d2f4",
+    28: "77f70675c864ed6ff0309d07da40c746b95991dce5bf67a092fbb19f88593a65",
+}
+
+
+def supported_zero(dof, digest):
+    return dof in LEGACY_ZERO and digest in (LEGACY_ZERO[dof], RP134_ZERO[dof])
+
+
 ROOT = "/home/robo/roboparty_deploy"
 CONFIGURATIONS = {
     24: (ROOT + "/scripts/config/set_zero_rp1_24dof.yaml",
-         "81f9a92fa9cf0e91273fbb5817acea2566a298fe8ee06eb5ef6c0e1fd8c5a9a5"),
+         LEGACY_ZERO[24]),
     28: (ROOT + "/scripts/config/set_zero_rp1.yaml",
-         "a91ef44a2d83083765802f75cfa5af83708ada9f9c5dccc356e6c7122dff877f"),
+         LEGACY_ZERO[28]),
 }
 CAN_MTU, CANFD_MTU = 16, 72
 CAN_EFF_FLAG, CAN_RTR_FLAG, CAN_ERR_FLAG, CAN_SFF_MASK = 0x80000000, 0x40000000, 0x20000000, 0x7FF
@@ -61,7 +80,8 @@ def load_configuration(dof):
     if not path.is_file() or str(path.resolve()) != filename:
         raise ValueError("配置文件路径与审查版本不符")
     raw = path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != expected:
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest not in (expected, RP134_ZERO[dof]):
         raise ValueError("标零配置SHA256与审查版本不符")
     try:
         import yaml  # Runtime data parser only; no project or motor modules.
@@ -98,7 +118,7 @@ def load_configuration(dof):
             motors.append(dict(index=index, interface=interface, motor_id=ids[index],
                                model=models[index], software_offset_rad=offsets[index]))
             index += 1
-    return motors, expected
+    return motors, digest
 
 
 def process_conflict(executable, arguments):
