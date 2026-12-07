@@ -63,11 +63,14 @@ from . import __version__
 from .app_shell import APP_STYLE, AppMonitorWindow
 from .desktop import GridBackground
 from .display_presence import DisplayPublisher, observation
-from .platform_settings import PlatformSettings
+from .platform_settings import (
+    DEFAULT_PLATFORM_URL,
+    SITE_PLATFORM_CA,
+    PlatformSettings,
+    manufacturing_connection,
+)
 
 _WORKERS = set()
-DEFAULT_PLATFORM_URL = "https://10.43.17.214:8443"
-SITE_PLATFORM_CA = Path(__file__).with_name("data") / "site-platform-ca.crt"
 _CONTEXT_KEYS = (
     "campaign_id", "cycle_id", "segment_id", "asset_id", "configuration_id",
     "test_case_version_id", "station_id",
@@ -603,7 +606,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
         form.setContentsMargins(30, 26, 30, 26)
         self.account_heading = text("登录平台", "title")
         form.addRow(self.account_heading)
-        self.station_label = text(self.station_config.describe(), "cardHint")
+        station_info = self.station_config.describe()
+        if self.workstation_type == "MFG" and self.station_config.valid:
+            station_info = "量产工位（MFG）· 登录量产测试系统"
+        self.station_label = text(station_info, "cardHint")
         self.station_label.setAccessibleName("工位类型")
         self.station_label.setToolTip(f"工位类型由管理员在 {self.station_config.path} 设置，修改后需重启上位机。")
         form.addRow(self.station_label)
@@ -625,6 +631,34 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.account_feedback.setAccessibleName("账号操作提示")
         self.platform_notice.changed.connect(self.account_feedback.setText)
         form.addRow(self.account_feedback)
+        if self.workstation_type == "RD":
+            form.addRow(self._research_connection_options())
+        self.password_box = QWidget()
+        passwords = QFormLayout(self.password_box)
+        passwords.setContentsMargins(0, 0, 0, 0)
+        passwords.addRow(text("首次登录须先修改密码；仅限制平台功能，本地工作台继续可用。"))
+        self.current_password = edit("当前平台密码", password=True)
+        self.new_password = edit("新平台密码", password=True)
+        self.confirm_password = edit("确认新平台密码", password=True)
+        passwords.addRow("当前密码", self.current_password)
+        passwords.addRow("新密码", self.new_password)
+        passwords.addRow("确认新密码", self.confirm_password)
+        self.change_password_button = button("修改密码", self.change_password)
+        passwords.addRow(self.change_password_button)
+        self.password_box.hide()
+        form.addRow(self.password_box)
+        account_actions = QHBoxLayout()
+        self.profile_button = button("核对会话", lambda: self.request("profile", {}, self._profile_loaded))
+        self.logout_button = button("退出账号", self.logout)
+        account_actions.addWidget(self.profile_button)
+        account_actions.addWidget(self.logout_button)
+        form.addRow(account_actions)
+        outer.addWidget(box, alignment=Qt.AlignmentFlag.AlignHCenter)
+        outer.addStretch()
+        scroll.setWidget(content)
+        return scroll
+
+    def _research_connection_options(self):
         options = Disclosure("工位连接设置")
         settings = QFormLayout()
         options.body_layout.addLayout(settings)
@@ -650,31 +684,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
                                     or self.connection_settings.values["source_id"])
         settings.addRow("上位机编号", self.source_id_edit)
         settings.addRow(button("保存连接设置", self._save_connection))
-        form.addRow(options)
-        self.password_box = QWidget()
-        passwords = QFormLayout(self.password_box)
-        passwords.setContentsMargins(0, 0, 0, 0)
-        passwords.addRow(text("首次登录须先修改密码；仅限制平台功能，本地工作台继续可用。"))
-        self.current_password = edit("当前平台密码", password=True)
-        self.new_password = edit("新平台密码", password=True)
-        self.confirm_password = edit("确认新平台密码", password=True)
-        passwords.addRow("当前密码", self.current_password)
-        passwords.addRow("新密码", self.new_password)
-        passwords.addRow("确认新密码", self.confirm_password)
-        self.change_password_button = button("修改密码", self.change_password)
-        passwords.addRow(self.change_password_button)
-        self.password_box.hide()
-        form.addRow(self.password_box)
-        account_actions = QHBoxLayout()
-        self.profile_button = button("核对会话", lambda: self.request("profile", {}, self._profile_loaded))
-        self.logout_button = button("退出账号", self.logout)
-        account_actions.addWidget(self.profile_button)
-        account_actions.addWidget(self.logout_button)
-        form.addRow(account_actions)
-        outer.addWidget(box, alignment=Qt.AlignmentFlag.AlignHCenter)
-        outer.addStretch()
-        scroll.setWidget(content)
-        return scroll
+        return options
 
     def _build_workspace(self):
         page = QWidget()
@@ -1122,9 +1132,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
         editable = idle and not self.session.get("authenticated") and not needs_password
         for widget in (self.username_edit, self.password_edit, self.login_button):
             widget.setEnabled(editable and self.station_config.valid)
-        self.platform_url_edit.setEnabled(editable and not self.station_config.platform_url)
-        for widget in (self.ca_edit, self.ca_button):
-            widget.setEnabled(editable and not self.station_config.ca_file)
+        if self.workstation_type == "RD":
+            self.platform_url_edit.setEnabled(editable and not self.station_config.platform_url)
+            for widget in (self.ca_edit, self.ca_button):
+                widget.setEnabled(editable and not self.station_config.ca_file)
         self.login_fields.setVisible(not user)
         self.account_heading.setText("平台账号" if user else "登录平台")
         self.account_button.setText((user.get("name") or user.get("display_name") or user.get("username") or "我的账号") if user else "登录平台")
@@ -1363,26 +1374,36 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self.platform_notice.setText(self.station_config.describe())
             return
         system = self.workstation_type
-        override = "RP1_MFG_URL" if system == "MFG" else "RP1_PLATFORM_URL"
-        url = (self.station_config.platform_url or os.environ.get(override)
-               or self.platform_url_edit.text()).strip().rstrip("/")
-        try:
-            platform_link(url)
-        except (ValueError, TypeError):
-            self.platform_notice.setText("请输入不含账号、密码、查询参数的 HTTPS 平台地址，并配置可信CA；不提供跳过证书校验。")
-            return
         username, password = self.username_edit.text().strip(), self.password_edit.text()
         self.password_edit.clear()
         if not username or not password:
             self.platform_notice.setText("请填写量产个人账号或系统管理员账号及密码。" if system == "MFG" else "请填写研发账号和密码。")
             return
-        source = self.source_id_edit.text().strip() or self.factory_panel.store.report_settings()["station_id"]
-        if not self._save_connection():
+        source = None
+        if system == "MFG":
+            from .factory_bridge import SOURCE_PATTERN
+
+            url, ca = manufacturing_connection(self.station_config)
+            # The optional station claim is metadata. Authentication never edits a report.
+            for candidate in (self.factory_panel.store.report_settings()["station_id"],
+                              self.connection_settings.values.get("source_id")):
+                if isinstance(candidate, str) and SOURCE_PATTERN.fullmatch(candidate):
+                    source = candidate
+                    break
+        else:
+            url = (self.station_config.platform_url or os.environ.get("RP1_PLATFORM_URL")
+                   or self.platform_url_edit.text()).strip().rstrip("/")
+            if not self._save_connection():
+                return
+            ca = (self.station_config.ca_file or self.connection_settings.connection(system)[1]).strip()
+            if not ca and url == DEFAULT_PLATFORM_URL and not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
+                ca = str(SITE_PLATFORM_CA)
+        try:
+            platform_link(url)
+        except (ValueError, TypeError):
+            self.platform_notice.setText("请联系管理员核对工位的 HTTPS 平台地址。")
             return
         self._identity_epoch += 1
-        ca = (self.station_config.ca_file or self.connection_settings.connection(system)[1]).strip()
-        if not ca and url == DEFAULT_PLATFORM_URL and not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
-            ca = str(SITE_PLATFORM_CA)
         self._platform_url = url
 
         def operation():

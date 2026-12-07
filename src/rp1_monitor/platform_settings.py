@@ -10,15 +10,26 @@ from pathlib import Path
 
 from .factory_bridge import private_file
 
-RD_URL = "https://10.43.17.214:8443"
-SITE_CA = Path(__file__).with_name("data") / "site-platform-ca.crt"
+DEFAULT_PLATFORM_URL = "https://10.43.17.214:8443"
+SITE_PLATFORM_CA = Path(__file__).with_name("data") / "site-platform-ca.crt"
+
+
+def manufacturing_connection(station):
+    """The unprovisioned production PC uses the packaged site, including its CA."""
+    url, ca = DEFAULT_PLATFORM_URL, None
+    if station.status == "file":
+        url = (station.platform_url or os.environ.get("RP1_MFG_URL") or url).strip().rstrip("/")
+        ca = station.ca_file or os.environ.get("RP1_MFG_CA")
+    if not ca and url == DEFAULT_PLATFORM_URL:
+        ca = str(SITE_PLATFORM_CA)
+    return url, ca
 
 
 class PlatformSettings:
     def __init__(self, directory):
         self.path = Path(directory) / "settings.json"
         self.values = {"workstation_type": "MFG", "mfg_url": "", "mfg_ca_file": None,
-                       "rd_url": RD_URL, "rd_ca_file": None, "source_id": ""}
+                       "rd_url": DEFAULT_PLATFORM_URL, "rd_ca_file": None, "source_id": ""}
         if self.path.exists():
             self.values.update(json.loads(private_file(self.path, 65536)))
         if self.values["workstation_type"] not in ("MFG", "RD"):
@@ -30,7 +41,7 @@ class PlatformSettings:
         url = os.environ.get(override) or self.values[prefix + "_url"]
         ca = self.values[prefix + "_ca_file"] or ""
         ca = os.environ.get("RP1_MFG_CA" if system == "MFG" else "RP1_PLATFORM_CA", ca)
-        return url or RD_URL, ca
+        return url or DEFAULT_PLATFORM_URL, ca
 
     def save(self, **changes):
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)

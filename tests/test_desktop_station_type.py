@@ -14,7 +14,7 @@ from rp1_monitor import station_config
 from rp1_monitor.desktop_platform import LazyPlatformService, PlatformMonitorWindow
 from rp1_monitor.display_presence import CENTRAL_PATH, DisplaySession
 from rp1_monitor.platform_client import NativePlatformError
-from rp1_monitor.platform_settings import PlatformSettings
+from rp1_monitor.platform_settings import DEFAULT_PLATFORM_URL, SITE_PLATFORM_CA, PlatformSettings
 
 
 class PresencePlatform(MockPlatform):
@@ -91,10 +91,10 @@ def assert_no_station_switch(window):
 
 
 def test_mfg_station_logs_in_to_manufacturing_only_and_shares_every_300_seconds(app, tmp_path, station_file):  # noqa: F811
-    station_file('workstation_type = "MFG"\n')
+    station_file('workstation_type = "MFG"\nplatform_url = "https://mfg.invalid"\n')
     state = tmp_path / "station-platform"
     # A user-edited settings file must not change the channel chosen by station.toml.
-    PlatformSettings(state).save(workstation_type="RD", mfg_url="https://mfg.invalid", source_id="SYNTHETIC-PC")
+    PlatformSettings(state).save(workstation_type="RD", mfg_url="https://wrong.invalid", source_id="SYNTHETIC-PC")
     (tmp_path / "presence").mkdir()
     service = PresencePlatform(tmp_path / "presence")
     service.login_session = {**session(), "system": "MFG", "mfg_roles": ["MFG_OPERATOR"],
@@ -103,9 +103,9 @@ def test_mfg_station_logs_in_to_manufacturing_only_and_shares_every_300_seconds(
     try:
         assert window.workstation_type == "MFG" and window.factory_panel.store.workstation_type == "MFG"
         assert_no_station_switch(window)
-        assert window.station_label.text().startswith("量产工位（MFG）· 登录量产测试系统 · 由 ")
+        assert window.station_label.text() == "量产工位（MFG）· 登录量产测试系统"
         assert window.username_edit.placeholderText() == "量产或系统管理员账号"
-        assert window.platform_url_edit.text() == "https://mfg.invalid" and window.platform_url_edit.isEnabled()
+        assert not hasattr(window, "platform_url_edit")
         assert window.research_nav.isHidden() and window.factory_nav.isHidden()
 
         sign_in(app, window)
@@ -113,7 +113,7 @@ def test_mfg_station_logs_in_to_manufacturing_only_and_shares_every_300_seconds(
             ("configure", {"url": "https://mfg.invalid", "ca_file": None, "system": "MFG", "workstation_type": "MFG"}),
             ("login", {"username": "synthetic-user", "password": "synthetic-password", "workstation": "SYNTHETIC-PC"}),
         ]
-        assert PlatformSettings(state).values["workstation_type"] == "MFG"
+        assert PlatformSettings(state).values["workstation_type"] == "RD"  # login did not edit local preferences
 
         assert window.factory_nav.isVisible() and window.research_nav.isHidden()
         assert window.domain == "FACTORY"
@@ -200,7 +200,42 @@ def test_missing_station_file_defaults_to_manufacturing_channel(app, tmp_path, s
         assert window.station_config.status == "missing" and window.workstation_type == "MFG"
         assert isinstance(window.platform_service, LazyPlatformService)
         assert window.platform_service.workstation_type == "MFG"
-        assert "未找到" in window.station_label.text() and "按默认量产工位" in window.station_label.text()
+        assert window.station_label.text() == "量产工位（MFG）· 登录量产测试系统"
+    finally:
+        close(app, window)
+
+
+@pytest.mark.parametrize("report_id,saved_id,expected", [
+    ("", "/opt/rp1-monitor-app/source/src/rp1_monitor/data/site-platform-ca.crt", None),
+    ("/tmp/ca.crt", "", None),
+    ("LINE-04", "OLD-01", "LINE-04"),
+    ("", "LINE-07", "LINE-07"),
+])
+def test_default_mfg_login_uses_site_and_optional_valid_id(app, tmp_path, station_file, monkeypatch,  # noqa: F811
+                                                          report_id, saved_id, expected):
+    state = tmp_path / "station-platform"
+    settings = PlatformSettings(state)
+    settings.save(mfg_url="https://localhost:18444", mfg_ca_file="/missing/ca", source_id=saved_id)
+    before = settings.path.read_bytes()
+    for key, value in {"RP1_MFG_URL": "https://localhost:18444", "RP1_MFG_CA": "/missing/ca",
+                       "SSL_CERT_FILE": "/wrong/ca", "SSL_CERT_DIR": "/wrong/dir"}.items():
+        monkeypatch.setenv(key, value)
+    service = MockPlatform()
+    window = open_window(tmp_path, service)
+    try:
+        window.factory_panel.store.save_report_edits("", [], report_id)
+        assert not any(hasattr(window, name) for name in ("source_id_edit", "platform_url_edit", "ca_edit"))
+        sign_in(app, window)
+        fields = {"username": "synthetic-user", "password": "synthetic-password"}
+        if expected:
+            fields["workstation"] = expected
+        assert service.calls[:2] == [
+            ("configure", {"url": DEFAULT_PLATFORM_URL, "ca_file": str(SITE_PLATFORM_CA),
+                           "system": "MFG", "workstation_type": "MFG"}),
+            ("login", fields),
+        ]
+        assert settings.path.read_bytes() == before
+        assert window.factory_panel.store.report_settings()["station_id"] == report_id
     finally:
         close(app, window)
 

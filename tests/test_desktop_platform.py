@@ -638,7 +638,6 @@ def test_lazy_service_cancellation_during_construction_prevents_login(app, tmp_p
     PlatformSettings(tmp_path / "platform").save(workstation_type="RD")
     monkeypatch.setattr("rp1_monitor.platform_workspace.NativePlatformService", SlowPlatform)
     window = PlatformMonitorWindow("http://127.0.0.1:1", platform_state_directory=tmp_path / "platform", factory_directory=tmp_path / "factory")
-    window.platform_url_edit.setText("https://platform.example:8443")
     window.username_edit.setText("person-a")
     window.password_edit.setText("synthetic")
     window.login()

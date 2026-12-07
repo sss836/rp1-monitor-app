@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from test_desktop_platform import MockPlatform, app, wait_for  # noqa: F401
 
 from rp1_monitor.desktop_platform import PlatformMonitorWindow, platform_link
-from rp1_monitor.platform_settings import PlatformSettings
+from rp1_monitor.platform_settings import DEFAULT_PLATFORM_URL, SITE_PLATFORM_CA, PlatformSettings
 
 
 def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):  # noqa: F811
@@ -22,7 +22,7 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):  
     w.show()
     try:
         # No station.toml in tests: the workstation keeps the manufacturing default.
-        assert w.workstation_type == "MFG" and "按默认量产工位" in w.station_label.text()
+        assert w.workstation_type == "MFG" and "量产测试系统" in w.station_label.text()
         assert not w.username_edit.isVisible()
         w.account_button.click()
         assert w.username_edit.isVisible() and w.password_edit.isVisible()
@@ -33,7 +33,7 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):  
         w.login()
         wait_for(app, lambda: w.platform_worker is None)
         assert service.calls[:2] == [
-            ("configure", {"url": "https://mfg.invalid", "ca_file": None, "system": "MFG", "workstation_type": "MFG"}),
+            ("configure", {"url": DEFAULT_PLATFORM_URL, "ca_file": str(SITE_PLATFORM_CA), "system": "MFG", "workstation_type": "MFG"}),
             ("login", {"username": "test-operator", "password": "test-account-password", "workstation": "SYNTHETIC-PC"}),
         ]
         assert not w.password_edit.text() and "test-account-password" not in settings.path.read_text()

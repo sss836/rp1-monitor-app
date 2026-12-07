@@ -27,7 +27,7 @@ GitHub Releases 提供 Ubuntu 24.04 amd64 的 `.deb`，内置电脑端 Python �
 | 研发工位登录量产系统上传整机结果 | 不允许，这是预期行为；整机结果只能从量产工位提交 |
 | 文件存在但无效 | 量产、研发两种平台登录都停用，界面提示“工位配置错误，请联系管理员”，并在括号里给出文件路径和具体原因；本地采集、记录和工作台照常使用 |
 
-“无效”包括：TOML 格式错误、含未知字段、缺少 `workstation_type` 或取值不是大写的 `"MFG"`／`"RD"`、`platform_url` 不是 `https://主机[:端口]`、`ca_file` 不是已存在文件的绝对路径、文件不归 root、组或其他用户可写、是符号链接或超过 16 KiB。可选的 `platform_url`、`ca_file` 是本工位固定的平台地址和可信 CA，优先于界面保存值及 `RP1_MFG_URL`、`RP1_PLATFORM_URL` 等环境变量，界面中对应输入框不可修改。
+“无效”包括：TOML 格式错误、含未知字段、缺少 `workstation_type` 或取值不是大写的 `"MFG"`／`"RD"`、`platform_url` 不是 `https://主机[:端口]`、`ca_file` 不是已存在文件的绝对路径、文件不归 root、组或其他用户可写、是符号链接或超过 16 KiB。可选的 `platform_url`、`ca_file` 是本工位固定的平台地址和可信 CA，优先于启动环境指定的地址和 CA。默认量产工位只需输入平台用户名和密码，使用随包的现场 CA 连接 `https://10.43.17.214:8443`。其他量产站点由管理员部署工位文件。
 
 管理员设置（需要 sudo；deb 随附示例 `/usr/share/doc/rp1-monitor-app/examples/station.toml.example`，源码中为 `deploy/station.toml.example`）：
 
@@ -39,7 +39,7 @@ sudoedit /etc/rp1-monitor/station.toml          # 研发工位改为 workstation
 stat -c '%U:%G %a' /etc/rp1-monitor/station.toml  # 应显示 root:root 644
 ```
 
-修改后正常关闭并重新打开上位机才生效。打开“登录平台”窗口，顶部一行显示当前工位类型及其来源，据此核对。安装或升级 deb 不会创建或修改 `/etc/rp1-monitor/station.toml`。
+修改后正常关闭并重新打开上位机才生效。打开“登录平台”窗口，顶部显示当前工位类型。安装或升级 deb 不会创建或修改 `/etc/rp1-monitor/station.toml`。
 
 ## 在电脑启动
 
