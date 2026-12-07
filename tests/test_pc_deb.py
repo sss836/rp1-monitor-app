@@ -38,6 +38,7 @@ def pc_source(tmp_path):
     file_at(root, "docs/templates/RP1_测试记录标准模板_v1.csv", "17-column-template-fixture")
     file_at(root, "docs/FACTORY_RESULT_SUMMARY.md", "summary docs")
     file_at(root, "README.md", "PC README")
+    file_at(root, builder.STATION_EXAMPLE, (ROOT / builder.STATION_EXAMPLE).read_text(encoding="utf-8"))
     return root
 
 
@@ -73,6 +74,15 @@ def test_package_tree_has_only_pc_source_bundled_wheels_docs_and_launchers(pc_so
     assert not any(name.endswith((".sqlite", ".log")) or ".egg-info" in name for name in names)
     assert (stage / "usr/share/doc/rp1-monitor-app/templates/RP1_测试记录标准模板_v1.csv").is_file()
     assert (stage / "usr/share/doc/rp1-monitor-app/PC_DEB.md").is_file()
+    example = stage / "usr/share/doc/rp1-monitor-app/examples/station.toml.example"
+    assert example.read_bytes() == (ROOT / builder.STATION_EXAMPLE).read_bytes()
+    assert example.stat().st_mode & 0o777 == 0o644
+    from rp1_monitor.station_config import parse_station_config
+
+    packaged = parse_station_config(example.read_bytes())
+    assert packaged.status == "file" and packaged.workstation_type == "MFG"
+    # The package ships only the example; a missing system file keeps the MFG default.
+    assert not (stage / "etc").exists()
     control = (stage / "DEBIAN/control").read_text()
     assert "Package: rp1-monitor-app\n" in control
     assert "Architecture: amd64\n" in control

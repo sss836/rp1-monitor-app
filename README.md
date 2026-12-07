@@ -15,6 +15,32 @@ GitHub Releases 提供 Ubuntu 24.04 amd64 的 `.deb`，内置电脑端 Python �
 
 整机“测试结果与报告”支持导出前编辑，并保留原始结论和修改历史。点击“一键保存并导出 CSV”生成原 17 列 CSV 及同名追溯清单。**带追溯清单的结果需要平台同时支持 `trace_sha256` 和专用 `/trace` 接口。** 不支持时保留本地证据和任务，待平台配套后选中原任务重试。使用说明见[结果汇总](docs/FACTORY_RESULT_SUMMARY.md)和[CSV规范](docs/TEST_RESULTS_CSV_FORMAT.md)。
 
+## 工位类型（量产 / 研发）
+
+工位类型只由系统文件 `/etc/rp1-monitor/station.toml` 决定。上位机启动时读取一次，界面不提供切换，也不使用本机管理员口令解锁；普通用户的 `settings.json` 和环境变量不能改变工位类型。
+
+| 文件内容 | 行为 |
+| --- | --- |
+| `workstation_type = "MFG"` | 量产工位：只能登录量产测试系统，显示工厂导航，工位状态每 300 秒共享一次 |
+| `workstation_type = "RD"` | 研发工位：只能登录研发可靠性平台，显示研发导航，工位状态每 10 秒上报一次 |
+| 文件不存在 | 按量产工位处理 |
+| 研发工位登录量产系统上传整机结果 | 不允许，这是预期行为；整机结果只能从量产工位提交 |
+| 文件存在但无效 | 量产、研发两种平台登录都停用，界面提示“工位配置错误，请联系管理员”，并在括号里给出文件路径和具体原因；本地采集、记录和工作台照常使用 |
+
+“无效”包括：TOML 格式错误、含未知字段、缺少 `workstation_type` 或取值不是大写的 `"MFG"`／`"RD"`、`platform_url` 不是 `https://主机[:端口]`、`ca_file` 不是已存在文件的绝对路径、文件不归 root、组或其他用户可写、是符号链接或超过 16 KiB。可选的 `platform_url`、`ca_file` 是本工位固定的平台地址和可信 CA，优先于界面保存值及 `RP1_MFG_URL`、`RP1_PLATFORM_URL` 等环境变量，界面中对应输入框不可修改。
+
+管理员设置（需要 sudo；deb 随附示例 `/usr/share/doc/rp1-monitor-app/examples/station.toml.example`，源码中为 `deploy/station.toml.example`）：
+
+```bash
+sudo install -d -o root -g root -m 0755 /etc/rp1-monitor
+sudo install -o root -g root -m 0644 \
+  /usr/share/doc/rp1-monitor-app/examples/station.toml.example /etc/rp1-monitor/station.toml
+sudoedit /etc/rp1-monitor/station.toml          # 研发工位改为 workstation_type = "RD"
+stat -c '%U:%G %a' /etc/rp1-monitor/station.toml  # 应显示 root:root 644
+```
+
+修改后正常关闭并重新打开上位机才生效。打开“登录平台”窗口，顶部一行显示当前工位类型及其来源，据此核对。安装或升级 deb 不会创建或修改 `/etc/rp1-monitor/station.toml`。
+
 ## 在电脑启动
 
 适用 Ubuntu 图形桌面、Python 3.10+ 和可用的 Python 包源。先准备本项目虚拟环境：

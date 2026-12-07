@@ -106,14 +106,15 @@ def wait_for(app, predicate, timeout=4):
 
 @pytest.fixture
 def ui(app, tmp_path, monkeypatch):
-    for key in ("RP1_PLATFORM_URL", "RP1_PLATFORM_CA", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+    for key in ("RP1_PLATFORM_URL", "RP1_PLATFORM_CA", "RP1_MFG_URL", "RP1_MFG_CA", "SSL_CERT_FILE", "SSL_CERT_DIR"):
         monkeypatch.delenv(key, raising=False)
-    from rp1_monitor.platform_settings import PlatformSettings
+    from rp1_monitor.station_config import StationConfig
 
-    PlatformSettings(tmp_path / "station-platform").save(workstation_type="RD")
+    # A research workstation as configured in station.toml; see test_desktop_station_type for MFG.
     service = MockPlatform()
     window = PlatformMonitorWindow("http://127.0.0.1:1", platform_service=service,
-                                   factory_directory=tmp_path / "factory")
+                                   factory_directory=tmp_path / "factory",
+                                   station_config=StationConfig(workstation_type="RD", status="file"))
     monkeypatch.setattr(window, "connect_source", lambda: None)
     monkeypatch.setattr(window, "restore_station_connection", lambda *args: None)
     window.show()
@@ -264,7 +265,7 @@ def test_fixed_site_ca_and_explicit_overrides(app, ui, monkeypatch, address, ca,
     window.login()
     wait_for(app, lambda: window.platform_worker is None)
     expected_ca = ca or (str(SITE_PLATFORM_CA) if address == DEFAULT_PLATFORM_URL and not system_ca else None)
-    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca, "system": "MFG", "workstation_type": "MFG"})
+    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca, "system": "RD", "workstation_type": "RD"})
     if expected_ca == str(SITE_PLATFORM_CA):
         context = ssl.create_default_context(cafile=expected_ca)
         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname

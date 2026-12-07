@@ -199,9 +199,11 @@ def platform_state_path(station_directory):
 class LazyPlatformService:
     """Platform persistence/client creation belongs to explicit background work."""
 
-    def __init__(self, state_directory, factory_directory=None):
+    def __init__(self, state_directory, factory_directory=None, *, workstation_type=None):
         self.factory_directory = factory_directory
         self.state_directory = state_directory
+        # The window passes the station.toml type; None (invalid file) refuses every login channel.
+        self.workstation_type = workstation_type
         self._service = None
         self._cancelled = Event()
         self._closed = False
@@ -220,9 +222,11 @@ class LazyPlatformService:
 
     def operation(self, action, payload):
         self._check_cancelled()
-        if action == "configure" and (payload.get("system") != "MFG" or payload.get("workstation_type") != "MFG"):
+        if action == "configure" and (self.workstation_type not in {"MFG", "RD"}
+                                      or payload.get("system") != self.workstation_type
+                                      or payload.get("workstation_type") != self.workstation_type):
             from .platform_client import NativePlatformError
-            raise NativePlatformError("mfg_station_only")
+            raise NativePlatformError("station_login_mismatch")
         if self._service is None:
             from .platform_workspace import NativePlatformService
 
@@ -429,7 +433,12 @@ class DateTimeInput(QWidget):
 class PlatformMonitorWindow(AppMonitorWindow):
     first_authenticated = Signal()
 
-    def __init__(self, url, *, platform_service=None, platform_state_directory=None, **kwargs):
+    def __init__(self, url, *, platform_service=None, platform_state_directory=None, station_config=None, **kwargs):
+        from .station_config import load_station_config
+
+        # Read once from the root-owned system file; user settings cannot choose the login channel.
+        self.station_config = station_config if station_config is not None else load_station_config()
+        self.workstation_type = self.station_config.workstation_type
         self.platform_ready = False
         self.platform_worker = None
         self._platform_closing = False
@@ -465,9 +474,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.connection_settings = PlatformSettings(state)
         self.factory_panel.plan_check = self._open_planned_sn
         if platform_service is None:
-            platform_service = LazyPlatformService(state, factory_directory=self.factory_panel.store.directory)
+            platform_service = LazyPlatformService(
+                state, factory_directory=self.factory_panel.store.directory,
+                workstation_type=self.workstation_type if self.station_config.valid else None)
         self.platform_service = platform_service
-        self.workstation_type = "MFG"
         self.factory_panel.store.workstation_type = self.workstation_type
         self.display_publisher = DisplayPublisher()
         self.display_timer = QTimer(self)
@@ -593,10 +603,14 @@ class PlatformMonitorWindow(AppMonitorWindow):
         form.setContentsMargins(30, 26, 30, 26)
         self.account_heading = text("登录平台", "title")
         form.addRow(self.account_heading)
+        self.station_label = text(self.station_config.describe(), "cardHint")
+        self.station_label.setAccessibleName("工位类型")
+        self.station_label.setToolTip(f"工位类型由管理员在 {self.station_config.path} 设置，修改后需重启上位机。")
+        form.addRow(self.station_label)
         self.login_fields = QWidget()
         credentials = QFormLayout(self.login_fields)
         credentials.setContentsMargins(0, 0, 0, 0)
-        self.username_edit = edit("平台用户名", "量产或系统管理员账号")
+        self.username_edit = edit("平台用户名", "量产或系统管理员账号" if self.workstation_type == "MFG" else "研发账号")
         self.password_edit = edit("平台密码", "平台密码", password=True)
         self.password_edit.returnPressed.connect(self.login)
         self.login_button = button("登录", self.login, "primary")
@@ -615,12 +629,16 @@ class PlatformMonitorWindow(AppMonitorWindow):
         settings = QFormLayout()
         options.body_layout.addLayout(settings)
         self.platform_url_edit = edit("平台地址", "https://平台地址:8443")
-        address, certificate = self.connection_settings.connection("MFG")
-        self.platform_url_edit.setText(address)
+        address, certificate = self.connection_settings.connection(self.workstation_type)
+        self.platform_url_edit.setText(self.station_config.platform_url or address)
+        if self.station_config.platform_url:
+            self.platform_url_edit.setToolTip(f"平台地址由 {self.station_config.path} 指定")
         settings.addRow("平台地址", self.platform_url_edit)
         ca_row = QHBoxLayout()
         self.ca_edit = edit("可信CA文件", "默认站点自动使用内置CA；其他地址留空使用系统信任")
-        self.ca_edit.setText(certificate)
+        self.ca_edit.setText(self.station_config.ca_file or certificate)
+        if self.station_config.ca_file:
+            self.ca_edit.setToolTip(f"可信CA文件由 {self.station_config.path} 指定")
         ca_row.addWidget(self.ca_edit, 1)
         self.ca_button = button("选择CA", self.choose_ca)
         ca_row.addWidget(self.ca_button)
@@ -1101,8 +1119,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
         valid = self._valid_session()
         user = self.session.get("user") or {}
         needs_password = bool(user.get("must_change_password"))
-        for widget in (self.platform_url_edit, self.ca_edit, self.ca_button, self.username_edit, self.password_edit, self.login_button):
-            widget.setEnabled(idle and not self.session.get("authenticated") and not needs_password)
+        editable = idle and not self.session.get("authenticated") and not needs_password
+        for widget in (self.username_edit, self.password_edit, self.login_button):
+            widget.setEnabled(editable and self.station_config.valid)
+        self.platform_url_edit.setEnabled(editable and not self.station_config.platform_url)
+        for widget in (self.ca_edit, self.ca_button):
+            widget.setEnabled(editable and not self.station_config.ca_file)
         self.login_fields.setVisible(not user)
         self.account_heading.setText("平台账号" if user else "登录平台")
         self.account_button.setText((user.get("name") or user.get("display_name") or user.get("username") or "我的账号") if user else "登录平台")
@@ -1317,8 +1339,14 @@ class PlatformMonitorWindow(AppMonitorWindow):
             except (ValueError, BridgeError):
                 self.platform_notice.setText("上位机编号无效，请核对设置。")
                 return False
-        self.connection_settings.save(mfg_url=address, mfg_ca_file=self.ca_edit.text().strip() or None,
-                                      workstation_type="MFG", source_id=source)
+        # Addresses are kept per system; station.toml values stay in the system file only.
+        prefix = self.workstation_type.lower()
+        changes = {"workstation_type": self.workstation_type, "source_id": source}
+        if not self.station_config.platform_url:
+            changes[prefix + "_url"] = address
+        if not self.station_config.ca_file:
+            changes[prefix + "_ca_file"] = self.ca_edit.text().strip() or None
+        self.connection_settings.save(**changes)
         self._update_platform_actions()
         return True
 
@@ -1330,7 +1358,14 @@ class PlatformMonitorWindow(AppMonitorWindow):
     def login(self):
         if self.platform_worker is not None:
             return
-        url = (os.environ.get("RP1_MFG_URL") or self.platform_url_edit.text()).strip().rstrip("/")
+        if not self.station_config.valid:
+            self.password_edit.clear()
+            self.platform_notice.setText(self.station_config.describe())
+            return
+        system = self.workstation_type
+        override = "RP1_MFG_URL" if system == "MFG" else "RP1_PLATFORM_URL"
+        url = (self.station_config.platform_url or os.environ.get(override)
+               or self.platform_url_edit.text()).strip().rstrip("/")
         try:
             platform_link(url)
         except (ValueError, TypeError):
@@ -1339,22 +1374,22 @@ class PlatformMonitorWindow(AppMonitorWindow):
         username, password = self.username_edit.text().strip(), self.password_edit.text()
         self.password_edit.clear()
         if not username or not password:
-            self.platform_notice.setText("请填写量产个人账号或系统管理员账号及密码。")
+            self.platform_notice.setText("请填写量产个人账号或系统管理员账号及密码。" if system == "MFG" else "请填写研发账号和密码。")
             return
         source = self.source_id_edit.text().strip() or self.factory_panel.store.report_settings()["station_id"]
         if not self._save_connection():
             return
         self._identity_epoch += 1
-        ca = self.connection_settings.connection("MFG")[1].strip()
+        ca = (self.station_config.ca_file or self.connection_settings.connection(system)[1]).strip()
         if not ca and url == DEFAULT_PLATFORM_URL and not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
             ca = str(SITE_PLATFORM_CA)
         self._platform_url = url
 
         def operation():
             self.platform_service.operation("configure", {"url": url, "ca_file": ca or None,
-                                                         "system": "MFG", "workstation_type": "MFG"})
+                                                         "system": system, "workstation_type": system})
             fields = {"username": username, "password": password}
-            if source:
+            if system == "MFG" and source:
                 fields["workstation"] = source
             return self.platform_service.operation("login", fields)
 

@@ -1056,7 +1056,7 @@ class FactoryStore:
         dof, report = data.get("dof"), data.get("report")
         if type(dof) is not int or dof not in (24, 28) or not isinstance(report, dict):
             raise ValueError("标零位复查报告或机型无效")
-        reference = ZeroReferenceCheck(dof).report()
+        reference = ZeroReferenceCheck(dof, data.get("configuration_sha256")).report()
         if (any(report.get(key) != reference[key] for key in ("schema_version", "mode", "dof", "limits", "source"))
                 or data.get("configuration_sha256") != reference["source"]["configuration_sha256"]):
             raise ValueError("标零位复查报告的配置、来源或参考不匹配")

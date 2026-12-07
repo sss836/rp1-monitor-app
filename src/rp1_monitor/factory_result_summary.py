@@ -119,6 +119,11 @@ def _range(value):
     return f"{_display(value[0])} ～ {_display(value[1])}"
 
 
+def _measured_value(reading):
+    actual = reading.get("actual")
+    return _range(actual) if isinstance(actual, list) else _display(actual)
+
+
 def _motor_summary(result, dof, *, parameters):
     motors = result.get("rows") or []
     motors = [motor for motor in motors if isinstance(motor, dict)] if isinstance(motors, list) else []
@@ -148,6 +153,20 @@ def _motor_summary(result, dof, *, parameters):
         if motor.get("errors"):
             line += " 读取异常：" + "；".join(str(error) for error in motor["errors"])
         lines.append(line)
+    if parameters and result.get("profile_version"):
+        lines.insert(0, "工位参数版本 SHA256 " + result["profile_version"])
+        for motor in motors:
+            fields = motor.get("extended_parameters", {})
+            if isinstance(fields, dict) and fields:
+                items = [f"{key}={_measured_value(value)}" for key, value in fields.items() if isinstance(value, dict)]
+                lines.append(f"{_display(motor.get('address'))} 扩展项实测：" + "；".join(items))
+        for changed in result.get("changes", []):
+            if not isinstance(changed, dict):
+                continue
+            reading = changed.get("readback") or {}
+            state = "已核对" if changed.get("verified") else "未核验"
+            lines.append(f"{_display(changed.get('address'))} {_display(changed.get('key'))} 写后实测 "
+                         f"{_measured_value(reading)}（{state}）")
     if result.get("detail"):
         lines.append("回执说明：" + str(result["detail"]))
     return "\n".join(lines)
@@ -514,6 +533,12 @@ def _motor_rows(store, by_key, reports, binding, dof):
         if not identity_matches:
             row["actual_result"] += "\n归属不匹配或尚未确认，待复核；请求编号、机器人、机型及本SN绑定须完整一致。"
             continue
+        if code == "SYS-004" and "profile" in request:
+            version = request["profile"]["version"]
+            if result.get("state") in {"checked", "updated", "partial"} and result.get("profile_version") != version:
+                row["actual_result"] = "工位参数版本与回执不一致，待复核。"
+                continue
+            row["criterion_source"] += "；工位参数版本：" + version
         motors = result.get("rows") or []
         if result.get("state") != "checked":
             row["actual_result"] += "\n本次尚无完整复查结果；旧before快照不作为当前核查。"
@@ -551,15 +576,17 @@ def _motor_rows(store, by_key, reports, binding, dof):
         else:
             standard = result.get("parameter_standard")
             if isinstance(standard, str) and re.fullmatch(r"roboparty_motors@[0-9a-f]{40}", standard):
-                row["criterion"] = ("按实物机型逐台核对KP/KD/POS/SPD/TOR编码范围与本次冻结的官网基准。"
-                                    "更新前核对已安装驱动，保存原值并逐项读回。")
-                row["criterion_source"] = ("官网电机驱动：" + standard
-                                           + "；本次配置SHA256：" + str(result.get("configuration_sha256") or "未知")
-                                           + "；本次驱动二进制SHA256：" + str(result.get("binary_sha256") or "未知"))
-                row["actual_result"] = ("官网量程基准 " + standard.split("@", 1)[1][:7]
-                                        + "。\n" + row["actual_result"])
+                if "profile" in request:
+                    row["criterion"] = "逐台读取并与本次冻结的型号目标值比较，写入前核对驱动编码量程。"
+                    label = "驱动参考版本"
+                else:
+                    row["criterion"] = ("按实物机型逐台核对KP/KD/POS/SPD/TOR编码范围与本次冻结的官网基准。"
+                                        "更新前核对已安装驱动，保存原值并逐项读回。")
+                    label = "官网量程基准"
+                row["criterion_source"] += "；驱动参考：" + standard
+                row["actual_result"] = label + " " + standard.split("@", 1)[1][:7] + "。\n" + row["actual_result"]
                 if result.get("parameter_write_allowed") is False:
-                    row["actual_result"] += "\n已安装驱动量程与官网基准不一致，本次仅可读取。"
+                    row["actual_result"] += "\n已安装驱动量程与目标不一致，本次仅可读取。"
             row["criterion"] += _motor_rule(motors)
             if any(value.get("matches") is False for motor in motors for value in motor.get("parameters", {}).values()):
                 row["verdict"] = "不通过"

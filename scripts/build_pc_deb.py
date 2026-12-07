@@ -20,6 +20,7 @@ PACKAGE = "rp1-monitor-app"
 DEFAULT_VERSION = runpy.run_path(str(ROOT / "src/rp1_monitor/__init__.py"))["__version__"]
 APP_ROOT = "/opt/rp1-monitor-app"
 EXTRAS = "desktop,server,station"
+STATION_EXAMPLE = "deploy/station.toml.example"
 COLLECTOR_CALIBRATION_TOOLS = {
     "scripts/calibration_runtime.py": "src/rp1_monitor/calibration_runtime.py",
     "scripts/calibration_preflight.py": "src/rp1_monitor/calibration_preflight.py",
@@ -221,6 +222,10 @@ def prepare_package(source, wheelhouse, stage, version):
     shutil.copytree(source / "docs", documentation)
     shutil.copyfile(source / "README.md", documentation / "README.md")
     shutil.copyfile(ROOT / "docs/PC_DEB.md", documentation / "PC_DEB.md")
+    # Only an example: /etc/rp1-monitor/station.toml stays absent (MFG) until an administrator writes it.
+    examples = documentation / "examples"
+    examples.mkdir(exist_ok=True)
+    shutil.copyfile(source / STATION_EXAMPLE, examples / "station.toml.example")
     icon = stage / "usr/share/pixmaps/rp1-monitor-app.png"
     icon.parent.mkdir(parents=True)
     shutil.copyfile(source / "src/rp1_monitor/web/brand/robot.png", icon)

@@ -79,6 +79,9 @@ class NativePlatformService:
         self.exporter = ResearchRecordingExporter(self.state_dir / "exports", max_export_bytes=max_export_bytes,
                                                   max_directory_bytes=max_export_directory_bytes, min_free_bytes=min_free_bytes)
         self.client = None
+        # Station type for local SN classification, taken from "configure" (station.toml in the
+        # window), never from the per-user settings.json. Unconfigured use keeps the MFG default.
+        self.workstation_type = "MFG"
         self._last_client_generation = 0
         self._lock = threading.Lock()
         self._event = None
@@ -222,6 +225,7 @@ class NativePlatformService:
             )
             client.generation = self._last_client_generation + 1
             self.client = client
+            self.workstation_type = client.workstation_type
             self.client.cancel_event = self._event
             return {"url": self.client.base_url}
         if self.client is None:
@@ -443,9 +447,8 @@ class NativePlatformService:
 
     def _records_store(self):
         from .factory_store import FactoryStore
-        from .local_records import workstation_type
 
-        return FactoryStore(self.factory_directory, workstation_type=workstation_type(self.state_dir))
+        return FactoryStore(self.factory_directory, workstation_type=self.workstation_type)
 
     @staticmethod
     def _csv_sn(raw):

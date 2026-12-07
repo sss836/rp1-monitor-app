@@ -542,19 +542,19 @@ def validate_report(report, dof):
     if source.get("plan_mode") == "manual_opposite_zero_limit_check":
         try:
             from .manual_check_plan import (
-                builtin_manual_plan,
+                RP134_ZERO, builtin_manual_plan,
                 excluded_waist_manual_plan,
                 legacy_pin_manual_plan,
                 previous_manual_plan,
             )
         except ImportError:
             from manual_check_plan import (
-                builtin_manual_plan,
+                RP134_ZERO, builtin_manual_plan,
                 excluded_waist_manual_plan,
                 legacy_pin_manual_plan,
                 previous_manual_plan,
             )
-        frozen = next((plan for plan in (builtin_manual_plan(dof), legacy_pin_manual_plan(dof), excluded_waist_manual_plan(dof), previous_manual_plan(dof))
+        frozen = next((plan for plan in (builtin_manual_plan(dof), builtin_manual_plan(dof, RP134_ZERO[dof]), legacy_pin_manual_plan(dof), excluded_waist_manual_plan(dof), previous_manual_plan(dof))
                        if digest == plan["plan_sha256"]), None)
         if frozen is None:
             raise ValueError("人工检查参考指纹与本版本冻表不一致")

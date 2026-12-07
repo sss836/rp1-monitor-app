@@ -33,7 +33,7 @@ def test_same_parameter_values_can_be_selected_and_rewritten_inline(app, monkeyp
         key: dict(actual=remote.expected(1, key), expected=remote.expected(1, key), matches=True, unit=definition[-1])
         for key, definition in remote.PARAMS.items()
     }
-    snapshot = dict(state="checked", snapshot_digest="a" * 64, parameter_standard=remote.PARAMETER_STANDARD,
+    snapshot = dict(state="checked", profile_version=remote.default_profile()["version"], snapshot_digest="a" * 64, parameter_standard=remote.PARAMETER_STANDARD,
                     parameter_write_allowed=True, rows=[dict(address=address, model=1, parameters=parameters,
                                                              status="match", errors=[])])
     calls, reports = [], []
@@ -134,3 +134,23 @@ def test_new_stream_replaces_maintenance_session(app):
     assert panel.parameters.snapshot is None and panel.firmware.plan is None
     assert not panel.password.text()
     panel.close()
+
+
+def test_edit_profile_without_connection_and_reopen_by_model(app, tmp_path, monkeypatch):
+    from rp1_monitor import motor_profile_store
+    from rp1_monitor.desktop_motor_profile import MotorProfileDialog
+
+    path = tmp_path / "motor-parameters.json"
+    monkeypatch.setattr(motor_profile_store, "PROFILE_PATH", path)
+    monkeypatch.setattr(motor_parameters, "perform", lambda *_: pytest.fail("保存触发了设备操作"))
+    dialog = MotorProfileDialog(motor_profile_store.load_profile())
+    dialog.models.setCurrentIndex(1)
+    index = list(dialog.drafts["1"]).index("Pn402")
+    dialog.table.item(index, 1).setText("385")
+    dialog.models.setCurrentIndex(2)
+    assert dialog.table.item(list(dialog.drafts["2"]).index("Pn402"), 1).text() == "400"
+    dialog.save()
+    reopened = MotorProfileDialog(motor_profile_store.load_profile())
+    reopened.models.setCurrentIndex(1)
+    assert reopened.table.item(index, 1).text() == "385"
+    reopened.close()

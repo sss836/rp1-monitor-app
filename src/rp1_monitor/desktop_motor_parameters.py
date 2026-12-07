@@ -22,10 +22,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import motor_parameters
+from . import motor_parameters, motor_profile_store
 from .motor_parameters_remote import (
-    EXTENDED_STANDARD, PARAMETER_STANDARD, PARAMETER_WRITE_BLOCKED,
-    parameter_differences, parameter_write_items,
+    EXTENDED_STANDARD,
+    PARAMETER_STANDARD,
+    PARAMETER_WRITE_BLOCKED,
+    parameter_differences,
+    parameter_write_items,
 )
 
 
@@ -99,6 +102,9 @@ class MotorParameterDialog(QDialog):
         body = QVBoxLayout(self)
         if not embedded:
             body.addWidget(text(f"SN：{sn} · {context['robot_id']} · {dof}轴 · SSH：{context['target']}"))
+        self.profile_edit = QPushButton("编辑工位型号参数…")
+        self.profile_edit.clicked.connect(self.edit_profile)
+        body.addWidget(self.profile_edit)
         self.standard = text("等待读取本次 MIT 编码量程基准。")
         body.addWidget(self.standard)
         self.password = password_input if password_input is not None else QLineEdit()
@@ -229,6 +235,18 @@ class MotorParameterDialog(QDialog):
             self.cancel_review()
             self.begin(operation, digest, selected)
 
+    def edit_profile(self):
+        from .desktop_motor_profile import edit_motor_profile
+
+        if edit_motor_profile(self):
+            self.snapshot = None
+            self.cancel_review()
+            self.confirm.setChecked(False)
+            self.table.setRowCount(0)
+            self.extended_table.setRowCount(0)
+            self.standard.setText("工位目标已保存，请重新检查实际参数。")
+            self.update_enabled()
+
     def start_check(self):
         if self.worker:
             return
@@ -253,10 +271,11 @@ class MotorParameterDialog(QDialog):
                     unit = f" {value['unit']}" if value["unit"] else ""
                     details.append(f"{row['address']} {key}：{value_text(value['actual'])} → {value_text(value['expected'])}{unit}")
         notices = []
-        if "CAN_TIMEOUT" in keys:
+        if any(key == "CAN_TIMEOUT" and value["expected"] == 0 for row in self.snapshot["rows"]
+               if row["address"] in selected for key, value in parameter_write_items(row, rewrite=rewrite)):
             notices.append("CAN_TIMEOUT 写入 0 ms 会关闭电机通信超时保护。")
         if "PnE71" in keys:
-            notices.append("PnE71 会把电机过压检测阈值设为 75 V。")
+            notices.append("PnE71 将修改过压检测阈值，见逐项清单。")
         description = "可写参数（含一致项）" if rewrite else "差异参数"
         summary = f"SN：{self.sn}\n将写入 {len(selected)} 台电机的 {len(details)} 项{description}，保存原值并逐项读回。"
         operation = "rewrite" if rewrite else "update"
@@ -281,12 +300,25 @@ class MotorParameterDialog(QDialog):
         request = dict(request_id=str(uuid4()), robot_id=self.context["robot_id"], dof=self.dof,
                        operation=operation, expected_digest=expected_digest, selected=selected)
         try:
+            from .desktop_motor_profile import profile_error
+
+            profile = motor_profile_store.load_profile()
+            if operation != "check" and self.snapshot.get("profile_version") != profile["version"]:
+                raise ValueError("检查后工位参数版本已变化，请重新检查")
+            request["profile"] = profile
+        except (OSError, ValueError) as error:
+            self.snapshot = None
+            self.update_enabled()
+            profile_error(self, error)
+            return
+        try:
             # Required before writing: the complete before image already lives on PC.
             self.save_report(self.sn, request, dict(state="requested", before=self.snapshot))
         except Exception as error:
             self.status.setText(f"本机备份未保存，未发送参数操作：{error}")
             return
         self.request = request
+        self.profile_edit.setEnabled(False)
         self.check.setEnabled(False)
         self.update.setEnabled(False)
         self.password.setEnabled(False)
@@ -328,6 +360,8 @@ class MotorParameterDialog(QDialog):
             label = "MIT 编码量程基准 · roboparty_motors@" + standard.split("@", 1)[1][:7]
             if not write_allowed:
                 label += "\n" + PARAMETER_WRITE_BLOCKED
+            if result.get("profile_version"):
+                label = "工位参数 " + result["profile_version"][:12] + " · 已按型号核对驱动编码量程"
             self.standard.setText(label)
             self.standard.setToolTip(standard)
         else:
@@ -357,6 +391,8 @@ class MotorParameterDialog(QDialog):
             row_status = {"match": "范围一致", "different": "有差异", "unreadable": "未完成"}[row["status"]]
             if row["status"] == "match" and parameter_differences(row):
                 row_status = "扩展参数有差异"
+            if row.get("profile_compatible") is False:
+                row_status += " · 驱动量程不匹配，仅可读"
             cells += [str(row.get("can_timeout_ms", "未知")), row_status]
             for column, value in enumerate(cells, 1):
                 item = QTableWidgetItem(value)
@@ -403,7 +439,7 @@ class MotorParameterDialog(QDialog):
     def finished_worker(self):
         self.worker.deleteLater()
         self.worker = None
-        for widget in (self.check, self.password, self.confirm, self.rewrite, self.table, self.close_button):
+        for widget in (self.profile_edit, self.check, self.password, self.confirm, self.rewrite, self.table, self.close_button):
             widget.setEnabled(True)
         self.report_button.setEnabled(self.report_available)
         self.update_enabled()

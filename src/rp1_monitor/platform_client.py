@@ -29,6 +29,7 @@ class NativePlatformError(BridgeError):
             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
             "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
             "mfg_station_only": "整机上位机仅支持量产岗位或系统管理员登录。",
+            "station_login_mismatch": "工位配置错误，请联系管理员（登录通道与 /etc/rp1-monitor/station.toml 不一致或该文件无效，修正后重启上位机）。",
             "mfg_session_required": "该 SN 为量产测试，请登录量产系统。",
             "rd_session_required": "该 SN 为研发测试，请登录研发系统。",
             "cancelled": "操作已取消，已冻结的待传任务仍保留。",

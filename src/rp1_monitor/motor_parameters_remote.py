@@ -1,11 +1,12 @@
 """Native maintenance helper, transferred in memory; never loaded by the observer.
 
-The versioned LRO profiles define the only accepted parameter writes.
+A frozen, model-specific workstation profile defines the accepted parameter writes.
 Enable, zero, motion, flash, ID and arbitrary registers are outside this helper.
 """
 
 import hashlib
 import json
+import math
 import os
 import socket
 import struct
@@ -33,10 +34,11 @@ PARAMETER_WRITE_BLOCKED = "已安装驱动量程与官网基准不一致。请�
 PARAMS = {"KP": (0x17, 0x05, 1, False, ""), "KD": (0x18, 0x06, 1, False, ""),
           "POS": (0x19, 0x07, 100, True, "rad"), "SPD": (0x1A, 0x08, 100, True, "rad/s"),
           "TOR": (0x1B, 0x09, 10, True, "N·m")}
-# Target values from deploy_motorlro_params (3).py, reviewed 2026-11-11.
-EXTENDED_STANDARD = "LRO参数脚本(3) · 2026-11-11"
+# Default target values from the supplied deploy_motorlro_params.py.
+SOURCE_SHA256 = "27a350372e098f977c131d9826632492e87b1263551713137d0fe8ac521b760f"
+EXTENDED_STANDARD = "deploy_motorlro_params.py@" + SOURCE_SHA256[:12]
 KT_BY_MODEL = (1.74, 1.62, 2.31, 2.38)
-COMMON_PN = ((0x0401, 200), (0x0402, 300), (0x0403, 300), (0x0E71, 75))
+COMMON_PN = ((0x0401, 200), (0x0402, 400), (0x0403, 400), (0x0E79, 1000), (0x0E7A, 0x005D), (0x0E71, 75))
 MODEL_PN = {
     0: (),
     1: ((0x0407, 10000), (0x0E05, 56), (0x0EB2, 45), (0x0F09, 65), (0x0F0A, 287)),
@@ -45,16 +47,68 @@ MODEL_PN = {
 }
 
 
-def extended_definitions(model):
-    kt, current = KT_BY_MODEL[model], LIMITS[model][3]
+MODEL_NAMES = ("LRO_5550", "LRO_6562", "LRO_8462", "LRO_10062")
+LIMIT_KEYS = ("POS", "SPD", "TOR", "CUR", "KP", "KD")
+
+
+def model_defaults(model):
+    values = dict(zip(LIMIT_KEYS, LIMITS[model]))
+    values.update(Kt=KT_BY_MODEL[model], CAN_TIMEOUT=0)
+    values.update({f"Pn{number:03X}": value for number, value in COMMON_PN + MODEL_PN[model]})
+    return values
+
+
+def make_profile(models):
+    if not isinstance(models, dict) or set(models) != {str(i) for i in MODEL_PN}:
+        raise ValueError("参数表必须包含四种 LRO 型号")
+    canonical = {}
+    for i, name in enumerate(MODEL_NAMES):
+        values = models[str(i)]
+        keys = model_defaults(i)
+        if not isinstance(values, dict) or values.keys() != keys.keys():
+            raise ValueError(f"{name} 的参数不完整或含未知项")
+        normalized = canonical[str(i)] = {}
+        for key in keys:
+            value = values[key]
+            scale = PARAMS[key][2] if key in PARAMS else {"Kt": 100, "CUR": 10}.get(key, 1)
+            maximum = (2**32-1 if key.startswith("Pn") else
+                       32767 if key in {"POS", "SPD", "TOR", "CUR"} else 65535)
+            minimum = 1 if key in LIMIT_KEYS or key == "Kt" else 0
+            if type(value) not in (int, float) or not 0 <= value <= maximum / scale:
+                raise ValueError(f"{name} {key} 超出编码范围")
+            raw = round(value * scale)
+            if raw < minimum or not math.isclose(value * scale, raw, rel_tol=0, abs_tol=1e-8):
+                raise ValueError(f"{name} {key} 数值或精度无效（步长 {1/scale:g}）")
+            normalized[key] = raw if scale == 1 else raw / scale
+    content = dict(schema=1, source_sha256=SOURCE_SHA256, models=canonical)
+    return dict(**content, version=digest(content))
+
+
+def default_profile():
+    return make_profile({str(i): model_defaults(i) for i in MODEL_PN})
+
+
+def validate_profile(profile):
+    if not isinstance(profile, dict) or set(profile) != {"schema", "source_sha256", "models", "version"}:
+        raise ValueError("参数档案格式无效")
+    checked = make_profile(profile["models"])
+    if type(profile["schema"]) is not int or checked != profile:
+        raise ValueError("参数版本、内容或来源不一致")
+    return checked
+
+
+def extended_definitions(model, values=None):
+    values = model_defaults(model) if values is None else values
+    kt, current = values["Kt"], values["CUR"]
     # Request, approved write frame, response encoding, scale, unit, expected.
     fields = {
         "Kt": (b"\xe0\x16", b"\xc0\x04" + struct.pack(">H", round(kt * 100)), ">H", 100, "", kt),
         "CUR": (b"\xe0\x1c", b"\xc0\x0a" + struct.pack(">hh", round(-current * 10), round(current * 10)),
                 ">hh", 10, "A", [-current, current]),
-        "CAN_TIMEOUT": (b"\xe0\x1f", b"\xc0\x0b\x00\x00", ">H", 1, "ms", 0),
+        "CAN_TIMEOUT": (b"\xe0\x1f", b"\xc0\x0b" + struct.pack(">H", values["CAN_TIMEOUT"]), ">H", 1, "ms", values["CAN_TIMEOUT"]),
     }
-    for number, value in COMMON_PN + MODEL_PN[model]:
+    for number, _ in COMMON_PN + MODEL_PN[model]:
+        value = values[f"Pn{number:03X}"]
         fields[f"Pn{number:03X}"] = (b"\xc0\x11" + struct.pack(">H", number),
                                    b"\xc0\x10" + struct.pack(">HI", number, value), ">I", 1,
                                    "V" if number == 0x0E71 else "", value)
@@ -62,7 +116,7 @@ def extended_definitions(model):
 
 
 def parameter_write_items(row, *, rewrite=False):
-    if row["status"] == "unreadable":
+    if row["status"] == "unreadable" or row.get("profile_compatible") is False:
         return []
     return [(key, reading) for group in (row["parameters"], row.get("extended_parameters", {}))
             for key, reading in group.items() if reading.get("actual") is not None
@@ -79,8 +133,10 @@ def digest(value):
 
 
 def validate_request(request):
-    if set(request) != {"request_id", "robot_id", "dof", "operation", "expected_digest", "selected"}:
+    if set(request) - {"profile"} != {"request_id", "robot_id", "dof", "operation", "expected_digest", "selected"}:
         raise ValueError("电机参数请求字段不完整或含未知字段")
+    if "profile" in request:
+        validate_profile(request["profile"])
     if str(UUID(request["request_id"])) != request["request_id"]:
         raise ValueError("请求编号无效")
     if type(request["dof"]) is not int or request["dof"] not in (24, 28):
@@ -116,10 +172,7 @@ def compiled_limits(path, driver_dir=None):
             for name, digest in DRIVER_80.items()
         ):
             raise ValueError("已安装驱动的80字节参数表缺少匹配的已核对驱动源码")
-        limits = LIMITS_80
-    else:
-        limits = LIMITS
-    expected_table = struct.pack(f"<{size // 4}f", *(value for row in limits for value in row))
+
     address = int(symbol[1], 16)
     data = path.read_bytes()
     if data[:6] != b"\x7fELF\x02\x01":
@@ -131,9 +184,15 @@ def compiled_limits(path, driver_dir=None):
             "<IIQQQQQQ", data, phoff + index * phsize)
         if kind == 1 and vaddr <= address and address + size <= vaddr + filesz:
             start = offset + address - vaddr
-            if data[start:start + size] != expected_table:
-                raise ValueError("已安装驱动量程与本工具标准不同，请更新适配；未写入")
-            return hashlib.sha256(data).hexdigest(), limits
+            table = data[start:start + size]
+            if size == 96 and len(table) == size:
+                floats = struct.unpack("<24f", table)
+                if not all(math.isfinite(n) and n > 0 for n in floats):
+                    raise ValueError("驱动量程表含无效数值")
+                return hashlib.sha256(data).hexdigest(), [floats[i:i+6] for i in range(0, 24, 6)]
+            if size == 80 and table == struct.pack("<20f", *(v for row in LIMITS_80 for v in row)):
+                return hashlib.sha256(data).hexdigest(), LIMITS_80
+            raise ValueError("驱动量程表不完整或与已知旧版不匹配")
     raise ValueError("无法定位已安装驱动的完整量程表")
 
 
@@ -214,12 +273,13 @@ def maintenance_window(robot_id):
         yield
 
 
-def exchange(target, payload, query):
+def exchange(target, payload, query, *, profile=None):
+    values = profile["models"][str(target["model"])] if profile is not None else None
     # All callers are below; no arbitrary payload is accepted from the desktop.
     pn_read = query == 0x11 and payload[:2] == b"\xc0\x11"
     if pn_read:
         model = target.get("model")
-        if model not in MODEL_PN or payload not in {field[0] for field in extended_definitions(model).values()}:
+        if model not in MODEL_PN or payload not in {field[0] for field in extended_definitions(model, values).values()}:
             raise ValueError("拒绝非白名单Pn查询")
     elif payload[:1] == b"\xe0":
         if len(payload) != 2 or payload[1] != query or query not in {
@@ -228,9 +288,13 @@ def exchange(target, payload, query):
             raise ValueError("拒绝非白名单查询")
     else:
         model = target.get("model")
-        mit_write = len(payload) == 6 and payload[0] == 0xC0 and payload[1] in {5, 6, 7, 8, 9}
+        mit_write = model in MODEL_PN and payload in {
+            bytes((0xC0, code)) + struct.pack(">hh" if signed else ">HH",
+                                             *(round(v * scale) for v in expected(model, key, values)))
+            for key, (_, code, scale, signed, _) in PARAMS.items()
+        }
         if query is not None or (not mit_write and (
-            model not in MODEL_PN or payload not in {field[1] for field in extended_definitions(model).values()}
+            model not in MODEL_PN or payload not in {field[1] for field in extended_definitions(model, values).values()}
         )):
             raise ValueError("拒绝非白名单参数写入")
     with socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW) as bus:
@@ -267,20 +331,19 @@ def exchange(target, payload, query):
     raise ValueError(f"{target['address']} 查询0x{query:02X}无响应")
 
 
-def expected(model, key):
-    pos, speed, torque, _, kp, kd = LIMITS[model]
-    maximum = {"KP": kp, "KD": kd, "POS": pos, "SPD": speed, "TOR": torque}[key]
+def expected(model, key, values=None):
+    maximum = (model_defaults(model) if values is None else values)[key]
     return [0 if key in {"KP", "KD"} else -maximum, maximum]
 
 
-def read_parameter(target, key, transact=exchange):
+def read_parameter(target, key, transact=exchange, values=None):
     code, _, scale, signed, unit = PARAMS[key]
     payload = transact(target, bytes([0xE0, code]), code)
     if len(payload) < 6:
         raise ValueError(f"{key}回复长度无效")
-    values = struct.unpack_from(">hh" if signed else ">HH", payload, 2)
-    actual = [value / scale for value in values]
-    wanted = expected(target["model"], key)
+    raw_values = struct.unpack_from(">hh" if signed else ">HH", payload, 2)
+    actual = [value / scale for value in raw_values]
+    wanted = expected(target["model"], key, values)
     return dict(actual=actual, expected=wanted, matches=actual == wanted, unit=unit,
                 raw_reply=payload.hex())
 
@@ -303,24 +366,30 @@ def read_extended_parameter(target, definition, transact=exchange):
     return reading
 
 
-def read_extended_parameters(target, transact=exchange, *, timeout_reply=None):
+def read_extended_parameters(target, transact=exchange, *, timeout_reply=None, values=None):
     def receive(motor, payload, code):
         if code == 0x1F and timeout_reply is not None:
             return timeout_reply
         return transact(motor, payload, code)
 
     return {key: read_extended_parameter(target, definition, receive)
-            for key, definition in extended_definitions(target["model"]).items()}
+            for key, definition in extended_definitions(target["model"], values).items()}
 
 
-def read_all(targets, config_hash, binary_hash, transact=exchange, *, installed_limits=LIMITS, extended=False):
+def read_all(targets, config_hash, binary_hash, transact=exchange, *, installed_limits=LIMITS, extended=False, profile=None):
+    profile = default_profile() if profile is None else validate_profile(profile)
     rows = []
     for target in targets:
         guard_processes()
-        row = dict(**target, parameters={}, errors=[])
+        values = profile["models"][str(target["model"])]
+        limits = installed_limits[target["model"]]
+        compatible = (len(limits) == len(LIMIT_KEYS) and all(
+            struct.pack("<f", actual) == struct.pack("<f", values[key])
+            for key, actual in zip(LIMIT_KEYS, limits)))
+        row = dict(**target, parameters={}, errors=[], profile_compatible=compatible)
         for key in PARAMS:
             try:
-                row["parameters"][key] = read_parameter(target, key, transact)
+                row["parameters"][key] = read_parameter(target, key, transact, values)
             except (OSError, ValueError) as error:
                 row["errors"].append(str(error))
         timeout_reply = None
@@ -341,10 +410,11 @@ def read_all(targets, config_hash, binary_hash, transact=exchange, *, installed_
         row["status"] = "unreadable" if row["errors"] else (
             "match" if all(value["matches"] for value in row["parameters"].values()) else "different")
         if extended:
-            row["extended_parameters"] = read_extended_parameters(target, transact, timeout_reply=timeout_reply)
+            row["extended_parameters"] = read_extended_parameters(target, transact, timeout_reply=timeout_reply, values=values)
         rows.append(row)
     value = dict(configuration_sha256=config_hash, binary_sha256=binary_hash, rows=rows,
-                 parameter_standard=PARAMETER_STANDARD, parameter_write_allowed=installed_limits == LIMITS)
+                 parameter_standard=PARAMETER_STANDARD, profile_version=profile["version"],
+                 parameter_write_allowed=any(row["profile_compatible"] for row in rows))
     if extended:
         value["extended_parameter_standard"] = EXTENDED_STANDARD
     return dict(**value, snapshot_digest=digest(value))
@@ -365,6 +435,9 @@ def journal_write(path, value):
 def update(snapshot, request, journal, transact=exchange):
     if snapshot["snapshot_digest"] != request["expected_digest"]:
         raise ValueError("机器人配置、版本或参数已变化，请重新检查；未写入")
+    profile = validate_profile(request["profile"]) if "profile" in request else default_profile()
+    if snapshot.get("profile_version") != profile["version"]:
+        raise ValueError("参数版本已改变，请重新检查")
     rows = {row["address"]: row for row in snapshot["rows"]}
     selected = request["selected"]
     rewrite = request["operation"] == "rewrite"
@@ -379,7 +452,8 @@ def update(snapshot, request, journal, transact=exchange):
     try:
         for address in selected:
             target = rows[address]
-            definitions = extended_definitions(target["model"])
+            values = profile["models"][str(target["model"])]
+            definitions = extended_definitions(target["model"], values)
             expected_timeout = target["can_timeout_ms"]
             for key, value in write_items[address]:
                 guard_processes()
@@ -390,10 +464,11 @@ def update(snapshot, request, journal, transact=exchange):
                 else:
                     payload = definitions[key][1]
                 journal(dict(event="write_requested", address=address, key=key, before=value))
-                changed.append(dict(address=address, key=key, verified=False))
+                changed.append(dict(address=address, model=target["model"], key=key, verified=False))
                 transact(target, payload, None)
-                result = (read_parameter(target, key, transact) if key in PARAMS else
+                result = (read_parameter(target, key, transact, values) if key in PARAMS else
                           read_extended_parameter(target, definitions[key], transact))
+                changed[-1]["readback"] = result
                 if not result["matches"]:
                     raise ValueError(f"{address} {key}读回不匹配，后续写入已停止")
                 changed[-1]["verified"] = True
@@ -404,12 +479,12 @@ def update(snapshot, request, journal, transact=exchange):
             if len(timeout) < 4 or struct.unpack_from(">H", timeout, 2)[0] != expected_timeout:
                 raise ValueError("CAN_TIMEOUT发生变化，后续写入已停止")
     except Exception as error:
-        result = dict(state="partial", changes=changed, detail=str(error))
+        result = dict(state="partial", profile_version=profile["version"], changes=changed, detail=str(error))
         journal(dict(event="stopped", **result))
         return result
     detail = ("已发送所选电机的重写指令并逐项核对读回；重新上电后请复查保存值。" if rewrite
               else "所选差异参数已写入并逐项读回；重新上电后请复查保存值。")
-    result = dict(state="updated", changes=changed, detail=detail)
+    result = dict(state="updated", profile_version=profile["version"], changes=changed, detail=detail)
     journal(dict(event="complete", **result))
     return result
 
@@ -418,9 +493,13 @@ def main(request):
     request = validate_request(request)
     with maintenance_window(request["robot_id"]):
         targets, config_hash, binary_hash, installed_limits = configuration(request["dof"])
-        if request["operation"] != "check" and installed_limits != LIMITS:
-            raise ValueError(PARAMETER_WRITE_BLOCKED)
-        snapshot = read_all(targets, config_hash, binary_hash, installed_limits=installed_limits, extended=True)
+        profile = validate_profile(request["profile"]) if "profile" in request else default_profile()
+
+        def transact(target, payload, query):
+            return exchange(target, payload, query, profile=profile)
+
+        snapshot = read_all(targets, config_hash, binary_hash, transact, installed_limits=installed_limits,
+                            extended=True, profile=profile)
         if request["operation"] == "check":
             return dict(state="checked", **snapshot)
         directory = Path("/var/lib/rp1-monitor/motor-parameters")
@@ -429,7 +508,7 @@ def main(request):
         # A repeated or interrupted update is never replayed.
         with path.open("x"):
             pass
-        result = update(snapshot, request, lambda value: journal_write(path, value))
+        result = update(snapshot, request, lambda value: journal_write(path, value), transact)
         return dict(**result, before=snapshot, journal=str(path))
 
 

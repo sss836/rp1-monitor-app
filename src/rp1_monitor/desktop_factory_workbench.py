@@ -56,7 +56,7 @@ _DESCRIPTIONS = {
     "SYS-001": "打开现有硬件自检工具。17项检查逐项归档到当前SN。",
     "SYS-002": "通过当前实机的后台连接点亮灯板，再记录现场观察。",
     "SYS-003": "在电机维护页读取固件版本，记录保存到当前SN。",
-    "SYS-004": "核对官网 MIT 量程和参数脚本的扩展项，选择电机后可确认更新差异。",
+    "SYS-004": "按型号编辑工位目标参数。检查实际值后可选择电机并确认更新差异。",
     "SYS-013": "先固定手臂，清空手指全行程范围。点击后，所选手会使能、回零并自动完成一轮空载动作。",
     "SYS-012": "现场完成远程急停开关对频后，直接记录是否通过。",
     "SYS-005": "保留现有标零工具，完成操作后返回当前SN确认流程状态。",
@@ -252,7 +252,10 @@ class FactoryWorkbench(QWidget):
                 "前往电机固件维护" if section == "firmware" else "前往电机参数检查 / 更新",
                 lambda _checked=False, section=section: host.open_motor_parameters(section), primary=True)
             if code == "SYS-004":
+                from .desktop_motor_profile import edit_motor_profile
+
                 host.parameter_button = button
+                self._button(actions, "编辑工位型号参数…", lambda: edit_motor_profile(host))
             else:
                 host.firmware_button = button
         elif code == "SYS-013":

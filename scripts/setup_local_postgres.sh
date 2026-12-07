@@ -30,6 +30,8 @@ IFS=: read -r station_user _ station_uid _ _ station_home _ <<< "$account"
 [[ $station_uid == "$installer_uid" && $station_user =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && $station_home == /* ]] ||
     die '当前账号无法用于 PostgreSQL 本机认证映射。'
 
+# The workstation user owns only this data directory, never application code.
+install -d -m 0700 -o "$station_user" "$app_root/config"
 station_config() {
     runuser -u "$station_user" -- env -i HOME="$station_home" PATH=/usr/bin:/bin \
         XDG_DATA_HOME="${XDG_DATA_HOME:-}" RP1_MONITOR_HOME="${RP1_MONITOR_HOME:-}" \

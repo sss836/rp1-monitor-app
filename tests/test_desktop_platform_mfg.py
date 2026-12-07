@@ -21,6 +21,8 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):  
                               platform_state_directory=state, factory_directory=tmp_path / "factory")
     w.show()
     try:
+        # No station.toml in tests: the workstation keeps the manufacturing default.
+        assert w.workstation_type == "MFG" and "按默认量产工位" in w.station_label.text()
         assert not w.username_edit.isVisible()
         w.account_button.click()
         assert w.username_edit.isVisible() and w.password_edit.isVisible()

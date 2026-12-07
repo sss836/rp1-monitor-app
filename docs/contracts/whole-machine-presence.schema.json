@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rp1.invalid/contracts/whole-machine-presence.schema.json",
+  "title": "Whole-machine workstation presence",
+  "description": "Body of PUT /api/v1/whole-machine/presence/{installation_id}. Owned by rp1-system-test-factory (backend/app/api/routes/factory.py NativePresence); rp1-monitor-app keeps a byte-identical copy at docs/contracts/whole-machine-presence.schema.json. Unknown fields are ignored by the server and therefore allowed.",
+  "type": "object",
+  "required": ["station_name", "robots"],
+  "properties": {
+    "station_name": {"type": "string", "minLength": 1, "maxLength": 128},
+    "source_id": {"type": ["string", "null"], "maxLength": 100},
+    "sharing_interval_seconds": {
+      "description": "Reporting period in seconds. The server marks the workstation offline after 2 * period + 60 seconds; without it the legacy 45-second window applies.",
+      "type": ["integer", "null"],
+      "minimum": 30,
+      "maximum": 600
+    },
+    "robots": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["robot_id", "online"],
+        "properties": {
+          "robot_id": {"type": "string", "minLength": 1, "maxLength": 128},
+          "online": {"type": "boolean"},
+          "model": {"enum": ["24轴", "28轴", null]},
+          "asset_id": {"type": ["string", "integer", "null"]},
+          "run": {"type": ["object", "null"]}
+        }
+      }
+    },
+    "software_version": {"type": ["string", "null"], "maxLength": 128},
+    "workstation_type": {"type": ["string", "null"], "maxLength": 64}
+  }
+}

@@ -8,6 +8,12 @@ stop side is inferred from deploy offsets/mapping modulo 2*pi, not measured here
 import copy
 import hashlib
 import json
+import math
+if __package__:
+    from .calibration_mapping import RP134_ZERO, RP134_OFFSETS
+else:  # In-memory SSH helper.
+    from calibration_mapping import RP134_ZERO, RP134_OFFSETS
+
 
 # Derived once from the version-bound deploy offsets/closed-chain mapping and
 # original URDF ranges. Frozen values avoid cross-host IK float/hash differences.
@@ -53,9 +59,20 @@ def legacy_pin_manual_plan(dof):
     return _with_digest(plan)
 
 
-def builtin_manual_plan(dof):
+def builtin_manual_plan(dof, configuration_sha256=None):
     plan = legacy_pin_manual_plan(dof)
     plan.pop("plan_sha256")
+    if configuration_sha256 == RP134_ZERO[dof]:
+        plan["zero_configuration_sha256"] = configuration_sha256
+        for row in plan["outcomes"]:
+            if row["joint"] in RP134_OFFSETS:
+                radians = RP134_OFFSETS[row["joint"]]
+                limits = plan["original_ranges_rad"][row["joint_index"]]
+                zero_stop = limits[0 if row["zero_direction"] == "lower" else 1]
+                row["zero_pose_deg"] = math.degrees(radians)
+                row["zero_reference_error_deg"] = math.degrees(abs(radians - zero_stop))
+    elif configuration_sha256 not in (None, plan["zero_configuration_sha256"]):
+        raise ValueError("人工检查的标零配置未知")
     for row in plan["outcomes"]:
         if row["joint"] == "waist_roll_joint":
             row["tolerance_deg"] = 2.0
@@ -67,9 +84,9 @@ def builtin_manual_plan(dof):
 
 
 def validate_manual_plan(plan, dof):
-    expected = builtin_manual_plan(dof)
     if not isinstance(plan, dict):
         raise ValueError("人工检查计划须为对象")
+    expected = builtin_manual_plan(dof, plan.get("zero_configuration_sha256"))
     try:
         json.dumps(plan, allow_nan=False)
     except (ValueError, TypeError, RecursionError) as error:

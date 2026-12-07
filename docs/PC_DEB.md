@@ -50,7 +50,7 @@ rp1-monitor-app factory
 rp1-monitor-app web
 ```
 
-默认数据目录为 `${XDG_DATA_HOME:-$HOME/.local/share}/rp1-monitor-app/`，工厂结果和后台状态分别写在其中的 `factory/`、`station/`，独立平台工作区位于同级 `station-platform/`。应用由当前普通用户运行；不在 `/opt` 写测试结果。查看教程及 CSV 模板可进入 `/usr/share/doc/rp1-monitor-app/`。包内保留的导出源码在 `/opt/rp1-monitor-app/source/`，日常使用上面的安装入口。
+默认数据目录为 `${XDG_DATA_HOME:-$HOME/.local/share}/rp1-monitor-app/`，工厂结果和后台状态分别写在其中的 `factory/`、`station/`，独立平台工作区位于同级 `station-platform/`。应用由当前普通用户运行；不在 `/opt` 写测试结果。查看教程及 CSV 模板可进入 `/usr/share/doc/rp1-monitor-app/`。工位类型示例位于 `/usr/share/doc/rp1-monitor-app/examples/station.toml.example`；包不安装 `/etc/rp1-monitor/station.toml`，未配置时按量产工位运行，研发工位由管理员按 README“工位类型”设置。包内保留的导出源码在 `/opt/rp1-monitor-app/source/`，日常使用上面的安装入口。
 
 需要明确复用原有电脑目录时，先关闭该电脑的旧界面，确认现场后台和记录状态，再为新入口指定原 `runtime` 路径。例如：
 
