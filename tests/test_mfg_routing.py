@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -8,12 +9,23 @@ from rp1_monitor.platform_client import NativePlatformError
 from rp1_monitor.platform_workspace import NativePlatformService
 
 
-def submit_input(store, tmp_path):
+def finalize_fixture_results(store, sn, final_cases=None):
+    rows = store.report_rows(sn)
+    edits = [dict(row_key=r["row_key"], source_token=r["source_token"],
+                  fields={"verdict": "不通过"}, reason="合成测试用例的失败结论")
+             for r in rows
+             if (final_cases is None or r["case_code"] in final_cases)
+             and r["verdict"] in {"未测试", "待复核", "中断"}]
+    store.save_report_edits(sn, edits, station_id=rows[0]["station_id"])
+
+
+def submit_input(store, tmp_path, final_cases=None):
     store.save_report_edits("", [], "SYNTHETIC-PC")
     store.set_model_dof("SYNTHETIC-SN", 24)
+    finalize_fixture_results(store, "SYNTHETIC-SN", final_cases)
     path = store.export_result_summary("SYNTHETIC-SN", tmp_path / "exports")
     return {"path": str(path), "robot_id": "SYNTHETIC", "source_id": "SYNTHETIC-PC", "source_kind": "real",
-            "verified": True, "completed": True, "reason": "合成契约输入，仅测试回执"}
+            "verified": True, "completed": True, "reason": "合成契约输入，仅测试回执", "report_uploader": "李明"}
 
 
 @pytest.mark.parametrize("drop_evidence_reply", [False, True])
@@ -26,8 +38,6 @@ def test_freeze_retry_version_and_route(tmp_path, monkeypatch, drop_evidence_rep
     def latest():
         return {"data": {"release": None, "available": False, "upload_allowed": True, "min_supported_version": None}}
 
-    app.state.plans["SYNTHETIC-SN"] = {"in_plan": True, "sn": "SYNTHETIC-SN", "model": "24轴",
-                                        "work_order": {"order_no": "SYNTHETIC-WO"}}
     store = FactoryStore(tmp_path / "factory")
     svc = NativePlatformService(tmp_path / "station-platform", factory_directory=store.directory)
     try:
@@ -35,14 +45,17 @@ def test_freeze_retry_version_and_route(tmp_path, monkeypatch, drop_evidence_rep
             svc.operation("configure", {"url": url, "allow_http": True, "system": "MFG"})
             svc.operation("login", {**app.state.account, "workstation": "SYNTHETIC-PC"})
             sample = "SYNTHETIC-SN"
-            request = {"sn": sample, "model": "24轴"}
-            plan = svc.operation("sn_plan", request)["plan"]
-            svc.operation("sn_plan_confirm", {**request, "plan": plan})
+            assert not app.state.plans
             params = submit_input(store, tmp_path)
+            params.update(freeze_local_evidence=True, expected_sha256=hashlib.sha256(Path(params["path"]).read_bytes()).hexdigest())
             store.set_sn_domain(sample, "RD", "fixture")
             with pytest.raises(NativePlatformError, match="sn_domain_mismatch"):
                 svc.operation("factory_submit", params)
             store.set_sn_domain(sample, "MFG", "fixture")
+            for invalid in ("", "sxy", "站点系统管理员"):
+                with pytest.raises(NativePlatformError, match="report_uploader_name_required"):
+                    svc.operation("factory_submit", {**params, "report_uploader": invalid})
+            assert not app.state.archives and not svc.operation("tasks")["items"]
             with pytest.raises(NativePlatformError, match="simulated_not_accepted"):
                 svc.operation("factory_submit", {**params, "source_kind": "simulated"})
             app.state.failures[ARCHIVES] = (426, "upload_version_too_old")
@@ -50,6 +63,11 @@ def test_freeze_retry_version_and_route(tmp_path, monkeypatch, drop_evidence_rep
                 svc.operation("factory_submit", params)
             task = svc.operation("tasks")["items"][0]
             assert task["status"] == "upgrade_required"
+            from rp1_monitor.upload_ledger import UploadLedger, private_db
+
+            with private_db(UploadLedger(store.directory).path) as db:
+                frozen = db.execute("SELECT path FROM evidence_tasks WHERE task_key=?", (task["task_id"],)).fetchone()
+                assert frozen and Path(frozen[0]).is_file()
             assert len(list((svc.state_dir / "mfg").glob("*/factory/*/*/outbox.sqlite"))) == 1
             del app.state.failures[ARCHIVES]
             # The policy may require an upgrade between queuing the original

@@ -51,9 +51,12 @@ class RobotResultsPanel(QWidget):
         if not entry:
             self.detail.clear()
             return
+        from .factory_result_summary import child_summary
+
         row = entry["row"]
+        summary = child_summary((e["row"] for e in self.entries.values()), row["case_code"]) if row["level"] == "项目" else ""
         self.detail.setPlainText("\n".join(filter(None, (
-            row.get("actual_result"), row.get("soc_summary"),
+            summary, ("机器人父项记录：" if summary else "") + row.get("actual_result", ""), row.get("soc_summary"),
             f"测试人员：{row['operator']}" if row.get("operator") else "",
             f"备注：{row['notes']}" if row.get("notes") else "",
             f"记录 ID：{entry['record_id']}",
@@ -95,7 +98,7 @@ class RobotResultsPanel(QWidget):
         self.next_read = self.retry_at = 0
         if self.entries:
             self._render({})
-            self.host.workbench.refresh_status(self.host.result_summary._rows)
+            self.host.refresh_case_status()
         self._offline_status()
 
     def _offline_status(self):
@@ -162,7 +165,7 @@ class RobotResultsPanel(QWidget):
                 self.next_read = 0
             self._render(entries)
             self.status.setText(f"已读取机器人 {key[0]} · 样品 SN {sn} · {len(self.entries)} 条最新项目及子项结果")
-            host.workbench.refresh_status(host.result_summary._rows)
+            host.refresh_case_status()
 
         def failed(exc):
             if current():

@@ -1,16 +1,23 @@
 """Two isolated workstations and a fake robot result endpoint; no hardware access."""
 
 import csv
+import hashlib
 import io
+import json
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
+import httpx
 import pytest
 
+from rp1_monitor.factory_client import SEGMENTS_PATH, FactoryClient
+from rp1_monitor.factory_models import FactorySegmentInfo
 from rp1_monitor.factory_result_summary import build_result_csv
 from rp1_monitor.factory_store import FactoryStore
-from rp1_monitor.robot_result_sync import _rank, is_pending, synchronize
+from rp1_monitor.robot_result_sync import _rank, is_pending, recover_motion_segments, synchronize
 
 
 class Robot:
@@ -36,6 +43,113 @@ class Robot:
 
     def sync(self, store):
         return synchronize(store, {"robot_id": self.robot}, exchange=self.exchange)
+
+
+class HistoryRelay:
+    url = "http://127.0.0.1:19191"
+
+    def __init__(self, robot, directory, monkeypatch):
+        self.robot = robot
+        self.directory = directory
+        self.segments, self.manifests, self.databases, self.calls = [], {}, {}, []
+        self.active = None
+        transport = httpx.MockTransport(self.respond)
+        monkeypatch.setattr(FactoryClient, "_client", lambda _: httpx.Client(transport=transport))
+
+    def add(self, kind, *, state="sealed", sn=None):
+        identifier = str(uuid4())
+        info = FactorySegmentInfo(
+            segment_id=identifier, sn=sn or self.robot.sn, robot_id=self.robot.robot,
+            source_kind="ros2", test_type=kind, state=state, started_at="2026-12-01T00:00:00Z",
+            ended_at="2026-12-01T00:10:00Z" if state != "recording" else None,
+        ).model_dump(mode="json")
+        self.segments.append(info)
+        path = self.directory / (identifier + ".sqlite")
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                CREATE TABLE metadata(key TEXT PRIMARY KEY, value BLOB);
+                CREATE TABLE samples(group_name TEXT,sequence INTEGER,observed_at TEXT,elapsed_seconds REAL,payload BLOB);
+                CREATE TABLE events(sequence INTEGER,observed_at TEXT,payload BLOB);
+            """)
+            db.executemany("INSERT INTO metadata VALUES (?,?)", [
+                ("schema_version", json.dumps(info["schema_version"])), ("segment", json.dumps(info)),
+            ])
+        raw = path.read_bytes()
+        self.manifests[identifier] = dict(info, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        self.databases[identifier] = raw
+        return identifier
+
+    def respond(self, request):
+        assert request.method == "GET"
+        path = request.url.path
+        self.calls.append(path)
+        if path == "/api/v1/state":
+            return httpx.Response(200, json={"robot_id": self.robot.robot, "source_kind": "ros2"})
+        if path == SEGMENTS_PATH:
+            return httpx.Response(200, json={"segments": self.segments, "active_segment_id": self.active})
+        _, _, identifier, action = path.rsplit("/", 3)
+        if action == "manifest":
+            return httpx.Response(200, json=self.manifests[identifier])
+        assert action == "data"
+        return httpx.Response(200, content=self.databases[identifier])
+
+
+@pytest.mark.parametrize("dof", [24, 28])
+def test_recover_motion_imports_verified_ended_segments_once(tmp_path, monkeypatch, dof):
+    robot = Robot()
+    relay = HistoryRelay(robot, tmp_path, monkeypatch)
+    kinds = ("standing", "walking", "running", "stunt")
+    expected = tuple(relay.add(kind) for kind in kinds)
+    if dof == 28:
+        expected = expected[:-1]
+    relay.active = relay.add("walking", state="recording")
+    relay.add("standing", sn="OTHER-SAMPLE")
+    with closing(FactoryStore(tmp_path / "store")) as store:
+        robot.sync(store)
+        store.set_model_dof(robot.sn, dof)
+        assert recover_motion_segments(store, robot.sn, relay.url, robot.robot) == expected
+        assert {row["segment_id"] for row in store.list_segments(robot.sn)} == set(expected)
+        assert not store.list_segments("OTHER-SAMPLE")
+        assert {call for call in relay.calls if call.endswith("/data")} == {
+            f"{SEGMENTS_PATH}/{identifier}/data" for identifier in expected
+        }
+        relay.calls.clear()
+        assert recover_motion_segments(store, robot.sn, relay.url, robot.robot) == ()
+        assert relay.calls == ["/api/v1/state", SEGMENTS_PATH]
+        with pytest.raises(ValueError, match="尚未绑定当前实机"):
+            recover_motion_segments(store, robot.sn, relay.url, "OTHER-ROBOT")
+        assert relay.calls == ["/api/v1/state", SEGMENTS_PATH]
+
+
+def test_recover_motion_keeps_good_segment_when_another_manifest_changes(tmp_path, monkeypatch):
+    robot = Robot()
+    relay = HistoryRelay(robot, tmp_path, monkeypatch)
+    wrong = relay.add("standing")
+    relay.manifests[wrong]["sn"] = "OTHER-SAMPLE"
+    good = relay.add("stunt", state="interrupted")
+    with closing(FactoryStore(tmp_path / "store")) as store:
+        robot.sync(store)
+        with pytest.raises(ValueError, match="取回了 1 段.*清单与已核对的历史片段不一致"):
+            recover_motion_segments(store, robot.sn, relay.url, robot.robot)
+        assert [row["segment_id"] for row in store.list_segments(robot.sn)] == [good]
+        assert f"{SEGMENTS_PATH}/{wrong}/data" not in relay.calls
+
+
+def test_manual_completion_accepts_synced_functional_observations(tmp_path):
+    robot = Robot()
+    with closing(FactoryStore(tmp_path / "first")) as first, closing(FactoryStore(tmp_path / "second")) as second:
+        robot.sync(first)
+        first.save_functional_check(robot.sn, "battery_hot_swap", "pass")
+        robot.sync(first)
+        robot.sync(second)
+        second.save_functional_check(robot.sn, "remote_estop", "pass")
+        result = second.set_completed(robot.sn, 4, True)
+        assert result["completed"] and result["status"] == "incomplete"
+        assert "7200" in result["completion_note"]
+        assert second.results(robot.sn)[3]["functional_checks"]["battery_hot_swap"]["latest"]["conclusion_source"] == "robot_summary"
+        assert "时长证据待复核" in build_result_csv(second, robot.sn).decode("utf-8-sig")
+        second.save_functional_check(robot.sn, "battery_hot_swap", "incomplete")
+        assert not second.results(robot.sn)[3]["completed"]
 
 
 def test_switch_pc_preserves_manual_and_automatic_results_and_reports(tmp_path):

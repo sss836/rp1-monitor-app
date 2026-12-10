@@ -19,6 +19,11 @@ from . import factory_traceability as trace
 from .board_check_view import board_check_view
 from .factory_board_profile import BoardTestProfile
 from .factory_codec import decode_payload
+from .factory_duration_policy import (
+    STANDING_REVIEW_END,
+    STANDING_REVIEW_START,
+    valid_standing_review,
+)
 from .factory_store import hot_swap_soc_summary
 from .models import metric_spec
 
@@ -292,13 +297,16 @@ def _motion_description(segments, summaries):
 
 def _board_rule(row, head, frozen, profile):
     details = head.get("details") or {}
-    if row["source_id"] == "RP002" and frozen and profile.get("image_identity"):
+    keys = _PROFILE_KEYS.get(row["source_id"], ())
+    if row["source_id"] == "RP002" and frozen and "image_versions" in profile:
+        row["criterion"] = "镜像 VERSION 中的发行版本须与本次允许版本之一完全一致。"
+        keys = ("image_versions",)
+    elif row["source_id"] == "RP002" and frozen and profile.get("image_identity"):
         row["criterion"] = "镜像版本、修订、UUID及构建身份符合本次冻结工厂基准。"
     original = {key: details[key] for key in ("limit_c", "required", "expected", "mismatches",
                 "min_speed_mbps", "minimum_speed_mbps") if key in details}
     if original:
         row["criterion"] += "\n本次原报告判据/差异：" + _json(original)
-    keys = _PROFILE_KEYS.get(row["source_id"], ())
     configured = {key: profile[key] for key in keys if key in profile}
     if frozen and configured:
         row["criterion"] += "\n本次冻结标准：" + _json(configured)
@@ -696,6 +704,26 @@ def _motion_row(store, row, segments, summaries, conclusion, *, stunt=False):
                        for record in measured], relevant]
 
 
+def child_summary(rows, code):
+    if code not in {"SYS-001", "SYS-010"}:
+        return ""
+    children = [r for r in rows if r["case_code"] == code and r["level"] == "子项"]
+    if not children:
+        return ""
+    if code == "SYS-010":
+        details = "、".join(f"{r['test_name']} {r['verdict']}" for r in children)
+    else:
+        counts = Counter(r["verdict"] for r in children)
+        details = "、".join(f"{v} {counts[v]} 项" for v in ("通过", "不通过", "待复核", "中断", "未测试", "不适用") if counts[v])
+    return f"当前子项明细：{details}。"
+
+
+def current_measurement(row):
+    actual = row["actual_result"]
+    summary = row.get("child_summary")
+    return f"{summary}\n父项记录：{actual}" if summary else actual
+
+
 def report_rows(store, sn, *, include_robot_inputs=False):
     sn = store.validate_sn(sn)
     with store.lock:
@@ -904,6 +932,12 @@ def report_rows(store, sn, *, include_robot_inputs=False):
             if clocks is not None and binding:
                 project_row(store, sn, dof, binding["robot_id"], row, inputs, clocks, edit,
                             cached.pop(row["row_key"], None), syncing=include_robot_inputs)
+        _resolve_motion_applicability(rows)
+        for code in ("SYS-001", "SYS-010"):
+            if summary := child_summary(rows, code):
+                by_key[code]["child_summary"] = summary
+        if confirmation_note := (conclusions.get(4) or {}).get("completion_note"):
+            by_key["SYS-009"]["completion_note"] = confirmation_note
         # Preserve the fixed upload template. Robot-only subtests travel inside the
         # corresponding project with their original timestamps and record IDs.
         for key, entry in sorted(cached.items()):
@@ -920,6 +954,40 @@ def report_rows(store, sn, *, include_robot_inputs=False):
         return rows
 
 
+class ReportReviewRequired(ValueError):
+    """Rows that need an operator decision before this transaction can commit."""
+
+    def __init__(self, issues):
+        self.issues = issues
+        super().__init__("；".join(f"{key}：{reason}" for key, (_, reason, _) in issues.items()))
+
+
+def standing_review_context(store, sn, *, row=None):
+    with store.lock:
+        latest = store.latest_standing_segment(sn)
+        if latest is None:
+            return dict(duration_seconds=None, state=None, duration_satisfied=False)
+        if row is None:
+            row = next(r for r in report_rows(store, sn) if r["row_key"] == "SYS-009")
+        stored = store.db.execute(
+            """SELECT snapshot FROM report_source_history WHERE sn=? AND row_key='SYS-009'
+               AND source_token=? AND record_id=?""", (sn, row["source_token"], row["record_id"]),
+        ).fetchone()
+        inputs = json.loads(stored[0])["evidence_inputs"] if stored else []
+        linked = inputs[0] if inputs and isinstance(inputs[0], list) else []
+        if not any(segment["segment_id"] == latest["segment_id"] and segment["sha256"] == latest["sha256"]
+                   for segment in linked):
+            return dict(duration_seconds=None, state=None, duration_satisfied=False)
+        summary = store.segment_summary(latest["segment_id"])
+        return dict(duration_seconds=summary["duration_seconds"], state=latest["state"],
+                    duration_satisfied=latest["state"] == "sealed" and summary["duration_satisfied"])
+
+
+_STANDING_AUDIT = re.compile(
+    rf"(?m)^{STANDING_REVIEW_START}\n[^\n]+\n[^\n]+\n[^\n]+\n{STANDING_REVIEW_END}(?:\n|$)"
+)
+
+
 def save_report_edits(store, sn, edits, station_id=""):
     if (not isinstance(station_id, str) or len(station_id) > 64
             or any(ord(char) < 32 or ord(char) == 127 for char in station_id)):
@@ -934,55 +1002,99 @@ def save_report_edits(store, sn, edits, station_id=""):
     with store.lock, store.db:
         # Serialize read/compare/append across separate windows/processes too.
         store.db.execute("BEGIN IMMEDIATE")
-        current = {row["row_key"]: row for row in report_rows(store, sn)}
-        validated, seen = [], set()
-        for edit in edits:
-            if not isinstance(edit, dict) or not {"row_key", "source_token", "fields"} <= set(edit) or set(edit) - {"row_key", "source_token", "fields", "reason", "edit_token"}:
-                raise ValueError("结果修改字段无效")
-            key = edit["row_key"]
-            if not isinstance(key, str) or key not in current or key in seen:
-                raise ValueError("测试行编号未知或重复")
-            seen.add(key)
-            if edit["source_token"] != current[key]["source_token"]:
-                raise ValueError("本项证据已变化，请重新打开结果后修改")
-            if "edit_token" in edit and edit["edit_token"] != current[key]["edit_token"]:
-                raise ValueError("本项人工结果已变化，请刷新后修改")
-            fields = edit["fields"]
-            if not isinstance(fields, dict) or fields.keys() - EDITABLE_FIELDS:
-                raise ValueError("仅允许修改结果内容，不能改SN、来源或项目编号")
-            if key == "SYS-013" and any(v != current[key][k] for k, v in fields.items() if k not in {"notes", "operator"}):
-                raise ValueError("灵巧手结果由六轴证据自动生成，只能修改人员和备注")
-            if any(not isinstance(value, str) for value in fields.values()):
-                raise ValueError("结果内容必须为文字")
-            if "verdict" in fields and fields["verdict"] not in VERDICTS:
-                raise ValueError("是否通过只能为未测试、通过、不通过、待复核、中断或不适用")
-            if (key == "SYS-009" and fields.get("verdict") == "通过"
-                    and current[key]["verdict"] != "通过"
-                    and not store.item_duration_satisfied(sn, 4)):
-                raise ValueError("站立记录尚未达到2小时或未正常结束，不能新标记通过；已有结论和历史保留")
-            if (key == "SYS-011" and current[key]["model"] == "28轴"
-                    and fields.get("verdict", "不适用") != "不适用"):
-                raise ValueError("28轴UFO特技不适用，不能填写其他结论")
-            reason = edit.get("reason", "")
-            if not isinstance(reason, str) or len(reason) > 2000:
-                raise ValueError("改判原因必须为不超过2000字的文字")
-            changed_verdict = "verdict" in fields and fields["verdict"] != current[key]["verdict"]
-            if changed_verdict and current[key]["verdict"] in {"通过", "不通过", "中断"} and not reason.strip():
-                raise ValueError("修改已有结论请填写改判原因；正常采集无需填写")
-            # Keep a full append-only before/after audit in the same transaction.
-            merged = {field: current[key][field] for field in EDITABLE_FIELDS}
-            merged.update(fields)
-            before = {field: current[key][field] for field in EDITABLE_FIELDS}
-            if merged != before:
-                validated.append((sn, key, edit["source_token"], _json(merged), before, merged, reason.strip()))
-        with store.db:
-            store.db.execute("INSERT INTO report_settings VALUES('station_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (station_id.strip(),))
-            if validated:
-                store._remember_manual_origin(sn)
-            for entry in validated:
-                trace.append_edit(store.db, entry[0], entry[1], entry[2], entry[4], entry[5], entry[6])
-            store.db.executemany("INSERT INTO report_edits VALUES(?,?,?,?) ON CONFLICT(sn,row_key) DO UPDATE SET source_token=excluded.source_token,fields=excluded.fields", [entry[:4] for entry in validated])
+        _apply_report_edits(store, sn, edits)
+        store.db.execute("INSERT INTO report_settings VALUES('station_id',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (station_id.strip(),))
         return report_rows(store, sn)
+
+
+def _apply_report_edits(store, sn, edits):
+    """Apply validated edits inside the caller's write transaction."""
+    from .factory_bridge import RUNNING_NOT_APPLICABLE_NOTE, running_not_applicable
+
+    current = {row["row_key"]: row for row in report_rows(store, sn)}
+    validated, seen, issues = [], set(), {}
+    for edit in edits:
+        if not isinstance(edit, dict) or not {"row_key", "source_token", "fields"} <= set(edit) or set(edit) - {"row_key", "source_token", "fields", "reason", "edit_token", "standing_review"}:
+            raise ValueError("结果修改字段无效")
+        key = edit["row_key"]
+        if not isinstance(key, str) or key not in current or key in seen:
+            raise ValueError("测试行编号未知或重复")
+        seen.add(key)
+        fields = edit["fields"]
+        if not isinstance(fields, dict) or fields.keys() - EDITABLE_FIELDS:
+            raise ValueError("仅允许修改结果内容，不能改SN、来源或项目编号")
+        if key == "SYS-013" and any(v != current[key][k] for k, v in fields.items() if k not in {"notes", "operator"}):
+            raise ValueError("灵巧手结果由六轴证据自动生成，只能修改人员和备注")
+        if any(not isinstance(value, str) for value in fields.values()):
+            raise ValueError("结果内容必须为文字")
+        if "verdict" in fields and fields["verdict"] not in VERDICTS:
+            raise ValueError("是否通过只能为未测试、通过、不通过、待复核、中断或不适用")
+        if edit["source_token"] != current[key]["source_token"]:
+            issues[key] = (current[key], "本项证据已变化", True)
+            continue
+        if "edit_token" in edit and edit["edit_token"] != current[key]["edit_token"]:
+            issues[key] = (current[key], "本项人工结果已变化", True)
+            continue
+        if (key == "SYS-011" and current[key]["model"] == "28轴"
+                and fields.get("verdict", "不适用") != "不适用"):
+            raise ValueError("28轴UFO特技不适用，不能填写其他结论")
+        reason = edit.get("reason", "")
+        if not isinstance(reason, str) or len(reason) > 2000:
+            raise ValueError("改判原因必须为不超过2000字的文字")
+        changed_verdict = "verdict" in fields and fields["verdict"] != current[key]["verdict"]
+        audit = None
+        if key == "SYS-009" and changed_verdict and fields["verdict"] in {"通过", "不通过"}:
+            context = standing_review_context(store, sn, row=current[key])
+            actual = context["duration_seconds"]
+            if context["state"] == "sealed" and actual is not None and not context["duration_satisfied"]:
+                review = edit.get("standing_review")
+                if (not isinstance(review, dict) or set(review) != {"reviewer", "reason"}
+                        or not valid_standing_review(review["reviewer"], review["reason"])):
+                    issues[key] = (current[key], "站立记录不足2小时，请填写复核人姓名和复核理由后保存", False)
+                    continue
+                reason = review["reason"].strip()
+                audit = "\n".join((STANDING_REVIEW_START, f"实际采集时长 {actual} 秒",
+                                    f"复核人 {review['reviewer'].strip()}", f"复核理由 {reason}", STANDING_REVIEW_END))
+            elif fields["verdict"] == "通过" and not context["duration_satisfied"]:
+                issues[key] = (current[key], "站立尚无已正常结束且时长可核对的记录。通过须满足2小时或填写短时复核", False)
+                continue
+        if changed_verdict and current[key]["verdict"] in {"通过", "不通过", "中断"} and not reason.strip():
+            raise ValueError("修改已有结论请填写改判原因；正常采集无需填写")
+        # Keep a full append-only before/after audit in the same transaction.
+        merged = {field: current[key][field] for field in EDITABLE_FIELDS}
+        merged.update(fields)
+        if key == "SYS-010/running":
+            previous = current[key]
+            if merged["verdict"] == "不适用":
+                if (previous["verdict"] != "未测试" and not running_not_applicable(previous)
+                        or any(segment["test_type"] == "running" for segment in store.list_segments(sn))):
+                    raise ValueError("已有跑步记录或结论，请按原记录复核。仅无跑步策略且未测试时可登记不适用")
+                if RUNNING_NOT_APPLICABLE_NOTE not in merged["notes"].splitlines():
+                    merged["notes"] = "\n".join(filter(None, (RUNNING_NOT_APPLICABLE_NOTE, merged["notes"])))
+                if changed_verdict:
+                    merged["actual_result"] = RUNNING_NOT_APPLICABLE_NOTE
+                    reason = reason or RUNNING_NOT_APPLICABLE_NOTE
+            elif running_not_applicable(previous):
+                merged["notes"] = "\n".join(line for line in merged["notes"].splitlines()
+                                            if line != RUNNING_NOT_APPLICABLE_NOTE)
+                if merged["actual_result"] == RUNNING_NOT_APPLICABLE_NOTE:
+                    merged["actual_result"] = "未取得本项证据（未知）。"
+        if key == "SYS-009":
+            if not changed_verdict and (previous := _STANDING_AUDIT.search(current[key]["notes"])):
+                audit = previous[0].strip()
+            cleaned = _STANDING_AUDIT.sub("", merged["notes"])
+            if audit or cleaned != merged["notes"]:
+                merged["notes"] = "\n".join(filter(None, (cleaned.rstrip(), audit)))
+        before = {field: current[key][field] for field in EDITABLE_FIELDS}
+        if merged != before:
+            validated.append((sn, key, edit["source_token"], _json(merged), before, merged, reason.strip()))
+    if issues:
+        raise ReportReviewRequired(issues)
+    if validated:
+        store._remember_manual_origin(sn)
+    for entry in validated:
+        trace.append_edit(store.db, entry[0], entry[1], entry[2], entry[4], entry[5], entry[6])
+    store.db.executemany("INSERT INTO report_edits VALUES(?,?,?,?) ON CONFLICT(sn,row_key) DO UPDATE SET source_token=excluded.source_token,fields=excluded.fields", [entry[:4] for entry in validated])
 
 
 def _csv_text(value):
@@ -1007,6 +1119,8 @@ def _csv_rows(store, sn):
                 (sn, row["record_id"], row["row_key"])).fetchone()
             if original and original[0] == row["actual_result"] and not row.get("robot_summary"):
                 row["actual_result"] = trace.compact_motion_text(row["actual_result"])
+        if row.get("completion_note"):
+            row["notes"] = "\n".join(filter(None, (row["notes"], row["completion_note"])))
         if row.get("robot_subitem_summary"):
             row["actual_result"] += row["robot_subitem_summary"]
         if row.get("robot_summary"):
@@ -1016,6 +1130,12 @@ def _csv_rows(store, sn):
         if row.get("zero_reference_summary"):
             row["actual_result"] = row["zero_reference_summary"] + "\n\n" + row["actual_result"]
             row["evidence"] = "\n".join(filter(None, (row["evidence"], row["zero_reference_evidence"])))
+        if row.get("child_summary"):
+            display = current_measurement(row)
+            if len(display) <= 65536:
+                row["actual_result"] = display
+            else:
+                row["notes"] = row["child_summary"] + "\n" + row["notes"]
     return rows
 
 
@@ -1035,7 +1155,118 @@ def build_result_csv(store, sn, *, rows=None):
     return stream.getvalue().encode("utf-8-sig")
 
 
-def export_result_summary(store, sn, output_dir):
+class UploadReviewConflict(ValueError):
+    pass
+
+
+def _resolve_motion_applicability(rows):
+    from .factory_bridge import RUNNING_NOT_APPLICABLE_NOTE, applicable_walking_verdict
+
+    if (walk := applicable_walking_verdict(rows)) is None:
+        return
+    parent = next((r for r in rows if r["case_code"] == "SYS-010" and r["level"] == "项目"), None)
+    if parent is not None:
+        if parent["verdict"] not in {"不通过", "中断"}:
+            parent["verdict"] = walk if walk in {"通过", "不通过", "中断"} else "待复核"
+        if "actual_result" in parent:
+            parent["actual_result"] = parent["actual_result"].replace(
+                "\n跑步：未取得本项证据（未知）。", "\n" + RUNNING_NOT_APPLICABLE_NOTE)
+
+
+def project_factory_reviews(rows, reviews):
+    from .factory_bridge import RUNNING_NOT_APPLICABLE_NOTE
+
+    projected = []
+    for row in rows:
+        updated = dict(row, verdict=reviews.get(row["record_id"], row["verdict"]))
+        if (row["case_code"] == "SYS-010" and row["level"] == "子项"
+                and row.get("source_id", row.get("original_check_id")) == "running"
+                and row["verdict"] == "未测试" and updated["verdict"] == "不适用"):
+            updated["notes"] = "\n".join(filter(None, (row.get("notes"), RUNNING_NOT_APPLICABLE_NOTE)))
+        projected.append(updated)
+    _resolve_motion_applicability(projected)
+    return projected
+
+
+def upload_review_blocker(rows, reviews):
+    from .factory_bridge import running_not_applicable
+
+    projected = project_factory_reviews(rows, reviews)
+    for row in projected:
+        if row["level"] != "项目" or row["verdict"] != "通过":
+            continue
+        code = row["case_code"]
+        if code not in {"SYS-001", "SYS-010"}:
+            continue
+        children = [c for c in projected if c["level"] == "子项" and c["case_code"] == code]
+        if row["record_id"] not in reviews and not any(c["record_id"] in reviews for c in children):
+            continue
+        if len(children) != (17 if code == "SYS-001" else 2) or any(
+            c["verdict"] != "通过" and not running_not_applicable(c) for c in children
+        ):
+            return ("基础自检的 17 个子项" if code == "SYS-001" else "行走和跑步两项") + "须分别核实通过，父项才能确认通过。"
+    return ""
+
+
+def submission_verdict_blocker(rows, reviews):
+    from .factory_bridge import unmeasured_motion_child, unresolved_factory_rows
+
+    projected = project_factory_reviews(rows, reviews)
+    if unmeasured_motion_child(projected) and any(
+        row["case_code"] == "SYS-010" and row["level"] == "项目" and row["verdict"] == "通过"
+        for row in projected
+    ):
+        return "行走和跑步尚未全部完成，请确认按已测子项提交，组合项保留待复核。"
+    unresolved = [f"{row['case_code']} {row['test_name']}（{row['verdict']}）"
+                  for row in unresolved_factory_rows(projected)]
+    if unresolved:
+        return "以下项目尚无可提交的最终结论：" + "、".join(unresolved) + "。"
+    return upload_review_blocker(rows, reviews)
+
+
+def _apply_upload_reviews(store, sn, reviews, reviewer, standing_review):
+    from .factory_bridge import unmeasured_motion_child
+
+    current = report_rows(store, sn)
+    if issue := upload_review_blocker(current, reviews):
+        raise UploadReviewConflict(issue)
+    projected = project_factory_reviews(current, reviews)
+    unmeasured = unmeasured_motion_child(projected)
+    confirmed_motion_child = unmeasured and any(
+        row["case_code"] == "SYS-010" and row["level"] == "子项" and row["verdict"] in {"通过", "不通过"}
+        for row in projected
+    )
+    edits = []
+    for row in current:
+        if row["record_id"] not in reviews:
+            continue
+        verdict = reviews[row["record_id"]]
+        partial_motion = (confirmed_motion_child and row["row_key"] == "SYS-010"
+                          and row["verdict"] == "通过" and verdict == "待复核")
+        no_running_policy = row["row_key"] == "SYS-010/running" and row["verdict"] == "未测试" and verdict == "不适用"
+        if not partial_motion and not no_running_policy and (
+            row["verdict"] != "待复核" or row["case_code"] == "SYS-013" or verdict not in {"通过", "不通过"}
+        ):
+            raise UploadReviewConflict("所选行不适用上传前人工复核，请重新打开上传窗口。")
+        decision = "按已测子项提交，组合项保留待复核" if partial_motion else "确认" + verdict
+        note = f"上传前人工复核（{reviewer}）：{decision}。"
+        notes = row["notes"]
+        if note not in notes.splitlines():
+            notes = "\n".join(filter(None, (notes, note)))
+        edit = dict(row_key=row["row_key"], source_token=row["source_token"], edit_token=row["edit_token"],
+                    fields={"verdict": verdict, "notes": notes}, reason=note)
+        if row["row_key"] == "SYS-009" and standing_review is not None:
+            if not isinstance(standing_review, dict) or standing_review.get("reviewer") != reviewer:
+                raise UploadReviewConflict("站立复核人必须与本次复核人一致。")
+            edit["standing_review"] = standing_review
+        edits.append(edit)
+    if len(edits) != len(reviews):
+        raise UploadReviewConflict("复核行已变化，请重新打开上传窗口。")
+    _apply_report_edits(store, sn, edits)
+
+
+def export_result_summary(store, sn, output_dir, *, reviews=None, reviewer="", expected_sha256=None,
+                          standing_review=None):
     from .factory_store import _sync_directory
 
     sn = store.validate_sn(sn)
@@ -1047,6 +1278,15 @@ def export_result_summary(store, sn, output_dir):
         store.db.execute("BEGIN IMMEDIATE")
         rows = _csv_rows(store, sn)
         raw = build_result_csv(store, sn, rows=rows)
+        if reviews:
+            if not reviewer.strip() or hashlib.sha256(raw).hexdigest() != expected_sha256:
+                raise UploadReviewConflict("复核时的结果已变化或缺少复核人，请重新打开上传窗口核对。")
+            _apply_upload_reviews(store, sn, reviews, reviewer, standing_review)
+            rows = _csv_rows(store, sn)
+            final = {row["record_id"]: row["verdict"] for row in rows}
+            if any(final.get(identifier) != verdict for identifier, verdict in reviews.items()):
+                raise UploadReviewConflict("当前结果与复核结论不一致，请重新打开上传窗口核对。")
+            raw = build_result_csv(store, sn, rows=rows)
         audit = trace.manifest(store.db, sn, rows, "", _rules()["_source_sha256"])
     output = Path(output_dir).expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)

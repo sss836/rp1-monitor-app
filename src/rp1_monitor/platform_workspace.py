@@ -276,7 +276,7 @@ class NativePlatformService:
                 error.message = f"当前版本低于最低版本 {self.update_check.min_supported_version}，请先升级。"
             raise error
         if action in {"sn_plan", "sn_plan_confirm"}:
-            from .sn_plan import PATH, query_plan, remember_plan
+            from .sn_plan import query_plan, remember_plan
 
             if self.session().get("system") != "MFG":
                 raise NativePlatformError("sn_plan_invalid")
@@ -285,16 +285,8 @@ class NativePlatformService:
             if action == "sn_plan_confirm":
                 if plan != p["plan"]:
                     raise NativePlatformError("sn_plan_invalid")
-                if not plan["in_plan"]:
-                    reason = (p.get("reason") or "").strip()
-                    name = (p.get("approved_by_name") or "").strip()
-                    if not (reason and name):
-                        raise NativePlatformError("sn_plan_exception_required")
-                    payload = {"sn": sn, "reason": reason, "approved_by_name": name}
-                    key = hashlib.sha256(canonical(payload).encode()).hexdigest()
-                    self.client.call("POST", PATH + "/exceptions", payload=payload, key=key)
                 with closing(self._records_store()) as store:
-                    remember_plan(store, self.client, plan, model, exception=not plan["in_plan"])
+                    remember_plan(store, self.client, plan, model)
             return {"plan": plan}
         if self.session().get("system") == "MFG" and (action.startswith("research_") or action in {"setup", "contexts"}):
             raise NativePlatformError("factory_scope_required")
@@ -386,7 +378,7 @@ class NativePlatformService:
         owner = self._require("can_submit_factory")
         metadata, raw = result_upload(p["path"], source=p["source_id"], robot_id=p["robot_id"], kind=p["source_kind"],
                                       verified=p.get("verified") is True, completed=p.get("completed") is True,
-                                      submit=True, reason=p["reason"])
+                                      submit=True, reason=p["reason"], report_uploader=p.get("report_uploader"))
         partial = "selected_cases" in p
         if (partial or p.get("expected_sha256") is not None) and p.get("expected_sha256") != metadata["sha256"]:
             raise NativePlatformError("factory_csv_changed_since_preview")
@@ -402,6 +394,10 @@ class NativePlatformService:
                 trace = read_trace(p["path"], raw)
                 if partial:
                     metadata, raw, trace = self._freeze_selected_projects(store, sn, metadata, raw, trace, p["selected_cases"])
+                elif p.get("freeze_local_evidence") is True:
+                    if trace is None:
+                        raise NativePlatformError("factory_trace_payload_required")
+                    metadata = self._freeze_factory_evidence(store, sn, metadata, trace)
                 cancelled(self._event)
                 ledger = UploadLedger(store.directory)
                 ledger.mark_superseded_outbox(box, sn)
@@ -421,12 +417,12 @@ class NativePlatformService:
                            if k in {"evidence_status", "evidence_sha256", "message", "incident"}}}
 
     def _freeze_selected_projects(self, store, sn, metadata, raw, trace, selected_cases):
-        from .factory_evidence_bundle import build_bundle
+        from .factory_bridge import require_final_factory_results
         from .factory_result_summary import _json
         from .factory_trace_upload import select_project_rows, select_trace_projects
-        from .platform_settings import PlatformSettings
 
         raw = select_project_rows(raw, selected_cases)
+        require_final_factory_results(raw)
         csv_sha = hashlib.sha256(raw).hexdigest()
         cases = sorted(selected_cases)
         metadata = {**metadata, "original_csv_sha256": metadata["sha256"], "sha256": csv_sha,
@@ -435,15 +431,22 @@ class NativePlatformService:
             return metadata, raw, None
         scoped = select_trace_projects(json.loads(trace), cases, csv_sha)
         trace = _json(scoped).encode()
+        return self._freeze_factory_evidence(store, sn, metadata, trace), raw, trace
+
+    def _freeze_factory_evidence(self, store, sn, metadata, trace):
+        from .factory_bridge import report_uploader_from_reason
+        from .factory_evidence_bundle import build_bundle
+        from .platform_settings import PlatformSettings
+
         bundle = build_bundle(
-            store, sn, csv_sha256=csv_sha, trace_sha256=hashlib.sha256(trace).hexdigest(),
-            trace_version=scoped["software_version"], selected_cases=cases,
+            store, sn, csv_sha256=metadata["sha256"], trace_sha256=hashlib.sha256(trace).hexdigest(),
+            trace_version=json.loads(trace)["software_version"], selected_cases=metadata.get("selected_cases"),
+            report_uploader=report_uploader_from_reason(metadata["reason"]),
             include_segment_sqlite=PlatformSettings(self.state_dir).values.get("include_segment_sqlite") is True,
             out_dir=store.directory / "evidence-bundles",
         )
-        metadata["frozen_evidence"] = {"bundle_sha256": bundle.bundle_sha256, "bundle_bytes": bundle.bundle_bytes,
-                                       "manifest_sha256": bundle.manifest_sha256}
-        return metadata, raw, trace
+        return {**metadata, "frozen_evidence": {"bundle_sha256": bundle.bundle_sha256, "bundle_bytes": bundle.bundle_bytes,
+                                                "manifest_sha256": bundle.manifest_sha256}}
 
     def _records_store(self):
         from .factory_store import FactoryStore

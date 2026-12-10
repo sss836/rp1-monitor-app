@@ -12,31 +12,33 @@ from uuid import uuid4
 from rp1_monitor.factory_codec import encode_payload
 from rp1_monitor.factory_evidence_bundle import build_bundle
 from rp1_monitor.factory_models import FactorySegmentInfo
-from rp1_monitor.factory_motion_report import TREND_BUCKETS, motion_report
+from rp1_monitor.factory_motion_report import TREND_BUCKETS, motion_report, motion_torque_coverage
 from rp1_monitor.factory_result_summary import _json
 from rp1_monitor.factory_store import FactoryStore
 from rp1_monitor.factory_test_report import export_test_report
 from rp1_monitor.factory_trace_upload import select_project_rows, select_trace_projects
 
 
-def imported(store, tmp_path, kind, *, summary=False, count=6, full_axes=False):
+def imported(store, tmp_path, kind, *, summary=False, count=6, full_axes=False,
+             source_kind="simulated", axis_count=28, start_offset=0):
     uid = str(uuid4())
     source = tmp_path / uid
     source.mkdir()
-    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=start_offset)
     sn, robot = "SIM-REPORT", "SIM-PRINT"
     rows = []
     quantities = {"position": "rad", "velocity": "rad/s", "torque": "N·m", "tracking_rms": "rad",
                   "policy_target": "rad", "motor_temperature": "°C", "mos_temperature": "°C",
                   "voltage": "V", "fault_code": ""}
+    last_torque = f"joint.{axis_count - 1}.torque"
     for i in range(count):
         elapsed = i if i < 4 else i + 5
         when = (start + timedelta(seconds=elapsed)).isoformat()
-        values = {"joint.27.torque": None if i == 2 else 10 + i, "battery.current": -2.5,
+        values = {last_torque: None if i == 2 else 10 + i, "battery.current": -2.5,
                   "imu.angular_velocity.z": None}
-        units = {"joint.27.torque": "N·m", "battery.current": "A", "imu.angular_velocity.z": "rad/s"}
+        units = {last_torque: "N·m", "battery.current": "A", "imu.angular_velocity.z": "rad/s"}
         if full_axes:
-            for axis in range(28):
+            for axis in range(axis_count):
                 for quantity, unit in quantities.items():
                     key = f"joint.{axis}.{quantity}"
                     units[key] = unit
@@ -44,16 +46,16 @@ def imported(store, tmp_path, kind, *, summary=False, count=6, full_axes=False):
             for key, unit, value in (("imu.quaternion.w", "", 1.0), ("battery.soc", "%", 82),
                                      ("battery.voltage", "V", 46)):
                 units[key], values[key] = unit, value
-        sample = dict(source_kind="simulated", stream_id="record", observed_at=when, source_at=when,
+        sample = dict(source_kind=source_kind, stream_id="record", observed_at=when, source_at=when,
                       values=values, units=units,
                       missing_reasons={k: "no_data" for k, v in values.items() if v is None}, ages_ms={})
         rows.append(("motion", i + 1, when, elapsed, encode_payload(sample)))
-    info = FactorySegmentInfo(segment_id=uid, sn=sn, robot_id=robot, source_kind="simulated",
+    info = FactorySegmentInfo(segment_id=uid, sn=sn, robot_id=robot, source_kind=source_kind,
                               test_type=kind, policy="fixture", state="sealed", started_at=start,
                               ended_at=start + timedelta(seconds=rows[-1][3]), event_count=0,
                               sampling_hz={"motion": 1, "health": 1},
                               sample_counts={"motion": count, "health": 0}, valid_counts={"motion": count, "health": 0},
-                              missing_counts={"imu.angular_velocity.z": count, "joint.27.torque": 1}).model_dump(mode="json")
+                              missing_counts={"imu.angular_velocity.z": count, last_torque: 1}).model_dump(mode="json")
     path = source / "segment.sqlite"
     with closing(sqlite3.connect(path)) as db, db:
         db.executescript("""
@@ -67,16 +69,16 @@ def imported(store, tmp_path, kind, *, summary=False, count=6, full_axes=False):
         if summary:
             duration = rows[-1][3]
             original = {"schema_version": "rp1.factory.key-data.v1", "duration_seconds": duration,
-                        "recording_mode": "key_data", "metrics": {"joint.27.torque": {
+                        "recording_mode": "key_data", "metrics": {last_torque: {
                             "unit": "N·m", "observations": 30, "valid": 28, "missing": 2,
                             "minimum": -10, "maximum": 80, "mean": 22, "maximum_age_ms": 18,
                             "first_valid_elapsed": .1, "last_valid_elapsed": duration,
                             "maximum_valid_gap_seconds": 2.4}}, "exception_count": 0, "exception_windows": []}
             if full_axes:
-                for axis in range(28):
+                for axis in range(axis_count):
                     for quantity, unit in quantities.items():
                         key = f"joint.{axis}.{quantity}"
-                        original["metrics"][key] = {**original["metrics"]["joint.27.torque"], "unit": unit}
+                        original["metrics"][key] = {**original["metrics"][last_torque], "unit": unit}
             db.executemany("INSERT INTO metadata VALUES(?,?)", [("recording_duration_seconds", json.dumps(duration)),
                                                                ("key_data_summary", encode_payload(original))])
     manifest = {**info, "data_file": "segment.sqlite", "bytes": path.stat().st_size,
@@ -84,6 +86,68 @@ def imported(store, tmp_path, kind, *, summary=False, count=6, full_axes=False):
     file = source / "manifest.json"
     file.write_text(json.dumps(manifest))
     return store.import_segment(file, path)
+
+
+def test_recovers_precise_legacy_motion_sources_without_replacing_manual_verdict(tmp_path):
+    from test_robot_result_sync import Robot
+
+    robot = Robot(sn="SIM-REPORT", robot="SIM-PRINT")
+    with closing(FactoryStore(tmp_path / "first")) as first, closing(FactoryStore(tmp_path / "second")) as second:
+        first.set_model_dof(robot.sn, 24)
+        kinds = ("standing", "walking", "running", "stunt")
+        # Isolated protocol fixture for the real-source namespace. No equipment, upload or acceptance.
+        originals = {
+            kind: imported(first, tmp_path, kind, summary=True, full_axes=True, axis_count=24, source_kind="ros2")
+            for kind in kinds
+        }
+        robot.sync(first)
+        robot.sync(second)
+        assert motion_torque_coverage(second, robot.sn) == dict.fromkeys(kinds, [])
+        initial = next(r for r in second.report_rows(robot.sn) if r["row_key"] == "SYS-011")
+        assert initial["robot_summary"]
+        second.save_report_edits(robot.sn, [{"row_key": "SYS-011", "source_token": initial["source_token"],
+                                           "fields": {"verdict": "不通过", "notes": "人工记录"}}])
+
+        for segment in originals.values():
+            folder = first.packages / segment["segment_id"]
+            second.import_segment(folder / "manifest.json", folder / "segment.sqlite")
+        cover = motion_torque_coverage(second, robot.sn)
+        assert set(cover) == set(kinds)
+        for kind, entries in cover.items():
+            assert len(entries) == 1
+            assert entries[0]["segment_id"] == originals[kind]["segment_id"]
+            assert entries[0]["expected_axes"] == 24
+            assert entries[0]["partial_axes"] == list(range(24))
+            assert entries[0]["missing_axes"] == entries[0]["unknown_axes"] == []
+
+        final = next(r for r in second.report_rows(robot.sn) if r["row_key"] == "SYS-011")
+        assert final["record_id"] != initial["record_id"]
+        assert final["verdict"] == "不通过" and final["notes"] == "人工记录"
+        path = Path(second.export_result_summary(robot.sn, tmp_path / "reports"))
+        raw = path.read_bytes()
+        trace_path = Path(str(path) + ".trace.json")
+        bundle = build_bundle(second, robot.sn, csv_sha256=hashlib.sha256(raw).hexdigest(),
+                              trace_sha256=hashlib.sha256(trace_path.read_bytes()).hexdigest(),
+                              out_dir=tmp_path / "bundles")
+        with tarfile.open(bundle.path) as archive:
+            trace = json.load(archive.extractfile("trace.json"))
+            for kind, key in zip(kinds, ("SYS-009", "SYS-010/walking", "SYS-010/running", "SYS-011")):
+                uid = originals[kind]["segment_id"]
+                row = next(r for r in trace["rows"] if r["row_key"] == key)
+                bound = next(r for r in trace["source_history"] if r["record_id"] == row["record_id"])
+                assert bound["snapshot"]["evidence_inputs"][0][0]["segment_id"] == uid
+                summary = json.load(archive.extractfile(f"segments/{uid}/summary.json"))
+                assert len([k for k in summary["metrics"] if k.endswith(".torque")]) == 24
+                assert summary["metrics"]["joint.23.torque"]["valid"] == 28
+            assert archive.getmember("report.pdf").size > 0
+        local_report = export_test_report(second, robot.sn, tmp_path / "reports")
+        assert "逐关节上报力矩" in local_report.read_text()
+
+        different = imported(second, tmp_path, "stunt", axis_count=24, source_kind="ros2", start_offset=90)
+        later = next(r for r in second.report_rows(robot.sn) if r["row_key"] == "SYS-011")
+        assert later["record_id"] != final["record_id"] and later["verdict"] == "待复核"
+        sparse = {entry["segment_id"]: entry for entry in motion_torque_coverage(second, robot.sn)["stunt"]}
+        assert sparse[different["segment_id"]]["unknown_axes"] == list(range(23))
 
 
 def test_legacy_statistics_gaps_and_bucket_extrema(tmp_path):
@@ -103,6 +167,20 @@ def test_legacy_statistics_gaps_and_bucket_extrema(tmp_path):
         assert max(p[3] for p in points if p[4]) == 369 and sum(p[5] for p in points) == 360
         assert any(p[6] for p in points) and any(p[4] < p[5] for p in points)
         assert all(p[1] is None for p in trends["imu.angular_velocity.z"])
+
+
+def test_prints_short_standing_review_with_the_duration_threshold(tmp_path):
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        imported(store, tmp_path, "standing", summary=True)
+        standing = next(row for row in store.report_rows("SIM-REPORT") if row["row_key"] == "SYS-009")
+        store.save_report_edits("SIM-REPORT", [{
+            "row_key": "SYS-009", "source_token": standing["source_token"], "fields": {"verdict": "通过"},
+            "standing_review": {"reviewer": "李明", "reason": "工位日志已由人员核对"},
+        }])
+        report = export_test_report(store, "SIM-REPORT", tmp_path, selected_cases=["SYS-009"])
+        review = report.read_text().split("<h3>站立时长人工复核</h3>", 1)[1].split("</table>", 1)[0]
+        for item in ("10", "7200 秒", "通过", "李明", "工位日志已由人员核对"):
+            assert item in review
 
 
 def test_scoped_bundle_keeps_measured_series_and_prints_running_as_untested(tmp_path):
@@ -137,6 +215,26 @@ def test_scoped_bundle_keeps_measured_series_and_prints_running_as_untested(tmp_
         assert "跑步 / running</td><td>未测试</td><td>0</td><td>无片段，数据未知" in html
         assert "joint.27.torque" in html and "实测趋势" in html and "模拟数据" in html
         assert "SYS-009" not in html
+
+
+def test_explicit_running_inapplicability_preserves_walking_and_report_conclusion(tmp_path):
+    from rp1_monitor.factory_bridge import RUNNING_NOT_APPLICABLE_NOTE
+
+    sn = "SIM-REPORT"
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        walk = imported(store, tmp_path, "walking", summary=True)
+        rows = {row["row_key"]: row for row in store.report_rows(sn)}
+        store.save_report_edits(sn, [
+            {"row_key": "SYS-010/walking", "source_token": rows["SYS-010/walking"]["source_token"],
+             "fields": {"verdict": "通过"}},
+            {"row_key": "SYS-010/running", "source_token": rows["SYS-010/running"]["source_token"],
+             "fields": {"verdict": "不适用", "notes": RUNNING_NOT_APPLICABLE_NOTE}},
+        ])
+        html = export_test_report(store, sn, tmp_path, selected_cases=["SYS-010"]).read_text()
+        assert "所选项目结论　通过" in html
+        assert f"跑步 / running</td><td>不适用</td><td>0</td><td>{RUNNING_NOT_APPLICABLE_NOTE}" in html
+        assert "跑步 / running</td><td>未测试" not in html
+        assert "行走 / walking</td><td>通过" in html and walk["segment_id"] in html
 
 
 def test_self_check_compares_previous_real_reading_on_same_sample(tmp_path):

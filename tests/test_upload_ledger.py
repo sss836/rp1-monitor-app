@@ -28,6 +28,7 @@ def test_fake_submit_receipt_lock_review_supersede_and_destination(tmp_path):
         verified=True,
         completed=True,
         reason="逐项核实",
+        report_uploader="李明",
         expected_sha256=hashlib.sha256(csv.read_bytes()).hexdigest(),
     )
     client.upload_result = Mock(side_effect=lambda meta, *args: archive_receipt(meta))
@@ -47,6 +48,7 @@ def test_fake_submit_receipt_lock_review_supersede_and_destination(tmp_path):
     csv_id = pending["SN-01"]["archive_id"]
     assert csv_id == first["id"]
     assert pending["SN-01"]["status"] == "pending_review"
+    assert pending["SN-01"]["report_uploader"] == "李明"
     client.call = Mock(
         return_value=dict(
             first, status="APPROVED", revision=2, review={"approvers": ["qa", "qa2"], "comments": ["已核对", "同意"]}
@@ -106,6 +108,7 @@ def test_simulated_marker_is_refused_even_if_label_changed(tmp_path):
                 verified=True,
                 completed=True,
                 reason="核实",
+                report_uploader="陈芳",
             ),
         )
     client.upload_result.assert_not_called()

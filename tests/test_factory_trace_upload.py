@@ -91,7 +91,7 @@ class TraceUploadTests(unittest.TestCase):
                                       (200, {"data": {**trace_receipt(self.metadata, self.trace), **change}}, [])])
                 box = Outbox(self.state)
                 try:
-                    key = box.enqueue(client.base_url, "owner-1", {**self.metadata, "reason": str(change)}, self.raw, trace_raw=self.trace)
+                    key = box.enqueue(client.base_url, "owner-1", {**self.metadata, "reason": self.metadata["reason"] + str(change)}, self.raw, trace_raw=self.trace)
                     with self.assertRaisesRegex(BridgeError, "factory_trace_receipt_mismatch"):
                         box.drain(client, task_key=key)
                     self.assertEqual(box.db.execute("SELECT status,trace_payload FROM tasks WHERE task_key=?", (key,)).fetchone(), ("pending", self.trace))
@@ -105,7 +105,7 @@ class TraceUploadTests(unittest.TestCase):
         box = Outbox(self.state)
         try:
             bad = box.enqueue(client.base_url, "owner-1", self.metadata, self.raw, trace_raw=self.trace)
-            good = box.enqueue(client.base_url, "owner-1", {**self.metadata, "reason": "next"}, self.raw)
+            good = box.enqueue(client.base_url, "owner-1", {**self.metadata, "reason": self.metadata["reason"] + "next"}, self.raw)
             self.assertEqual([r["task_key"] for r in box.drain(client)], [good])
             row = box.db.execute("SELECT status,receipt,trace_payload FROM tasks WHERE task_key=?", (bad,)).fetchone()
             self.assertEqual(row[0], "blocked")
@@ -206,6 +206,7 @@ class TraceUploadTests(unittest.TestCase):
 def test_generated_summary_sidecar_flows_through_native_queue(tmp_path):
     from contextlib import closing
 
+    from test_mfg_routing import finalize_fixture_results
     from test_platform_native import FakePlatform
 
     from rp1_monitor.factory_store import FactoryStore
@@ -214,6 +215,7 @@ def test_generated_summary_sidecar_flows_through_native_queue(tmp_path):
     with closing(FactoryStore(tmp_path / "local")) as store:
         store.save_estop_pairing("SN-01", "fail")
         store.save_report_edits("SN-01", [], station_id="PC-01")
+        finalize_fixture_results(store, "SN-01")
         path = Path(store.export_result_summary("SN-01", tmp_path / "exports"))
     raw = path.read_bytes()
     trace = read_trace(path, raw)
@@ -241,7 +243,7 @@ def test_generated_summary_sidecar_flows_through_native_queue(tmp_path):
     service.client = client
     try:
         result = service.operation("factory_submit", {"path": str(path), "source_id": "PC-01", "robot_id": "mock-robot",
-                                                      "source_kind": "simulated", "verified": True, "completed": True, "reason": "offline fixture"})
+                                                      "source_kind": "simulated", "verified": True, "completed": True, "reason": "offline fixture", "report_uploader": "李明"})
         assert calls == ["csv", "trace"]
         assert result["task"]["status"] == result["task"]["trace_status"] == "sent"
         assert service.operation("tasks")["items"][0]["trace_status"] == "sent"

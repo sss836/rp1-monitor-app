@@ -28,8 +28,8 @@ def submit_evidence(service, store, ledger, task_key, *, resume=False):
             return {"evidence_status": "none"}
         if resume and row["status"] not in {"pending_review", "approved", "rejected", "evidence_uploading", "evidence_ready"}:
             raise ValueError("须先完成结果与追溯清单提交")
-        job = db.execute("""SELECT * FROM evidence_tasks WHERE task_key=? AND status='uploading'
-                            ORDER BY id DESC LIMIT 1""", (task_key,)).fetchone() if resume or row["selected_cases"] else None
+        job = db.execute("""SELECT * FROM evidence_tasks WHERE task_key=? AND status IN ('uploading','ready')
+                            ORDER BY id DESC LIMIT 1""", (task_key,)).fetchone()
     try:
         ledger.evidence_status(task_key, "evidence_uploading")
         if job is None:
@@ -38,6 +38,7 @@ def submit_evidence(service, store, ledger, task_key, *, resume=False):
             settings = PlatformSettings(service.state_dir)
             bundle = build_bundle(store, row["sn"], csv_sha256=row["csv_sha256"], trace_sha256=row["trace_sha256"],
                                   trace_version=version[0] if version else None,
+                                  report_uploader=row["report_uploader"],
                                   include_segment_sqlite=settings.values.get("include_segment_sqlite") is True,
                                   out_dir=store.directory / "evidence-bundles")
             digest = bundle.bundle_sha256

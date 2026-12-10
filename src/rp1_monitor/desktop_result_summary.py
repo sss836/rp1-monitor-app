@@ -9,6 +9,8 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
@@ -26,7 +28,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .factory_duration_policy import STANDING_MINIMUM_SECONDS, valid_standing_review
+
 VERDICTS = ("未测试", "通过", "不通过", "待复核", "中断", "不适用")
+COMPLETED_NOTE = "人员确认本项现场测试已完成。"
 EDITABLE_FIELDS = (
     "test_name", "started_at", "ended_at", "operator", "actual_result", "criterion",
     "criterion_source", "verdict", "evidence", "notes",
@@ -83,6 +88,7 @@ class ResultSummaryPanel(QWidget):
         self._rows = []
         self._visible_rows = []
         self._drafts = {}
+        self._review_error = None
         self._selected_key = None
         self.export_directory = Path(store.directory) / "reports"
         self.last_export = ""
@@ -130,6 +136,26 @@ class ResultSummaryPanel(QWidget):
         self.source_notice.setAccessibleName("结果汇总数据来源提示")
         layout.addWidget(self.source_notice)
 
+        review = QHBoxLayout()
+        self.review_label = QLabel("所选行的最终结论")
+        review.addWidget(self.review_label)
+        verdict = QComboBox()
+        verdict.setAccessibleName("所选行的最终结论")
+        verdict.currentTextChanged.connect(lambda value: self._edit_field("verdict", value))
+        self.fields = {"verdict": verdict}
+        review.addWidget(verdict)
+        self.hand_verdict_label = _label("")
+        review.addWidget(self.hand_verdict_label)
+        self.mark_tested_button = QPushButton("标记已测待复核")
+        self.mark_tested_button.setToolTip("登记本项已在现场做完，验收结论保留待复核。点击「保存本项复核」后生效。")
+        self.mark_tested_button.clicked.connect(self.mark_tested)
+        review.addWidget(self.mark_tested_button)
+        self.save_row_button = QPushButton("保存本项复核")
+        self.save_row_button.clicked.connect(self.save_selected)
+        review.addWidget(self.save_row_button)
+        review.addStretch()
+        layout.addLayout(review)
+
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["编号 / 来源ID", "测试项目", "是否通过", "人工编辑", "数据来源"])
@@ -160,19 +186,13 @@ class ResultSummaryPanel(QWidget):
         self.zero_reference_summary.setMaximumHeight(200)
         self.zero_reference_summary.hide()
         form.addRow(self.zero_reference_summary)
-        self.fields = {}
         for key, title in (
-            ("test_name", "测试名称"), ("criterion", "测试规则 / 判据"),
-            ("actual_result", "实际测试结果"), ("verdict", "是否通过"),
-            ("operator", "测试人员"), ("started_at", "开始时间"),
+            ("operator", "测试人员"), ("test_name", "测试名称"),
+            ("criterion", "测试规则 / 判据"), ("actual_result", "实际测试结果"), ("started_at", "开始时间"),
             ("ended_at", "结束时间"), ("criterion_source", "标准来源"),
             ("evidence", "关联证据"), ("notes", "备注"),
         ):
-            if key == "verdict":
-                widget = QComboBox()
-                widget.addItems(VERDICTS)
-                widget.currentTextChanged.connect(lambda value, field=key: self._edit_field(field, value))
-            elif key in {"criterion", "actual_result", "evidence", "notes"}:
+            if key in {"criterion", "actual_result", "evidence", "notes"}:
                 widget = QPlainTextEdit()
                 widget.setMinimumHeight(68)
                 widget.setMaximumHeight(130)
@@ -184,15 +204,8 @@ class ResultSummaryPanel(QWidget):
             if key in {"started_at", "ended_at"}:
                 widget.setPlaceholderText("保留原始时间格式和时区；缺失可留空")
             self.fields[key] = widget
-            if key == "verdict":
-                self.hand_verdict_label = _label("")
-                self.hand_verdict_label.hide()
-                verdict_line = QHBoxLayout()
-                verdict_line.addWidget(widget)
-                verdict_line.addWidget(self.hand_verdict_label)
-                form.addRow(title, verdict_line)
-            else:
-                form.addRow(title, widget)
+            form.addRow(title, widget)
+        self.actual_result_label = form.labelForField(self.fields["actual_result"])
         self.discard_button = QPushButton("放弃本项未保存修改")
         self.discard_button.clicked.connect(self.discard_selected)
         form.addRow(self.discard_button)
@@ -263,6 +276,9 @@ class ResultSummaryPanel(QWidget):
     def _row(self):
         return next((row for row in self._rows if row["row_key"] == self._selected_key), None)
 
+    def pending_count(self, sn):
+        return len(self._drafts.get(sn, {}))
+
     def _effective(self, row):
         return {**row, **self._drafts.get(self.sn, {}).get(row["row_key"], {}).get("fields", {})}
 
@@ -330,6 +346,17 @@ class ResultSummaryPanel(QWidget):
         self.zero_reference_summary.setPlainText(zero_summary)
         self.zero_reference_summary.setVisible(bool(zero_summary))
         verdict = self.fields["verdict"]
+        self.review_label.setText(f"{row['row_key']} · {row['test_name']} · 最终结论" if source else "所选行的最终结论")
+        if self._selected_key == "SYS-009":
+            self.identity_label.setText(
+                self.identity_label.text()
+                + "\n站立时长要求为 2 小时。正常结束的记录不足 2 小时时，人工填写最终结论须登记复核人和理由。"
+            )
+        if self._selected_key == "SYS-010/running":
+            self.identity_label.setText(self.identity_label.text() + "\n当前无跑步策略且尚未测试时，可将跑步登记为「不适用」。")
+        if row.get("child_summary"):
+            self.identity_label.setText(self.identity_label.text() + "\n" + row["child_summary"])
+        self.actual_result_label.setText("父项记录（可编辑）" if row.get("child_summary") else "实际测试结果")
         hand = row.get("case_code") == "SYS-013"
         verdict.setVisible(not hand)
         self.hand_verdict_label.setVisible(hand)
@@ -337,6 +364,8 @@ class ResultSummaryPanel(QWidget):
             self.hand_verdict_label.setText(f"{row['verdict']}（自动判定）　可编辑测试人员和备注")
         verdict.clear()
         verdict.addItems(["不适用"] if self._not_applicable(row) else VERDICTS)
+        if source and self._selected_key == "SYS-010/running" and source["verdict"] not in {"未测试", "不适用"}:
+            verdict.model().item(verdict.findText("不适用")).setEnabled(False)
         for key, widget in self.fields.items():
             value = str(row.get(key) or "")
             if isinstance(widget, QPlainTextEdit):
@@ -401,18 +430,160 @@ class ResultSummaryPanel(QWidget):
     def save(self):
         self._start_job(export=False)
 
+    def mark_tested(self):
+        row = self._row()
+        if not row or not self.mark_tested_button.isEnabled():
+            return
+        self.fields["verdict"].setCurrentText("待复核")
+        note = self.fields["notes"]
+        if COMPLETED_NOTE not in note.toPlainText().splitlines():
+            note.appendPlainText(COMPLETED_NOTE)
+        self.notice.setText(f"{row['row_key']} 已标记现场测试完成，结论待复核。点击「保存本项复核」生效。")
+
+    def save_selected(self):
+        draft = self._drafts.get(self.sn, {}).get(self._selected_key)
+        if draft:
+            self._start_job(export=False, selected_drafts=[deepcopy(draft)])
+
     def export(self):
         self._start_job(export=True)
 
-    def _start_job(self, *, export, station_only=False, report_format=None):
+    def _review_short_standing(self, duration, verdict):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("站立时长人工复核")
+        form = QFormLayout(dialog)
+        form.addRow(_label(
+            f"本段实际采集 {duration:.3f} 秒，少于 {STANDING_MINIMUM_SECONDS} 秒。"
+            f"请核实并说明将本项判为「{verdict}」的理由。"
+        ))
+        reviewer = QLineEdit()
+        reviewer.setAccessibleName("站立复核人")
+        reviewer.setPlaceholderText("本人中文姓名")
+        reviewer.setMaxLength(60)
+        form.addRow("复核人", reviewer)
+        reason = QLineEdit()
+        reason.setAccessibleName("站立复核理由")
+        reason.setPlaceholderText("填写现场复核依据")
+        reason.setMaxLength(1000)
+        form.addRow("复核理由", reason)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        save = buttons.button(QDialogButtonBox.StandardButton.Save)
+        save.setText("确认复核")
+
+        def validate():
+            save.setEnabled(valid_standing_review(reviewer.text().strip(), reason.text().strip()))
+
+        reviewer.textChanged.connect(validate)
+        reason.textChanged.connect(validate)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        validate()
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted and save.isEnabled()
+        review = {"reviewer": reviewer.text().strip(), "reason": reason.text().strip()} if accepted else None
+        dialog.deleteLater()
+        return review
+
+    def _review_drafts(self, sn, drafts, issues):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"{sn} · 核对待保存项目")
+        dialog.resize(820, 540)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(_label("选择每项的保存方式。暂缓的草稿留在此窗口，可先保存其余项目；全部处理后可导出最终版。"))
+        table = QTableWidget(len(issues), 3)
+        table.setHorizontalHeaderLabels(["项目", "需要核对的原因", "保存方式"])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        layout.addWidget(table)
+        detail = QPlainTextEdit(readOnly=True)
+        detail.setAccessibleName("最新证据与本次草稿")
+        layout.addWidget(detail)
+        decisions, descriptions = {}, []
+        for draft in drafts:
+            key = draft["row_key"]
+            if key not in issues:
+                continue
+            row, reason, can_apply = issues[key]
+            index = len(descriptions)
+            table.setItem(index, 0, QTableWidgetItem(key))
+            table.setItem(index, 1, QTableWidgetItem(reason))
+            choice = QComboBox()
+            choice.addItem("暂缓，保留草稿", "defer")
+            if can_apply:
+                choice.addItem("按最新证据保存草稿字段", "apply")
+                if set(draft["fields"]) == {"operator"} and draft["edit_token"] == row["edit_token"]:
+                    choice.setCurrentIndex(1)
+            choice.addItem("采用最新记录，放弃本项草稿", "latest")
+            table.setCellWidget(index, 2, choice)
+            decisions[key] = choice
+            lines = [f"{key} · {row['test_name']} · 最新结论：{row['verdict']}",
+                     row.get("actual_result", ""), row.get("criterion", ""), row.get("evidence", "")]
+            for field, value in draft["fields"].items():
+                lines.append(f"{self.fields[field].accessibleName()}　最新：{row[field] or '（空）'}　草稿：{value or '（空）'}")
+            descriptions.append("\n\n".join(filter(None, lines)))
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+        table.currentCellChanged.connect(lambda i, *_: detail.setPlainText(descriptions[i]) if i >= 0 else None)
+        table.setCurrentCell(0, 0)
+        detail.setPlainText(descriptions[0])
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setText("按所选方式保存")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        if not accepted:
+            return None
+        selected = []
+        for draft in drafts:
+            key = draft["row_key"]
+            if key in decisions:
+                action = decisions[key].currentData()
+                if action == "defer":
+                    continue
+                row = issues[key][0]
+                draft = dict(draft, source_token=row["source_token"], edit_token=row["edit_token"])
+                if draft.pop("standing_review", None):
+                    draft.pop("reason", None)
+                if action == "latest":
+                    draft["fields"] = {}
+            selected.append(draft)
+        return selected
+
+    def _start_job(self, *, export, station_only=False, report_format=None, selected_drafts=None):
         if self.busy or self.closing or (not self.sn and not station_only):
             return
         station = self.station_edit.currentText().strip()
         sn = self.sn
-        drafts = [] if station_only else deepcopy(list(self._drafts.get(sn, {}).values()))
+        drafts = selected_drafts if selected_drafts is not None else deepcopy(list(self._drafts.get(sn, {}).values()))
+        if station_only:
+            drafts = []
+        self._saving_keys = {d["row_key"] for d in drafts}
+        partial = not station_only and bool(self._drafts.get(sn, {}).keys() - self._saving_keys)
         by_key = {row["row_key"]: row for row in self._rows}
+        for draft in drafts:
+            if draft["row_key"] != "SYS-009" or draft.get("standing_review"):
+                continue
+            row = by_key["SYS-009"]
+            verdict = draft["fields"].get("verdict")
+            if (verdict not in {"通过", "不通过"} or verdict == row["verdict"]
+                    or draft["source_token"] != row["source_token"] or draft["edit_token"] != row["edit_token"]):
+                continue
+            from .factory_result_summary import standing_review_context
+
+            context = standing_review_context(self.store, sn, row=row)
+            if (context["state"] == "sealed" and context["duration_seconds"] is not None
+                    and not context["duration_satisfied"]):
+                approval = self._review_short_standing(context["duration_seconds"], verdict)
+                if approval is None:
+                    self.notice.setText("未保存本次站立复核。未保存编辑已保留。")
+                    return
+                draft["standing_review"] = approval
+                draft["reason"] = approval["reason"]
         rejudgments = [draft for draft in drafts if
-            by_key[draft["row_key"]].get("verdict") in {"通过", "不通过", "中断"}
+            not draft.get("standing_review")
+            and by_key[draft["row_key"]].get("verdict") in {"通过", "不通过", "中断"}
             and "verdict" in draft["fields"]
             and draft["fields"]["verdict"] != by_key[draft["row_key"]]["verdict"]]
         if rejudgments:
@@ -427,12 +598,16 @@ class ResultSummaryPanel(QWidget):
         def operation(on_saved):
             self.store.save_report_edits(sn, drafts, station_id=station)
             on_saved(sn, station, station_only)
+            if partial:
+                return None
             if report_format:
                 return self.store.export_test_report(sn, directory, file_format=report_format)
             return self.store.export_result_summary(sn, directory) if export else None
 
         job = _SummaryJob(operation)
         self._job = job
+        self._review_request = (sn, drafts, export, report_format)
+        self._review_error = None
         self._job_saved = False
         self.busy = True
         self.busy_changed.emit(True)
@@ -452,7 +627,11 @@ class ResultSummaryPanel(QWidget):
         self._job_saved = True
         self._station_saved = station
         if not station_only:
-            self._drafts.pop(sn, None)
+            pending = self._drafts.get(sn, {})
+            for key in self._saving_keys:
+                pending.pop(key, None)
+            if not pending:
+                self._drafts.pop(sn, None)
         self.saved.emit()
 
     def _job_completed(self, path, station_only, report_format):
@@ -461,8 +640,13 @@ class ResultSummaryPanel(QWidget):
             if not report_format:
                 self.exported.emit(self.last_export)
         self._job_message = f"已导出：{path}" if path else ("上位机编号已保存。" if station_only else "当前最终版已保存。")
+        if not station_only and (remaining := self._drafts.get(self.sn)):
+            self._job_message = f"已处理 {len(self._saving_keys)} 项；仍有 {len(remaining)} 项草稿待核对，本次未导出。"
 
     def _job_failed(self, exc):
+        from .factory_result_summary import ReportReviewRequired
+        if isinstance(exc, ReportReviewRequired):
+            self._review_error = exc
         if self._job_saved:
             self._job_message = f"结果已保存，导出失败：{exc}。可直接重试导出。"
         else:
@@ -476,6 +660,15 @@ class ResultSummaryPanel(QWidget):
         self.notice.setText(getattr(self, "_job_message", "任务已结束。"))
         self._update_actions()
         self.busy_changed.emit(False)
+        if self._review_error is not None and not self.closing:
+            error, self._review_error = self._review_error, None
+            sn, drafts, export, report_format = self._review_request
+            if self.sn == sn:
+                selected = self._review_drafts(sn, drafts, error.issues)
+                if selected:
+                    self._start_job(export=export, report_format=report_format, selected_drafts=selected)
+                else:
+                    self.notice.setText("本次未保存，全部待处理草稿仍在当前窗口。")
 
     def _update_actions(self, *_args):
         idle = not self.busy and not self.closing
@@ -488,8 +681,12 @@ class ResultSummaryPanel(QWidget):
         self.show_children.setEnabled(idle and has_sn)
         self.table.setEnabled(idle and has_sn)
         self.editor.setEnabled(idle and self._row() is not None)
+        row = self._row()
         for key, field in self.fields.items():
-            field.setEnabled((self._row() or {}).get("case_code") != "SYS-013" or key in {"notes", "operator"})
+            field.setEnabled(bool(idle and row and (row["case_code"] != "SYS-013" or key in {"notes", "operator"})))
+        self.mark_tested_button.setEnabled(bool(idle and row and row["case_code"] != "SYS-013"
+            and not self._not_applicable(row) and self._effective(row)["verdict"] in {"未测试", "待复核"}))
+        self.save_row_button.setEnabled(idle and self._selected_key in self._drafts.get(self.sn, {}))
         self.discard_button.setEnabled(idle and self._selected_key in self._drafts.get(self.sn, {}))
         self.save_button.setEnabled(idle and has_sn)
         self.export_button.setEnabled(idle and has_sn)

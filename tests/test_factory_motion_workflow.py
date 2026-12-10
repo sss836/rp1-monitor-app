@@ -14,7 +14,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pytest.importorskip("pyqtgraph")
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
 from rp1_monitor.desktop_factory import FactoryPanel
@@ -107,7 +108,38 @@ def panel_and_relay(app, tmp_path, monkeypatch):
     preview.stop()
     wait_for(app, panel.shutdown)
     panel.close()
+    panel.deleteLater()
+    from PySide6.QtCore import QCoreApplication, QEvent
+    QCoreApplication.sendPostedEvents(panel, QEvent.Type.DeferredDelete)
     app.processEvents()
+
+
+def test_completion_cell_requires_performed_checks_but_allows_missing_standing_evidence(app, panel_and_relay):
+    panel, _ = panel_and_relay
+    panel.store.save_functional_check(SN, "remote_estop", "pass")
+    panel.work_tabs.setCurrentIndex(2)
+    panel.refresh_local()
+    table = panel.result_table
+
+    def click_completion():
+        cell = table.item(3, 1)
+        QTest.mouseClick(table.viewport(), Qt.MouseButton.LeftButton, pos=table.visualItemRect(cell).center())
+        wait_for(app, lambda: not panel.busy)
+        return table.item(3, 1).checkState()
+
+    assert click_completion() == Qt.CheckState.Unchecked
+    assert not panel.completion_notice.isHidden()
+    assert "热换电" in panel.completion_notice.text()
+    assert not panel.store.results(SN)[3]["history"]
+    panel.store.save_functional_check(SN, "battery_hot_swap", "pass")
+    assert not panel.store.item_duration_satisfied(SN, 4)
+    assert click_completion() == Qt.CheckState.Checked
+    assert panel.store.results(SN)[3]["completed"]
+    assert "已保存" in panel.completion_notice.text()
+    row = next(r for r in panel.store.report_rows(SN) if r["row_key"] == "SYS-009")
+    assert row["verdict"] != "通过" and "待复核" in row["completion_note"]
+    assert click_completion() == Qt.CheckState.Unchecked
+    assert not panel.store.results(SN)[3]["completed"]
 
 
 def test_entering_motion_view_loads_and_updates_live_counts_without_writes(app, panel_and_relay):

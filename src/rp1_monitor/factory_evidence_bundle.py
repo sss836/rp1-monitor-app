@@ -21,6 +21,7 @@ from uuid import UUID
 
 from . import factory_result_summary as summary
 from . import factory_traceability
+from .factory_basic_checks import BASIC_CHECKS
 from .factory_motion_report import motion_report
 from .factory_store import ANGLE_CALIBRATION_SOURCE, ZERO_REFERENCE_SOURCE, _json, _sync_directory
 from .factory_test_catalog import MOTION_CASE_CODES
@@ -112,10 +113,20 @@ def _details(store, sn, source, include_sqlite, selected_cases, trace, motion_fi
             motor_refs.update(row.get("evidence", "").splitlines())
     entries = []
     sql = store.db.execute
-    for row in sql("SELECT * FROM board_evidence WHERE sn=?", (sn,)) if includes("SYS-001") else ():
+    board_rows = sql("""SELECT *, count(*) OVER (PARTITION BY report_id) AS report_count
+                        FROM board_evidence WHERE sn=?""", (sn,)) if includes("SYS-001") else ()
+    for row in board_rows:
         data = row["payload"].encode()
         src = _source(json.loads(data)["source_kind"])
-        entries.append(Entry.memory(f"board/{UUID(row['report_id'])}.json", "board_report", src, data, row["sha256"]))
+        name = f"{UUID(row['report_id'])}.json"
+        # One board run can produce different original reports under the same UUID.
+        # Keep the existing path for unambiguous reports and their frozen retries.
+        if row["report_count"] > 1:
+            plugin = row["plugin_id"]
+            if plugin not in BASIC_CHECKS:
+                raise ValueError("未知的板卡检查项目")
+            name = f"{plugin}/{name}"
+        entries.append(Entry.memory(f"board/{name}", "board_report", src, data, row["sha256"]))
     for row in sql("SELECT * FROM calibration_checks WHERE sn=?", (sn,)) if includes("SYS-006") else ():
         data = row["payload"].encode()
         record = json.loads(data)
@@ -183,7 +194,7 @@ def _details(store, sn, source, include_sqlite, selected_cases, trace, motion_fi
     return entries
 
 
-def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=False, max_bytes=4 * 1024**3, out_dir, trace_version=None, selected_cases=None):
+def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=False, max_bytes=4 * 1024**3, out_dir, trace_version=None, selected_cases=None, report_uploader=None):
     sn = store.validate_sn(sn)
     out_dir = Path(out_dir).absolute()
     if any(p.is_symlink() for p in (out_dir, *out_dir.parents)):
@@ -221,7 +232,7 @@ def build_bundle(store, sn, *, csv_sha256, trace_sha256, include_segment_sqlite=
             entries.extend(_details(frozen, sn, source, include_segment_sqlite, selected_cases, trace, motion_files))
             generated = datetime.fromisoformat(trace["created_at"])
             html = export_test_report(frozen, sn, temp, file_format="html", generated=generated,
-                                      selected_cases=selected_cases, motion_files=motion_files)
+                                      selected_cases=selected_cases, motion_files=motion_files, report_uploader=report_uploader)
             pdf = temp / "report.pdf"
             # Font subsetting uses the process clock. Isolate the reproducible-build
             # environment from every other GUI and collection worker.

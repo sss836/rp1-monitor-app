@@ -347,7 +347,7 @@ class WorkspaceTests(unittest.TestCase):
         metadata, raw = upload(csv_file(self.temp.name))
         box = self.service._factory_box(OWNER, "PC-01")
         try:
-            keys = [box.enqueue(client.base_url, OWNER, {**metadata, "reason": str(i)}, raw) for i in range(12)]
+            keys = [box.enqueue(client.base_url, OWNER, {**metadata, "reason": metadata["reason"] + str(i)}, raw) for i in range(12)]
             box.db.execute("UPDATE tasks SET status='blocked' WHERE task_key=?", (keys[0],))
             box.db.commit()
         finally:
@@ -453,7 +453,7 @@ class WorkspaceTests(unittest.TestCase):
         from rp1_monitor.factory_bridge import result_upload
         path = csv_file(self.temp.name)
         metadata, raw = result_upload(path, source="PC-01", robot_id="robot-1", kind="real",
-                                      verified=True, completed=True, submit=True, reason="核实")
+                                      verified=True, completed=True, submit=True, reason="核实", report_uploader="李明")
         box = self.service._factory_box(OWNER, "PC-01")
         key = box.enqueue(self.service.client.base_url, OWNER, metadata, raw)
         box.close()

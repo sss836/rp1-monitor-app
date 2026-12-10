@@ -1,6 +1,7 @@
 """Shared RP1 board criteria, independent of TUI verdicts and motor count."""
 
 import math
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -42,6 +43,16 @@ class BoardTestProfile(BaseModel):
     motor_firmware_versions: list[str] = Field(default_factory=list, max_length=32)
     imu_firmware_versions: list[str] = Field(default_factory=list, max_length=32)
     image_identity: dict[str, str] = Field(default_factory=lambda: dict(IMAGE_IDENTITY_203))
+    image_versions: list[str] = Field(default_factory=lambda: ["2.0.3"], min_length=1, max_length=32)
+
+    @field_validator("image_versions")
+    @classmethod
+    def valid_image_versions(cls, values):
+        if len(set(values)) != len(values) or any(
+            len(value) > 32 or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", value) for value in values
+        ):
+            raise ValueError("镜像版本请填写不重复的三段版本号，例如 2.0.3, 2.0.4")
+        return values
 
     @field_validator("ethernet_interfaces", "serial_ports", "bms_firmware_versions", "motor_firmware_versions", "imu_firmware_versions")
     @classmethod
@@ -102,15 +113,17 @@ def _factory_board_view(identity, report, profile, reports=None):
         if report.get("result") == "fail" and not details.get("mismatches"):
             return native
         snapshot = details.get("snapshot") or {}
-        readings, failures, missing = [], [], []
-        for key, expected in profile.image_identity.items():
-            actual = snapshot.get(key)
-            readings.append(f"{key}：实际 {actual or '未知'}；工厂基准 {expected}")
-            if not isinstance(actual, str) or not actual.strip():
-                missing.append(f"镜像未提供 {key}")
-            elif actual != expected:
-                failures.append(f"镜像 {key} 与工厂基准不同")
-        return _outcome(readings, failures, missing, f"镜像身份符合工厂基准 {profile.image_identity['REVISION']}。")
+        readings = [f"{key}：{snapshot.get(key) or '未知'}" for key in IMAGE_IDENTITY_203]
+        readings.append("允许的镜像版本：" + "、".join(profile.image_versions))
+        raw = snapshot.get("VERSION")
+        match = re.fullmatch(r"(?:[0-9]+\.[0-9]+\.[0-9]+-trunk-)?([0-9]+\.[0-9]+\.[0-9]+)",
+                             raw.strip()) if isinstance(raw, str) else None
+        if not match:
+            return _outcome(readings, [], ["镜像 VERSION 缺失或格式无法识别"], "")
+        version = match.group(1)
+        if version not in profile.image_versions:
+            return _outcome(readings, [f"镜像版本 {version} 未列入允许版本"], [], "")
+        return _outcome(readings, [], [], f"镜像版本 {version} 符合本次允许版本。")
     if not report or report.get("result") not in {"pass", "needs_review"}:
         return native
     details, reports = report.get("details") or {}, reports or {}

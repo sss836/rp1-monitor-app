@@ -57,7 +57,7 @@ class UploadLedger:
                   review_revision INTEGER, reviewer TEXT, review_comment TEXT,
                   submitted_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_error TEXT, review_state TEXT)""")
             columns = {r["name"] for r in db.execute("PRAGMA table_info(upload_ledger)")}
-            for name in ("selected_cases", "original_csv_sha256"):
+            for name in ("selected_cases", "original_csv_sha256", "report_uploader"):
                 if name not in columns:
                     db.execute(f"ALTER TABLE upload_ledger ADD COLUMN {name} TEXT")
             if migrate:
@@ -86,6 +86,8 @@ class UploadLedger:
             """)
 
     def enqueue(self, sn, system, url, user, meta, task_key, trace_sha256=None):
+        from .factory_bridge import report_uploader_from_reason
+
         with private_db(self.path) as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT id FROM upload_ledger WHERE task_key=?", (task_key,)).fetchone():
@@ -109,8 +111,8 @@ class UploadLedger:
                 db.execute("UPDATE evidence_tasks SET status='superseded' WHERE task_key=?", (row["task_key"],))
             ledger_id = db.execute(
                 """INSERT INTO upload_ledger(sn,system,platform_url,account_id,account_name,
-                source_id,csv_sha256,trace_sha256,task_key,status,submitted_at,updated_at,selected_cases,original_csv_sha256)
-                VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?)""",
+                source_id,csv_sha256,trace_sha256,task_key,status,submitted_at,updated_at,selected_cases,original_csv_sha256,report_uploader)
+                VALUES(?,?,?,?,?,?,?,?,?,'queued',?,?,?,?,?)""",
                 (
                     sn,
                     system,
@@ -125,6 +127,7 @@ class UploadLedger:
                     at,
                     json.dumps(cases) if cases else None,
                     meta.get("original_csv_sha256"),
+                    report_uploader_from_reason(meta.get("reason")),
                 ),
             ).lastrowid
             frozen = meta.get("frozen_evidence")

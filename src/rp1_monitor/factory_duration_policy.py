@@ -3,6 +3,16 @@
 import math
 
 STANDING_MINIMUM_SECONDS = 7200
+STANDING_REVIEW_START = "【站立时长人工复核】"
+STANDING_REVIEW_END = "【站立时长人工复核结束】"
+
+
+def valid_standing_review(reviewer, reason):
+    from .factory_bridge import valid_report_uploader
+
+    return (valid_report_uploader(reviewer) and isinstance(reason, str)
+            and 0 < len(reason.strip()) <= 1000 and reason.strip().isprintable()
+            and STANDING_REVIEW_START not in reason and STANDING_REVIEW_END not in reason)
 
 
 def duration_requirement(test_type, duration):

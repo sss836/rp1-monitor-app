@@ -206,7 +206,7 @@ class FactoryClient:
             self._probe(client)
             return self._manifest(client, identifier)
 
-    def stage_segment(self, segment_id, directory):
+    def stage_segment(self, segment_id, directory, *, expected_info=None):
         """Download to an owned temporary directory; the store verifies SHA256/SQLite.
 
         Only fixed names are used. No path or filename provided by the server is
@@ -220,6 +220,8 @@ class FactoryClient:
         with self._client() as client:
             self._probe(client)
             manifest = self._manifest(client, identifier)
+            if expected_info is not None and any(manifest.get(key) != value for key, value in expected_info.items()):
+                raise FactoryClientError("片段清单与已核对的历史片段不一致；请重新读取", 409)
             count = 0
             try:
                 with client.stream("GET", self.url + f"{SEGMENTS_PATH}/{identifier}/data",
@@ -250,9 +252,9 @@ class FactoryClient:
                 os.fsync(stream.fileno())
         return manifest_path, data_path
 
-    def import_segment(self, segment_id, store, *, tempdir=None):
+    def import_segment(self, segment_id, store, *, tempdir=None, expected_info=None):
         """Keep original robot files; atomically publish only after store validation."""
         directory = Path(tempdir) if tempdir is not None else store.directory
         with tempfile.TemporaryDirectory(prefix=".factory-download-", dir=directory) as temporary:
-            manifest, data = self.stage_segment(segment_id, temporary)
+            manifest, data = self.stage_segment(segment_id, temporary, expected_info=expected_info)
             return store.import_segment(manifest, data)

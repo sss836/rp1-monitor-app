@@ -15,6 +15,7 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 from datetime import datetime, timezone
 from getpass import getpass
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
@@ -57,6 +58,115 @@ class BridgeError(Exception):
     def __init__(self, code, status=None):
         super().__init__(code)
         self.code, self.status = code, status
+
+
+REPORT_UPLOADER_LABEL = "报告上传人（必填，请填写本人中文姓名）"
+UPLOADER_HINT = "请填写报告上传人本人的中文姓名，可使用汉字及姓名间隔号「·」。"
+RUNNING_NOT_APPLICABLE_NOTE = "跑步不适用（当前无跑步策略）。"
+_GENERIC_NAMES = {"管理员", "站点系统管理员", "系统管理员", "超级管理员", "操作员", "测试员", "测试人员",
+                  "检验员", "上传人", "复核人", "测试", "未知", "未填写", "无名氏", "匿名", "姓名", "中文姓名"}
+
+
+def valid_report_uploader(value):
+    if not isinstance(value, str):
+        return False
+    name = value.strip()
+    if (not 2 <= len(name) <= 60 or name in _GENERIC_NAMES
+            or name.endswith(("管理员", "操作员", "测试账号", "工位"))):
+        return False
+    return all(part and all(c == "〇" or unicodedata.name(c, "").startswith(
+        ("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-")) for c in part)
+               for part in name.split("·"))
+
+
+def archive_reason(uploader, reason):
+    if not valid_report_uploader(uploader):
+        raise BridgeError("report_uploader_name_required", 422)
+    # The deployed archive API accepts a 300-character reason and rejects extra fields.
+    value = f"报告上传人：{uploader.strip()}；{clean_text(reason, 300)}"
+    if len(value) > 300:
+        raise BridgeError("report_submission_reason_too_long", 422)
+    return value
+
+
+def report_uploader_from_reason(reason):
+    if not isinstance(reason, str):
+        return None
+    prefix, sep, note = reason.partition("；")
+    name = prefix.removeprefix("报告上传人：")
+    if prefix != name and sep and note.strip() and name == name.strip() and valid_report_uploader(name):
+        return name
+    return None
+
+
+def final_factory_verdict(model, code, verdict):
+    if (model, code) in {("24轴", "SYS-013"), ("28轴", "SYS-011")}:
+        return verdict == "不适用"
+    return verdict in {"通过", "不通过"}
+
+
+def running_not_applicable(row):
+    return (row["case_code"] == "SYS-010" and row["level"] == "子项"
+            and row.get("source_id", row.get("original_check_id")) == "running"
+            and row["verdict"] == "不适用"
+            and RUNNING_NOT_APPLICABLE_NOTE in row.get("notes", "").splitlines())
+
+
+def applicable_walking_verdict(rows):
+    children = [r for r in rows if r["case_code"] == "SYS-010" and r["level"] == "子项"]
+    if len(children) != 2 or not any(running_not_applicable(r) for r in children):
+        return None
+    return next((r["verdict"] for r in children if r.get("source_id", r.get("original_check_id")) == "walking"), None)
+
+
+def unmeasured_motion_child(rows):
+    children = [(r.get("source_id", r.get("original_check_id")), r["verdict"]) for r in rows
+                if r["case_code"] == "SYS-010" and r["level"] == "子项"]
+    if len(children) != 2 or set(dict(children)) != {"walking", "running"}:
+        return None
+    missing, measured = sorted(children, key=lambda pair: pair[1] != "未测试")
+    if missing[1] == "未测试" and measured[1] in {"待复核", "通过", "不通过"}:
+        return missing[0]
+    return None
+
+
+def unresolved_factory_rows(rows):
+    unmeasured = unmeasured_motion_child(rows)
+    walk = applicable_walking_verdict(rows)
+    partial = False
+    if unmeasured:
+        motion = [r for r in rows if r["case_code"] == "SYS-010"]
+        parents = [r for r in motion if r["level"] == "项目"]
+        partial = (len(parents) == 1 and parents[0]["verdict"] in {"待复核", "不通过"}
+                   and any(r["level"] == "子项" and r["verdict"] in {"通过", "不通过"} for r in motion))
+    for row in rows:
+        code, verdict = row["case_code"], row["verdict"]
+        if walk is not None and code == "SYS-010":
+            if running_not_applicable(row):
+                continue
+            if row["level"] == "项目" and verdict == "通过" and walk != "通过":
+                yield row
+                continue
+        if partial and code == "SYS-010":
+            if (row["level"] == "项目" and verdict == "待复核"
+                    or row["level"] == "子项" and verdict == "未测试"
+                    and row.get("source_id", row.get("original_check_id")) == unmeasured):
+                continue
+        if not final_factory_verdict(row["model"], code, verdict):
+            yield row
+
+
+def require_final_factory_results(raw):
+    reader = csv.reader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+    if tuple(next(reader, ())) != CSV_COLUMNS:
+        raise BridgeError("invalid_17_column_csv")
+    rows = []
+    for row in reader:
+        if len(row) != len(CSV_COLUMNS):
+            raise BridgeError("invalid_17_column_csv")
+        rows.append(dict(model=row[3], level=row[6], case_code=row[7], source_id=row[8], verdict=row[15], notes=row[16]))
+    if next(unresolved_factory_rows(rows), None):
+        raise BridgeError("factory_final_verdict_required", 422)
 
 
 def permanent_submission_error(error):
@@ -405,6 +515,8 @@ class PlatformClient(JsonHttpClient):
         route = "/api/v1/factory/robot-result-archives"
         if "selected_cases" in metadata:
             route += "/partial"
+        if not report_uploader_from_reason(metadata.get("reason")):
+            raise BridgeError("report_uploader_name_required", 422)
         query = {key: value for key, value in metadata.items() if key not in PARTIAL_FIELDS}
         receipt = self.post(
             route + "?" + urlencode(query),
@@ -550,7 +662,7 @@ def read_result_csv(path):
     return path, raw, rows
 
 
-def result_upload(path, *, source, robot_id, kind, verified, completed, submit, reason):
+def result_upload(path, *, source, robot_id, kind, verified, completed, submit, reason, report_uploader=None):
     if not verified or not completed or not submit:
         raise BridgeError("explicit_verified_completed_submit_required")
     if kind not in {"real", "simulated"}:
@@ -558,7 +670,7 @@ def result_upload(path, *, source, robot_id, kind, verified, completed, submit, 
     source = source_id(source)
     if not isinstance(robot_id, str) or not ROBOT_PATTERN.fullmatch(robot_id):
         raise BridgeError("invalid_robot_id")
-    reason = clean_text(reason, 300)
+    reason = archive_reason(report_uploader, reason)
     path, raw, rows = read_result_csv(path)
     if any(row[1] != source or not row[0].strip() for row in rows):
         raise BridgeError("csv_source_or_record_identity_mismatch")
@@ -639,25 +751,28 @@ class Outbox:
     def enqueue(self, platform_url, owner_id, metadata, raw, *, trace_raw=None):
         if not isinstance(metadata, dict) or set(metadata) - PARTIAL_FIELDS - {"trace_sha256"} != UPLOAD_FIELDS:
             raise BridgeError("invalid_submission_metadata")
+        if not report_uploader_from_reason(metadata.get("reason")):
+            raise BridgeError("report_uploader_name_required", 422)
         if len(raw) > MAX_CSV_BYTES or len(raw) != metadata.get("size_bytes") or hashlib.sha256(raw).hexdigest() != metadata.get("sha256"):
             raise BridgeError("payload_hash_mismatch")
         if metadata.get("verified") != "true" or metadata.get("completed") != "true":
             raise BridgeError("unverified_submission_refused")
-        if PARTIAL_FIELDS.intersection(metadata):
+        require_final_factory_results(raw)
+        if {"selected_cases", "original_csv_sha256"}.intersection(metadata):
             from .factory_trace_upload import select_project_rows
 
             original = metadata.get("original_csv_sha256")
             if (not isinstance(original, str) or not re.fullmatch(r"[0-9a-f]{64}", original)
                     or select_project_rows(raw, metadata.get("selected_cases")) != raw):
                 raise BridgeError("invalid_selected_cases")
-            if "frozen_evidence" in metadata:
-                bundle = metadata["frozen_evidence"]
-                if (trace_raw is None or not isinstance(bundle, dict)
-                        or set(bundle) != {"bundle_bytes", "bundle_sha256", "manifest_sha256"}
-                        or type(bundle["bundle_bytes"]) is not int or bundle["bundle_bytes"] <= 0
-                        or any(not isinstance(bundle[k], str) or not re.fullmatch(r"[0-9a-f]{64}", bundle[k])
-                               for k in ("bundle_sha256", "manifest_sha256"))):
-                    raise BridgeError("invalid_submission_metadata")
+        if "frozen_evidence" in metadata:
+            bundle = metadata["frozen_evidence"]
+            if (trace_raw is None or not isinstance(bundle, dict)
+                    or set(bundle) != {"bundle_bytes", "bundle_sha256", "manifest_sha256"}
+                    or type(bundle["bundle_bytes"]) is not int or bundle["bundle_bytes"] <= 0
+                    or any(not isinstance(bundle[k], str) or not re.fullmatch(r"[0-9a-f]{64}", bundle[k])
+                           for k in ("bundle_sha256", "manifest_sha256"))):
+                raise BridgeError("invalid_submission_metadata")
         trace_hash = None
         if trace_raw is not None:
             from .factory_trace_upload import validate_trace
@@ -746,6 +861,9 @@ class Outbox:
                     if validate_trace(trace_raw, raw) != trace_hash or metadata.get("trace_sha256") != trace_hash:
                         raise BridgeError("factory_trace_frozen_hash_mismatch")
                 if saved_receipt is None:
+                    if not report_uploader_from_reason(metadata.get("reason")):
+                        raise BridgeError("report_uploader_name_required", 422)
+                    require_final_factory_results(raw)
                     receipt = platform.upload_result(metadata, raw, key)
                     receipt = validate_receipt(metadata, raw, receipt)
                     safe = {name: receipt[name] for name in (
@@ -816,6 +934,7 @@ def parser():
     upload.add_argument("--completed", action="store_true")
     upload.add_argument("--submit", action="store_true")
     upload.add_argument("--reason", required=True)
+    upload.add_argument("--report-uploader", required=True, help=REPORT_UPLOADER_LABEL)
     retry = commands.add_parser("retry", help="重试已显式提交的冻结任务，不扫描新文件")
     retry.add_argument("--task-key", help="只重试指定任务；允许人工重试已隔离任务")
     commands.add_parser("status", help="只看本桥接任务状态，不登录、不读设备")
@@ -839,6 +958,7 @@ def run(args):
         upload = result_upload(
             args.file, source=source, robot_id=args.robot_id, kind=args.source_kind,
             verified=args.verified, completed=args.completed, submit=args.submit, reason=args.reason,
+            report_uploader=args.report_uploader,
         )
         from .factory_trace_upload import read_trace
 

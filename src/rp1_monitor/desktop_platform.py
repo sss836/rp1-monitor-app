@@ -46,7 +46,6 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -63,6 +62,8 @@ from . import __version__
 from .app_shell import APP_STYLE, AppMonitorWindow
 from .desktop import GridBackground
 from .display_presence import DisplayPublisher, observation
+from .factory_bridge import REPORT_UPLOADER_LABEL, UPLOADER_HINT, valid_report_uploader
+from .factory_result_summary import submission_verdict_blocker
 from .platform_settings import (
     DEFAULT_PLATFORM_URL,
     SITE_PLATFORM_CA,
@@ -475,7 +476,6 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
         self.workbench_presence = WorkbenchPresence(state)
         self.connection_settings = PlatformSettings(state)
-        self.factory_panel.plan_check = self._open_planned_sn
         if platform_service is None:
             platform_service = LazyPlatformService(
                 state, factory_directory=self.factory_panel.store.directory,
@@ -883,7 +883,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.factory_reason.setMaxLength(300)
         self.factory_reason.setMaximumWidth(760)
         third_layout.addWidget(field("提交说明", self.factory_reason))
-        third_layout.addWidget(text("提交人使用当前平台账号；CSV中的测试人员独立保留。此工厂汇总不赋予可靠性或MTBF统计资格。", "cardHint"))
+        self.factory_uploader = edit("报告上传人", "本人中文姓名")
+        self.factory_uploader.textChanged.connect(self._reset_factory_confirmation)
+        self.factory_uploader.textChanged.connect(lambda: self._update_platform_actions())
+        third_layout.addWidget(field(REPORT_UPLOADER_LABEL, self.factory_uploader))
+        third_layout.addWidget(text("平台同时记录提交账号。CSV 中的测试人员按原记录保留。", "cardHint"))
         third_layout.addStretch()
         flow.add_page(third)
         flow.hint.setText("选择文件只做预览，不会自动上传。")
@@ -1163,7 +1167,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_mode.setEnabled(idle)
         self.screen_button.setEnabled(idle and valid and bool(self._platform_url))
         self.workspace.setEnabled(idle and valid)
-        self.factory_submit_button.setEnabled(idle and valid and self.session.get("system") != "RD" and bool(self.session.get("can_submit_factory")))
+        self.factory_submit_button.setEnabled(idle and valid and self.session.get("system") != "RD"
+                                              and bool(self.session.get("can_submit_factory"))
+                                              and valid_report_uploader(self.factory_uploader.text()))
         self.factory_submit_button.setToolTip("工厂整机结果请登录量产测试系统上传" if self.session.get("system") == "RD" else "")
         self.research_submit_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
         self.records_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
@@ -1589,47 +1595,6 @@ class PlatformMonitorWindow(AppMonitorWindow):
         QDesktopServices.openUrl(QUrl(url))
         self.statusBar().showMessage("已请求浏览器打开所选平台。请在浏览器中独立登录。", 6000)
 
-    def _open_planned_sn(self, sn, model, opened):
-        store = self.factory_panel.store
-        if self.session.get("system") != "MFG" or not self._valid_session() or store.sn_domain(sn)["system"] == "RD":
-            opened()
-            if not self._valid_session():
-                self.factory_panel.notice.setText("计划未核对，上传前将重新核对。")
-            return
-
-        def checked(value):
-            row = value.get("plan")
-            if row is None:
-                opened()
-                self.factory_panel.notice.setText("计划未核对，上传前将重新核对。")
-                return
-            payload = {"sn": sn, "model": model, "plan": row}
-            if row["in_plan"]:
-                label = f"{sn} · {row['model']} · 工单 {row['work_order']['order_no']}。确认后打开。"
-                if QMessageBox.question(self, "核对量产计划", label) != QMessageBox.StandardButton.Yes:
-                    return
-            else:
-                for label, key in (("班组长姓名", "approved_by_name"), ("原因", "reason")):
-                    val, ok = QInputDialog.getText(self, "该 SN 不在量产计划中", label)
-                    if not ok or not val.strip():
-                        return
-                    payload[key] = val.strip()
-            self._deferred_platform_action = lambda: self.request("sn_plan_confirm", payload, lambda _: opened())
-
-        generation = self.session.get("generation")
-
-        def lookup():
-            from .factory_bridge import BridgeError
-
-            try:
-                return self.platform_service.operation("sn_plan", {"sn": sn, "model": model, "session_generation": generation})
-            except BridgeError as exc:
-                if exc.code not in {"network_error", "request_deadline_exceeded"}:
-                    raise
-                return {"plan": None}
-
-        self.request("sn_plan", {}, checked, local_operation=lookup)
-
     def _source_changed(self, *_args):
         self._source_epoch += 1
         self._reset_factory_confirmation()
@@ -1776,6 +1741,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._factory_current_project = None
         self._pending_factory_path = None
         self.factory_path.clear()
+        self.factory_uploader.clear()
         self.factory_file_label.setText("尚未选择结果文件")
         self.factory_hash_label.setText("尚无文件校验信息")
         self.factory_preview_note.setText("选择CSV后自动读取文件信息和逐项原始结论，不会自动上传。")
@@ -1933,6 +1899,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
             return
         if not self._factory_mapping_valid():
             return
+        uploader = self.factory_uploader.text().strip()
+        if not valid_report_uploader(uploader):
+            self.platform_notice.setText(UPLOADER_HINT)
+            return
+        if issue := submission_verdict_blocker(self._factory_preview.get("rows", ()), {}):
+            self.platform_notice.setText(issue + " 请到本机测试记录复核后再提交。")
+            return
         if not self.factory_verified.isChecked() or not self.factory_completed.isChecked():
             self.platform_notice.setText("须先核对工厂结果并明确确认本次测试已结束。")
             return
@@ -1940,6 +1913,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
             "path": self._factory_preview["path"], "source_id": self._factory_preview["source_id"],
             "robot_id": self.factory_robot.text().strip(), "source_kind": self.factory_kind.currentData(),
             "reason": self.factory_reason.text().strip(), "verified": True, "completed": True,
+            "report_uploader": uploader,
             "expected_sha256": self._factory_preview["sha256"],
         }
         if not all(payload[key] for key in ("path", "source_id", "robot_id", "source_kind", "reason")):
@@ -1952,7 +1926,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         task = value.get("task") or {}
         status = _APPROVAL.get(receipt.get("status"), _STATES.get(task.get("status"), task.get("status") or "待处理"))
         trace_notice = {"none": "未关联追溯清单", "pending": "追溯清单待补传，可在提交任务中重试", "sent": "追溯清单已关联"}.get(task.get("trace_status", "none"), "追溯状态待核对")
-        self.platform_notice.setText(f"工厂汇总：{status} · 记录 {receipt.get('id') or task.get('archive_id') or '尚未确认送达'}。{trace_notice}。提交人取平台会话；不赋予可靠性或MTBF统计资格。")
+        self.platform_notice.setText(f"工厂汇总：{status} · 记录 {receipt.get('id') or task.get('archive_id') or '尚未确认送达'}。{trace_notice}。")
         if value.get("evidence_status") == "evidence_uploading":
             self.platform_notice.setText(self.platform_notice.text() + " " + value["message"])
         if receipt:

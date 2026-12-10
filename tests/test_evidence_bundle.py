@@ -49,6 +49,26 @@ def test_reproducible_single_sample_and_hash_failures(tmp_path):
             build_bundle(store, sn, **kwargs, out_dir=tmp_path / "first")
 
 
+def test_shared_board_run_keeps_each_original_check(tmp_path):
+    shared = str(uuid4())
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        checks = {plugin: {"report_id": shared, "source_kind": "simulated", "robot_id": "SYN",
+                           "result": "skip", "created_at": "2026-11-30T00:00:00+00:00",
+                           "tui_version": "fixture", "message": plugin, "details": {}}
+                  for plugin in ("RP020", "RP021", "RP022")}
+        store.save_board_snapshot("SYN", "SYN", "simulated", checks)
+        bundle = build_bundle(store, "SYN", **exported(store, "SYN", tmp_path / "exports"),
+                              out_dir=tmp_path / "bundles")
+        with tarfile.open(bundle.path) as archive:
+            files = json.load(archive.extractfile("manifest.json"))["files"]
+            board = {f["path"]: f["sha256"] for f in files if f["kind"] == "board_report"}
+            assert len(board) == len(checks)
+            for plugin, payload, sha in store.db.execute("SELECT plugin_id,payload,sha256 FROM board_evidence"):
+                name = f"board/{plugin}/{shared}.json"
+                assert archive.extractfile(name).read() == payload.encode()
+                assert board[name] == sha
+
+
 def test_symlinked_motor_receipt_rejected(tmp_path):
     with closing(FactoryStore(tmp_path / "factory")) as store:
         src = tmp_path / f"motor-firmware-{uuid4()}.json"

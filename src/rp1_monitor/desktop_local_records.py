@@ -2,11 +2,12 @@
 
 import getpass
 import logging
+import sqlite3
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -20,6 +21,8 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -28,7 +31,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .factory_bridge import (
+    REPORT_UPLOADER_LABEL,
+    RUNNING_NOT_APPLICABLE_NOTE,
+    UPLOADER_HINT,
+    running_not_applicable,
+    unmeasured_motion_child,
+    valid_report_uploader,
+)
+from .factory_duration_policy import valid_standing_review
 from .factory_preview import preview_result_csv
+from .factory_result_summary import (
+    ReportReviewRequired,
+    UploadReviewConflict,
+    project_factory_reviews,
+    submission_verdict_blocker,
+)
+from .factory_test_catalog import MOTION_CASE_CODES
 from .local_records import LocalRecordIndex
 from .logging_setup import new_incident
 from .upload_ledger import UploadLedger
@@ -52,6 +71,13 @@ COLORS = {
     "approved": "#17753a",
     "changed": "#1953ad",
 }
+MOTION_LABELS = {"standing": "站立", "walking": "行走", "running": "跑步", "stunt": "UFO"}
+RUNNING_SCOPE_LABEL = RUNNING_NOT_APPLICABLE_NOTE.removeprefix("跑步").removesuffix("。")
+
+
+def _running_child(row):
+    return (row["case_code"] == "SYS-010" and row["level"] == "子项"
+            and row.get("original_check_id", row.get("source_id")) == "running")
 
 
 def table(headers):
@@ -75,21 +101,28 @@ def progress(record):
 
 
 class BatchVerification(QDialog):
-    def __init__(self, entries, parent=None):
+    def __init__(self, entries, parent=None, *, reviewer=""):
         super().__init__(parent)
         single = len(entries) == 1
         self.setWindowTitle("上传整机测试结果" if single else "逐项核实批量提交")
         layout = QVBoxLayout(self)
         self.entries = entries
+        self.review_controls = []
+        self.running_scope_controls = {}
+        self.partial_motion_rows = {}
+        self.standing_reasons = {}
+        self.unmeasured_motion = {
+            p["serial_number"]: child for _, p in entries if (child := unmeasured_motion_child(p.get("rows", ())))
+        }
         self.case_codes = []
         self.checks, self.robots, self.sources = [], [], []
         if single:
-            record, preview = entries[0]
-            layout.addWidget(QLabel(f"{record.sn} · {record.model} · {progress(record)}"))
+            _, preview = entries[0]
+            layout.addWidget(QLabel(f"随结果提交的整机 SN：{preview['serial_number']} · {preview['model']}"))
             form = QFormLayout()
             layout.addLayout(form)
             scope = QHBoxLayout()
-            scope.addWidget(QLabel("勾选要更新的项目。所选项目的全部子项（含未测试）随项目提交。"))
+            scope.addWidget(QLabel("勾选本次上传范围，待复核项须先确认结论。行走和跑步分别显示实测状态。"))
             scope.addStretch()
             for label, slot in (("全选", self.select_all), ("清空", self.clear_cases)):
                 button = QPushButton(label)
@@ -127,9 +160,9 @@ class BatchVerification(QDialog):
         else:
             self.list = table(
                 [
-                    "样品 SN",
+                    "随结果提交的整机 SN",
                     "机型",
-                    "进度",
+                    "复核前进度",
                     "不通过项目",
                     "冻结 SHA256",
                     "机器人",
@@ -140,11 +173,117 @@ class BatchVerification(QDialog):
             fill(
                 self.list,
                 [
-                    (r.sn, r.model, progress(r), "、".join(r.failures), p["sha256"])
+                    (p["serial_number"], p["model"], progress(r), "、".join(r.failures), p["sha256"])
                     for r, p in entries
                 ],
             )
             layout.addWidget(self.list)
+        self.motion_label = QLabel("本次上传的逐关节力矩证据")
+        self.motion_coverage = QPlainTextEdit()
+        self.motion_coverage.setAccessibleName(self.motion_label.text())
+        self.motion_coverage.setReadOnly(True)
+        self.motion_coverage.setMaximumHeight(150)
+        layout.addWidget(self.motion_label)
+        layout.addWidget(self.motion_coverage)
+        pending_rows = []
+        for _, p in entries:
+            for row in p.get("rows", ()):
+                partial_motion = (row["case_code"] == "SYS-010" and row["level"] == "项目"
+                                  and p["serial_number"] in self.unmeasured_motion)
+                if partial_motion:
+                    if row["verdict"] == "通过":
+                        pending_rows.append((p, row, True))
+                elif ((row["verdict"] == "待复核" and row["case_code"] != "SYS-013")
+                      or (row["verdict"] == "未测试" and _running_child(row))):
+                    pending_rows.append((p, row, False))
+        short_standing = {}
+        for p, row, _ in pending_rows:
+            if row["case_code"] == "SYS-009":
+                standing = p.get("standing_review_context", {})
+                if (standing.get("state") == "sealed" and standing.get("duration_seconds") is not None
+                        and not standing.get("duration_satisfied")):
+                    short_standing[p["serial_number"]] = standing["duration_seconds"]
+        if pending_rows:
+            layout.addWidget(QLabel("上传前人工复核 · 按实测结果选择结论，或确认跑步策略不适用。"))
+            headers = ["待复核项目", "提交结论", "实际结果与判据"]
+            if short_standing:
+                headers.append("站立复核理由")
+            checks = table(headers)
+            self.review_table = checks
+            checks.setWordWrap(False)
+            checks.setRowCount(len(pending_rows))
+            for i, (p, row, partial_motion) in enumerate(pending_rows):
+                sn, code = p["serial_number"], row["case_code"]
+                label = f"{code} · {row['test_name']}"
+                outcome = QComboBox()
+                outcome.setAccessibleName(f"{sn} {label} 复核结论")
+                outcome.setPlaceholderText("请选择结论")
+                running_scope = _running_child(row) and row["verdict"] == "未测试"
+                if partial_motion:
+                    outcome.addItem("仅提交已测子项，组合项待复核", "待复核")
+                    outcome.setToolTip("组合项原为「通过」。确认仅提交已测子项后，组合项保存为「待复核」，原结论留在复核历史中。")
+                    self.partial_motion_rows[sn] = (i, outcome)
+                elif running_scope:
+                    outcome.addItem("保留未测试")
+                    outcome.addItem(RUNNING_SCOPE_LABEL, "不适用")
+                    outcome.setToolTip("仅在本次确无跑步策略时选择不适用。系统保留人工登记理由。")
+                    self.running_scope_controls[sn] = outcome
+                else:
+                    outcome.addItem("通过", "通过")
+                    outcome.addItem("不通过", "不通过")
+                if code == "SYS-009":
+                    if sn in short_standing:
+                        hint = f"实际采集 {short_standing[sn]:.3f} 秒，未达 2 小时。人工判定需填写复核人及理由。"
+                        label += f" · {short_standing[sn]:.3f} 秒"
+                        reason = QLineEdit()
+                        reason.setAccessibleName(f"{sn} 站立复核理由")
+                        reason.setPlaceholderText("填写人工判定依据")
+                        reason.setMaxLength(1000)
+                        self.standing_reasons[sn] = reason
+                        checks.setCellWidget(i, 3, reason)
+                        reason.textChanged.connect(self.validate)
+                    elif not p.get("standing_review_context", {}).get("duration_satisfied"):
+                        hint = p.get("standing_review_hint", "通过须有已结束且时长可核对的站立记录。")
+                        outcome.model().item(0).setEnabled(False)
+                    else:
+                        hint = ""
+                    if hint:
+                        outcome.setToolTip(hint)
+                outcome.setCurrentIndex(0 if running_scope else -1)
+                actual = row["actual_result"]
+                excerpt = (actual[:240].rstrip() + "…") if len(actual) > 240 else actual
+                detail = QTableWidgetItem(" ".join(excerpt.splitlines()))
+                detail.setToolTip(f"{excerpt}\n\n判据：{row['criterion']}")
+                target = QTableWidgetItem(label if single else f"{sn} · {label}")
+                target.setToolTip(outcome.toolTip())
+                checks.setItem(i, 0, target)
+                checks.setCellWidget(i, 1, outcome)
+                checks.setItem(i, 2, detail)
+                self.review_controls.append((sn, row, outcome))
+                outcome.currentIndexChanged.connect(self.validate)
+            checks.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+            checks.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+            checks.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+            if short_standing:
+                checks.setColumnWidth(3, 255)
+            checks.resizeRowsToContents()
+            checks.setMinimumHeight(min(150, checks.horizontalHeader().height()
+                                        + sum(checks.rowHeight(i) for i in range(len(pending_rows))) + 4))
+            layout.addWidget(checks)
+            self.reviewer = QLineEdit(reviewer)
+            self.reviewer.setMaxLength(100)
+            self.reviewer.setAccessibleName("复核人")
+            self.reviewer.setPlaceholderText("本人中文姓名" if short_standing else "复核人")
+            line = QFormLayout()
+            line.addRow("复核人", self.reviewer)
+            layout.addLayout(line)
+            self.reviewer.textChanged.connect(self.validate)
+        self.review_status = QLabel()
+        self.review_status.setWordWrap(True)
+        layout.addWidget(self.review_status)
+        self.motion_scope_notice = QLabel()
+        self.motion_scope_notice.setWordWrap(True)
+        layout.addWidget(self.motion_scope_notice)
         for i, (r, p) in enumerate(entries):
             robot = QLineEdit(r.robot_id)
             robot.setReadOnly(bool(r.robot_id))
@@ -158,7 +297,7 @@ class BatchVerification(QDialog):
             )
             source.setCurrentIndex(source.findData(known))
             source.setEnabled(not known)
-            check = QCheckBox("已核实且测试已结束")
+            check = QCheckBox("已复核本次上传内容，确认测试已结束")
             self.checks.append(check)
             self.robots.append(robot)
             self.sources.append(source)
@@ -181,6 +320,14 @@ class BatchVerification(QDialog):
         else:
             self.reason.setPlaceholderText("统一提交说明（每个 SN 分别保存）")
         layout.addWidget(self.reason)
+        self.report_uploader = QLineEdit()
+        self.report_uploader.setAccessibleName("报告上传人")
+        self.report_uploader.setPlaceholderText("本人中文姓名")
+        self.report_uploader.setToolTip(UPLOADER_HINT)
+        uploader_form = QFormLayout()
+        uploader_form.addRow(REPORT_UPLOADER_LABEL, self.report_uploader)
+        layout.addLayout(uploader_form)
+        self.report_uploader.textChanged.connect(self.validate)
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
@@ -191,7 +338,7 @@ class BatchVerification(QDialog):
         layout.addWidget(self.buttons)
         if single:
             self.details.itemChanged.connect(self.validate)
-        self.resize(840 if single else 960, 580 if single else 420)
+        self.resize(940 if single else 1000, 760 if pending_rows else (580 if single else 420))
         self.validate()
 
     def select_all(self):
@@ -216,14 +363,138 @@ class BatchVerification(QDialog):
             if self.details.item(i, 0).checkState() == Qt.CheckState.Checked
         ]
 
+    def reviews_for(self, sn):
+        return {row["record_id"]: outcome.currentData() for serial, row, outcome in self.review_controls
+                if serial == sn and outcome.isEnabled() and outcome.currentData() is not None}
+
+    def standing_review_for(self, sn):
+        reason = self.standing_reasons.get(sn)
+        if reason is not None and any(
+            serial == sn and row["case_code"] == "SYS-009" and outcome.isEnabled() and outcome.currentIndex() >= 0
+            for serial, row, outcome in self.review_controls
+        ):
+            return {"reviewer": self.reviewer.text().strip(), "reason": reason.text().strip()}
+        return None
+
+    def _show_motion_coverage(self, selected, single, running_out_of_scope):
+        lines = []
+        for _, preview in self.entries:
+            scope = selected if single else {row["case_code"] for row in preview.get("rows", ())}
+            scoped_motion = [kind for kind in MOTION_LABELS if MOTION_CASE_CODES[kind] in scope
+                             and (kind != "stunt" or preview["model"] != "28轴")]
+            coverage = preview.get("motion_torque_coverage", {})
+            prefix = "" if single else f"{preview['serial_number']} · "
+            if scoped_motion and (notice := preview.get("motion_recovery_notice")):
+                lines.append(prefix + notice)
+            for kind in scoped_motion:
+                label = f"{prefix}{MOTION_CASE_CODES[kind]} {MOTION_LABELS[kind]}"
+                if kind == "running" and preview["serial_number"] in running_out_of_scope:
+                    lines.append(f"{label} · {RUNNING_SCOPE_LABEL}。")
+                    continue
+                segments = coverage.get(kind, ())
+                if not segments:
+                    lines.append(f"{label} · 无可用于本次上传的运动片段，力矩覆盖未知。")
+                    continue
+                for segment in segments:
+                    lines.append(f"{label} · 片段 {segment['segment_id']} · {segment['started_at']} 至 {segment['ended_at']}")
+                    if error := segment.get("error"):
+                        lines.append(f"  {error}")
+                        continue
+                    expected = segment["expected_axes"]
+                    missing, unknown = segment["missing_axes"], segment["unknown_axes"]
+                    lines.append(f"  有效力矩覆盖 {expected - len(missing) - len(unknown)}/{expected} 轴。")
+                    for title, axes in (("整段无有效值", missing), ("无力矩通道", unknown),
+                                        ("部分采样缺失", segment["partial_axes"])):
+                        if axes:
+                            lines.append(f"  {title} · " + "、".join(f"J{axis:02d}" for axis in axes))
+        value = "\n".join(lines)
+        if value != self.motion_coverage.toPlainText():
+            self.motion_coverage.setPlainText(value)
+        self.motion_label.setVisible(bool(value))
+        self.motion_coverage.setVisible(bool(value))
+
     def validate(self, *_):
         selected = self.selected_cases()
-        if len(self.entries) == 1:
+        single = len(self.entries) == 1
+        for sn, row, outcome in self.review_controls:
+            included = not single or row["case_code"] in selected
+            outcome.setEnabled(included)
+            if row["case_code"] == "SYS-009" and sn in self.standing_reasons:
+                self.standing_reasons[sn].setEnabled(included)
+            if not included:
+                with QSignalBlocker(outcome):
+                    outcome.setCurrentIndex(0 if outcome is self.running_scope_controls.get(sn) else -1)
+        for sn, (index, outcome) in self.partial_motion_rows.items():
+            running = self.running_scope_controls.get(sn)
+            out_of_scope = running is not None and running.currentData() == "不适用"
+            self.review_table.setRowHidden(index, out_of_scope)
+            if out_of_scope:
+                outcome.setEnabled(False)
+                with QSignalBlocker(outcome):
+                    outcome.setCurrentIndex(-1)
+        issues = []
+        omissions = []
+        running_out_of_scope = set()
+        for _, p in self.entries:
+            sn = p["serial_number"]
+            reviews = self.reviews_for(sn)
+            projected = project_factory_reviews(p.get("rows", ()), reviews)
+            running = next((r for r in projected if _running_child(r)), None)
+            motion_included = not single or "SYS-010" in selected
+            if motion_included and running and running_not_applicable(running):
+                running_out_of_scope.add(sn)
+            missing_motion = self.unmeasured_motion.get(sn) if motion_included and sn not in running_out_of_scope else None
+            prefix = "" if single else f"{sn} · "
+            if sn in running_out_of_scope:
+                omissions.append(f"{prefix}SYS-010 {RUNNING_NOT_APPLICABLE_NOTE}")
+            elif missing_motion:
+                omissions.append(f"{prefix}SYS-010 仅提交已测子项的人工结论，{MOTION_LABELS[missing_motion]}保留「未测试」。")
+            rows = [r for r in p.get("rows", ()) if not single or r["case_code"] in selected]
+            if issue := submission_verdict_blocker(rows, reviews):
+                issues.append(f"{p['serial_number']} · {issue}")
+            if single:
+                with QSignalBlocker(self.details):
+                    for row in projected:
+                        if row["level"] == "项目":
+                            index = self.case_codes.index(row["case_code"])
+                            item = self.details.item(index, 1)
+                            status = row["verdict"]
+                            if row["case_code"] == "SYS-010" and missing_motion and status == "待复核":
+                                status = "部分完成"
+                            item.setText(status)
+                            if row["case_code"] == "SYS-010":
+                                result = self.details.item(index, 2)
+                                if sn in running_out_of_scope:
+                                    walking = next((r for r in projected if r["level"] == "子项"
+                                                    and r["case_code"] == "SYS-010" and not _running_child(r)), None)
+                                    result.setText(f"行走 {walking['verdict'] if walking else '未知'} · 跑步{RUNNING_SCOPE_LABEL}")
+                                else:
+                                    result.setText(row["actual_result"])
+            if reviews and not self.reviewer.text().strip():
+                issues.append("请填写复核人。")
+            if standing := self.standing_review_for(p["serial_number"]):
+                if not valid_report_uploader(standing["reviewer"]):
+                    issues.append(f"{p['serial_number']} · 短时站立复核人须填写本人中文姓名。")
+                elif not valid_standing_review(standing["reviewer"], standing["reason"]):
+                    issues.append(f"{p['serial_number']} · 请填写实际采集不足 2 小时的人工复核理由。")
+        self._show_motion_coverage(selected, single, running_out_of_scope)
+        uploader = self.report_uploader.text().strip()
+        if not valid_report_uploader(uploader):
+            issues.append(UPLOADER_HINT)
+        elif len(f"报告上传人：{uploader}；{self.reason.text().strip()}") > 300:
+            issues.append("请缩短提交说明，上传人和说明合计最多 300 字。")
+        self.review_status.setText(issues[0] if issues else "")
+        self.review_status.setToolTip("\n".join(issues))
+        self.review_status.setVisible(bool(issues))
+        self.motion_scope_notice.setText("\n".join(omissions))
+        self.motion_scope_notice.setVisible(bool(omissions))
+        if single:
             self.selected_count.setText(
                 f"已选 {len(selected)} / {len(self.case_codes)} 项。最新报告保留其他项目上次上传的结果。"
             )
         self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
             bool(self.entries and self.reason.text().strip())
+            and not issues
             and (len(self.entries) != 1 or bool(selected))
             and all(
                 c.isChecked() and r.text().strip() and s.currentData()
@@ -242,8 +513,10 @@ class BatchVerification(QDialog):
                 source_kind=s.currentData(),
                 expected_sha256=p["sha256"],
                 reason=self.reason.text().strip(),
+                report_uploader=self.report_uploader.text().strip(),
                 verified=c.isChecked(),
                 completed=c.isChecked(),
+                freeze_local_evidence=True,
                 **(
                     {"selected_cases": self.selected_cases()}
                     if len(self.entries) == 1 and len(self.selected_cases()) < len(self.case_codes)
@@ -527,15 +800,62 @@ class LocalRecordsPage(QTabWidget):
         if not rows or not getattr(win, "session", {}).get("can_submit_factory"):
             self.status.setText("请选择记录并登录具备提交权限的平台账号")
             return
+        summary = self.panel.result_summary
+        if summary.busy and any(r.sn == summary.sn for r in rows):
+            self.status.setText("所选记录正在保存，请在保存完成后上传。")
+            return
+        pending = [f"{r.sn}（{n} 项）" for r in rows if (n := summary.pending_count(r.sn))]
+        if pending:
+            choice = QMessageBox(self)
+            choice.setWindowTitle("所选记录有未保存的复核")
+            choice.setText("以下整机有复核草稿：" + "、".join(pending) + "。上传将使用已保存的最终结论。")
+            back = choice.addButton("返回核对", QMessageBox.ButtonRole.RejectRole)
+            saved = choice.addButton("继续使用已保存版", QMessageBox.ButtonRole.AcceptRole)
+            choice.setDefaultButton(back)
+            choice.exec()
+            if choice.clickedButton() != saved:
+                self.status.setText("请到「测试结果与报告」保存本项复核或当前最终版，再上传。")
+                return
         generation = win.session.get("generation")
         dest = self.panel.result_summary.export_directory
+        _, connection = self.panel.robot_results._connection()
 
         def prepare():
+            from .factory_motion_report import motion_torque_coverage
+            from .factory_result_summary import standing_review_context
+            from .robot_result_sync import recover_motion_segments
+
+            store = self.panel.store
             entries, errors = [], []
             for r in rows:
                 try:
-                    path = self.panel.store.export_result_summary(r.sn, dest)
-                    preview = preview_result_csv(path)
+                    recovery_notice = ""
+                    if connection and store.sn_identity(r.sn) == {
+                        "robot_id": connection["robot_id"], "source_kind": "ros2",
+                    }:
+                        try:
+                            recover_motion_segments(store, r.sn, connection["relay_url"], connection["robot_id"])
+                        except (OSError, ValueError, sqlite3.Error):
+                            incident = new_incident()
+                            logging.getLogger("rp1.desktop").exception(
+                                "records.motion_recovery_incomplete", extra={"sn": r.sn, "incident": incident}
+                            )
+                            recovery_notice = f"未能取回全部运动片段，以下显示本机已归档的证据（诊断编号 {incident}）。"
+                    with store.lock:
+                        path = store.export_result_summary(r.sn, dest)
+                        preview = preview_result_csv(path)
+                        preview["motion_torque_coverage"] = motion_torque_coverage(store, r.sn)
+                    preview["motion_recovery_notice"] = recovery_notice
+                    if preview["serial_number"] != r.sn:
+                        raise ValueError("结果文件中的整机 SN 与所选记录不一致")
+                    if any(row["case_code"] == "SYS-009" and row["verdict"] == "待复核" for row in preview["rows"]):
+                        try:
+                            preview["standing_review_context"] = standing_review_context(store, r.sn)
+                        except (OSError, ValueError, KeyError, sqlite3.Error):
+                            incident = new_incident()
+                            logging.getLogger("rp1.desktop").exception("records.standing_duration_unavailable",
+                                extra={"sn": r.sn, "incident": incident})
+                            preview["standing_review_hint"] = f"站立时长未能读取，请核对原始记录（诊断编号 {incident}）。"
                     projects = [row for row in preview["rows"] if row["level"] == "项目"]
                     counts = dict(Counter(row["verdict"] for row in projects))
                     frozen = replace(
@@ -560,16 +880,31 @@ class LocalRecordsPage(QTabWidget):
             if not entries:
                 self.status.setText("\n".join(errors))
                 return
-            dialog = BatchVerification(entries, self)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
-                self.status.setText("\n".join(errors) or "已取消")
-                return
-            payloads = dialog.payloads()
+            user = win.session.get("user") or {}
+            dialog = BatchVerification(entries, self, reviewer=user.get("display_name") or user.get("name") or user.get("username") or "")
+            try:
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    self.status.setText("\n".join(errors) or "已取消")
+                    return
+                payloads = dialog.payloads()
+                reviews = {r.sn: selected for r, _ in entries if (selected := dialog.reviews_for(r.sn))}
+                reviewer = dialog.reviewer.text().strip() if reviews else ""
+                standing_reviews = {sn: review for sn in reviews if (review := dialog.standing_review_for(sn))}
+            finally:
+                dialog.deleteLater()
 
             def send():
                 messages = list(errors)
-                for (r, _), payload in zip(entries, payloads):
+                failed = bool(errors)
+                for (r, original), payload in zip(entries, payloads):
+                    reviewed_path = None
                     try:
+                        if r.sn in reviews:
+                            reviewed_path = self.panel.store.export_result_summary(r.sn, dest,
+                                reviews=reviews[r.sn], reviewer=reviewer, expected_sha256=original["sha256"],
+                                **({"standing_review": standing_reviews[r.sn]} if r.sn in standing_reviews else {}))
+                            updated = preview_result_csv(reviewed_path)
+                            payload = dict(payload, path=updated["path"], expected_sha256=updated["sha256"])
                         result = win.platform_service.operation(
                             "factory_submit", dict(payload, session_generation=generation)
                         )
@@ -587,12 +922,25 @@ class LocalRecordsPage(QTabWidget):
                         logging.getLogger("rp1.platform").exception(
                             "records.batch_submit_failed", extra={"sn": r.sn, "incident": incident}
                         )
-                        detail = getattr(exc, "message", f"提交失败（诊断编号 {incident}）")
+                        failed = True
+                        if isinstance(exc, (ReportReviewRequired, UploadReviewConflict)):
+                            detail = f"{exc}（诊断编号 {incident}）"
+                        else:
+                            detail = getattr(exc, "message", f"提交失败（诊断编号 {incident}）")
+                        if reviewed_path:
+                            detail = "本机复核已保存。" + detail
                         messages.append(f"{r.sn}：{detail}")
-                return {"summary": "\n".join(messages)}
+                return {"summary": "\n".join(messages), "failed": failed}
 
             def finished(value):
                 self.status.setText(value["summary"])
+                if self.panel.sn in reviews:
+                    self.panel.refresh_local()
+                if value["failed"]:
+                    notice = QMessageBox(QMessageBox.Icon.Warning, "上传结果需要处理", value["summary"],
+                                         QMessageBox.StandardButton.Ok, self)
+                    notice.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+                    notice.open()
                 QTimer.singleShot(0, self.refresh_local)
 
             started = win.request(
@@ -604,6 +952,7 @@ class LocalRecordsPage(QTabWidget):
             if started is False:
                 self.status.setText("平台正忙，待当前任务结束后再上传。")
 
+        self.status.setText("正在核对运动片段并准备上传复核…")
         self.panel._job(prepare, confirm)
 
     def load_research(self):

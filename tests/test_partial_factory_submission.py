@@ -46,7 +46,7 @@ def test_partial_csv_trace_evidence_retry_after_retest(tmp_path):
             motor = tmp_path / f"motor-firmware-{uuid4()}.json"
             motor.write_text(json.dumps({"sn": SN, "request": {"operation": "check"}, "result": {}}))
             store.add_attachment(SN, 1, motor)
-            params = submit_input(store, tmp_path)
+            params = submit_input(store, tmp_path, final_cases={"SYS-001", "SYS-010"})
             path = Path(params["path"])
             original = path.read_bytes()
             original_sha = hashlib.sha256(original).hexdigest()
@@ -60,6 +60,10 @@ def test_partial_csv_trace_evidence_retry_after_retest(tmp_path):
             for invalid in ([], ["SYS-001", "SYS-001"], ["SYS-900"], ["SYS-010/walking"]):
                 with pytest.raises(BridgeError, match="invalid_selected_cases"):
                     svc.operation("factory_submit", {**params, "selected_cases": invalid})
+            for scope in ({}, {"selected_cases": ["SYS-009"]}):
+                with pytest.raises(BridgeError, match="factory_final_verdict_required"):
+                    svc.operation("factory_submit", {**{k: v for k, v in params.items() if k != "selected_cases"}, **scope})
+            assert not app.state.archives and not svc.operation("tasks")["items"]
             assert not app.state.archives
             app.state.failures[ARCHIVES + "/partial"] = (503, "network_error")
             with pytest.raises(BridgeError, match="network_error"):
@@ -109,6 +113,7 @@ def test_partial_csv_trace_evidence_retry_after_retest(tmp_path):
             if which("pdftotext"):
                 report = subprocess.run(["pdftotext", "-", "-"], input=pdf, capture_output=True, check=True).stdout
                 assert b"SYS-001" in report and b"SYS-008" not in report and b"SYS-002" not in report
+                assert "李明" in report.decode()
         finally:
             svc.close()
 
@@ -133,14 +138,14 @@ def test_explicit_resubmission_of_a_superseded_pending_envelope(tmp_path):
     from rp1_monitor.factory_bridge import Outbox, result_upload
 
     meta, raw = result_upload(csv_file(tmp_path), source="PC-01", kind="real", robot_id="test",
-                              verified=True, completed=True, submit=True, reason="fixture")
+                              verified=True, completed=True, submit=True, reason="fixture", report_uploader="李明")
     site = "http://127.0.0.1:19999"
     user = {"id": str(uuid4())}
     ledger = UploadLedger(tmp_path)
     with closing(Outbox(tmp_path / "private/outbox.sqlite")) as box:
         original = box.enqueue(site, user["id"], meta, raw)
         ledger.enqueue(SN, "MFG", site, user, meta, original)
-        newer = {**meta, "reason": "newer"}
+        newer = {**meta, "reason": meta["reason"] + "newer"}
         other = box.enqueue(site, user["id"], newer, raw)
         ledger.enqueue(SN, "MFG", site, user, newer, other)
         ledger.mark_superseded_outbox(box, SN)

@@ -13,7 +13,7 @@ from uuid import uuid4
 import httpx
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -146,6 +147,16 @@ def _table(headers):
     widget.horizontalHeader().setStretchLastSection(True)
     widget.setMinimumHeight(165)
     return widget
+
+
+class _CompletionDelegate(QStyledItemDelegate):
+    def editorEvent(self, event, model, option, index):
+        if (event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton
+                and index.flags() & Qt.ItemFlag.ItemIsUserCheckable and index.flags() & Qt.ItemFlag.ItemIsEnabled):
+            role = Qt.ItemDataRole.CheckStateRole
+            checked = Qt.CheckState(index.data(role)) == Qt.CheckState.Checked
+            return model.setData(index, Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked, role)
+        return super().editorEvent(event, model, option, index)
 
 
 class UnavailableFactoryPanel(QScrollArea):
@@ -470,13 +481,18 @@ class FactoryPanel(QScrollArea):
         self.result_summary.busy_changed.connect(self._summary_busy_changed)
         self.result_summary.exported.connect(lambda path: self.notice.setText(f"当前最终版CSV已导出：{path}"))
         body.addWidget(self.result_summary)
+        body.addWidget(_text("以下五项登记测试阶段是否完成。上传使用上方各 SYS 项目及子项已保存的最终结论。"))
         self.result_table = _table(["测试项", "已完成", "人工结论", "证据 / 备注"])
+        self.result_table.setItemDelegateForColumn(1, _CompletionDelegate(self.result_table))
         self.result_table.setMinimumHeight(210)
         for column, width in ((0, 230), (1, 110), (2, 190)):
             self.result_table.setColumnWidth(column, width)
         self.result_table.itemChanged.connect(self.completion_changed)
         self.result_table.cellClicked.connect(lambda row, column: self.item.setCurrentIndex(row) if column != 1 else None)
         body.addWidget(self.result_table)
+        self.completion_notice = _text("")
+        self.completion_notice.hide()
+        body.addWidget(self.completion_notice)
         pairing_results = QGroupBox(f"{ESTOP_PAIRING_CASE_CODE} · 远程急停开关对频测试")
         pairing_results_layout = QVBoxLayout(pairing_results)
         self.estop_pairing_history = _table(["确认时间", "是否通过（人工）"])
@@ -778,11 +794,7 @@ class FactoryPanel(QScrollArea):
         known = any(row["sn"] == sn for row in self.store.roster())
         if known:
             model = self.store.model_dof(sn)
-        plan_check = getattr(self, "plan_check", None)
-        if plan_check:
-            plan_check(sn, f"{model}轴", lambda: self._open_checked_sn(sn, model))
-        else:
-            self._open_checked_sn(sn, model)
+        self._open_checked_sn(sn, model)
 
     def _open_checked_sn(self, sn, model):
         remote = getattr(self, "robot_results", None)
@@ -807,6 +819,7 @@ class FactoryPanel(QScrollArea):
             self.notice.setText("正在保存或导出当前结果，请完成后再切换SN。")
             return
         if self.sn != sn:
+            self.completion_notice.hide()
             self.plot.clear()
             self.metric_selector.clear()
             self.key_data_table.hide()
@@ -885,6 +898,8 @@ class FactoryPanel(QScrollArea):
             check = self.result_table.item(index, 1)
             check.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
             check.setCheckState(Qt.CheckState.Checked if row["completed"] else Qt.CheckState.Unchecked)
+            if row["item"] == 4:
+                check.setToolTip("人工确认测试完毕。站立时长证据单独核对，急停与热换电须有明确测试结论。")
             if row["status"] == "not_applicable":
                 check.setText("不适用")
                 check.setFlags(Qt.ItemFlag.ItemIsSelectable)
@@ -902,8 +917,7 @@ class FactoryPanel(QScrollArea):
             if assessment:
                 total = board.get("display_counts") or assessment["counts"]
                 summary = f"板卡已有结果 {board['executed']}/{board['total']}：通过 {total['通过']}，不通过 {total['不通过']}，未完成 {total['未完成']}，未检查 {total['未检查']}"
-            self.board_evidence_note.setText(f"{summary} · {board['robot_id']} · {source}。逐项快照已在电脑保存；灯板实际亮灯、电机参数仍按原流程确认。")
-            self.result_table.item(0, 3).setText(summary + "；" + (self.result_rows[0]["latest"] or {}).get("notes", ""))
+            self.board_evidence_note.setText(f"板端快照 · {summary} · {board['robot_id']} · {source}。")
             self.board_table.setRowCount(len(board["checks"]))
             for index, check in enumerate(board["checks"]):
                 latest = check.get("latest") or {}
@@ -974,7 +988,15 @@ class FactoryPanel(QScrollArea):
             self.result_summary.set_sn(self.sn)
         else:
             self.result_summary.refresh()
-        self.workbench.refresh_status(self.result_summary._rows)
+        self.refresh_case_status()
+
+    def refresh_case_status(self):
+        rows = self.result_summary._rows
+        self.workbench.refresh_status(rows)
+        if self.result_table.rowCount() and self.result_rows and self.result_summary.sn == self.sn:
+            board = next((r for r in rows if r["row_key"] == "SYS-001"), {})
+            notes = (self.result_rows[0]["latest"] or {}).get("notes", "")
+            self.result_table.item(0, 3).setText("\n".join(filter(None, (board.get("child_summary"), notes))))
 
     def _summary_busy_changed(self, busy):
         enabled = not busy and not self.busy and not self.closing
@@ -986,7 +1008,7 @@ class FactoryPanel(QScrollArea):
         self.workbench.set_busy(not enabled)
         if not busy:
             self.update_model_controls()
-            self.workbench.refresh_status(self.result_summary._rows)
+            self.refresh_case_status()
             QTimer.singleShot(0, self._drain_board_sync)
 
     def import_calibration_check(self):
@@ -1007,6 +1029,7 @@ class FactoryPanel(QScrollArea):
             latest = row["latest"] or {}
             self._fill(self.functional_result_table, index, [f"{FUNCTION_CASE_CODES[row['kind']]} · {row['name']}", labels[row["status"]],
                 latest.get("observed_at", "尚未记录"),
+                latest["notes"] if latest.get("conclusion_source") == "robot_summary" else
                 f"{len(latest.get('segment_ids', []))}段 / {len(latest.get('soc_observation_ids', []))}张SOC截图；{latest.get('notes', '')}"])
         observations = self.store.soc_observations(self.sn) if self.sn else []
         self.soc_table.setRowCount(len(observations))
@@ -1030,7 +1053,7 @@ class FactoryPanel(QScrollArea):
                 change, f"{entry['robot_id']} / {source}", entry["continuity"]])
             self.soc_table.item(index, 0).setData(Qt.ItemDataRole.UserRole, entry)
         current = self.result_table.item(3, 3)
-        current.setText(summary + "；" + current.text())
+        current.setText(summary + "；" + (self.result_rows[3]["latest"] or {}).get("completion_note", "") + current.text())
 
     def show_test_catalog(self):
         dialog = QDialog(self)
@@ -1449,12 +1472,17 @@ class FactoryPanel(QScrollArea):
             self.refresh_local()
             if self.sn == sn and self.item.currentData() == item:
                 self.completed.setChecked(completed)
-            self.notice.setText(f"{sn} 第{item}项已保存为{'已完成' if completed else '未完成'}；实际检查结论保持，缺失项仍可继续。")
-        def operation():
-            if completed and item >= 4 and not self.store.item_duration_satisfied(sn, item):
-                raise ValueError("本项记录尚未全部超过2小时，不能标记完成；短记录和历史结论仍保留")
-            return self.store.set_completed(sn, item, completed)
-        self._job(operation, saved, lambda _: self.refresh_local())
+            message = f"{sn} 第{item}项完成标记已保存：{'已完成' if completed else '未完成'}。"
+            self.notice.setText(message)
+            self.completion_notice.setText(message)
+            self.completion_notice.show()
+
+        def failed(exc):
+            self.refresh_local()
+            self.completion_notice.setText(str(exc))
+            self.completion_notice.show()
+
+        self._job(lambda: self.store.set_completed(sn, item, completed), saved, failed)
 
     def save_board_profile(self, values):
         if self.busy or self.closing:
@@ -2107,7 +2135,7 @@ class FactoryPanel(QScrollArea):
             self.refresh_local()
             self.show_item_result(item)
             self.notice.setText(f"{sn} · 已将{value['segment_count']}段测试数据保存到第{item}项结果，关键统计和时长已附上。" +
-                                (("站立时长要求已满足；请填写实际结论。" if item == 4 else "特技无两小时时长要求；请填写实际结论。") if value["duration_satisfied"] else "站立记录不足2小时或未完成，保持未完成。") +
+                                (("站立时长要求已满足；请填写实际结论。" if item == 4 else "特技无两小时时长要求；请填写实际结论。") if value["duration_satisfied"] else "站立时长证据不足，待复核。") +
                                 "保存数据不等于测试通过。")
         self._job(lambda: self.store.save_motion_evidence(sn, item), complete,
                   progress=f"正在保存到{sn}的第{item}项结果，请稍候…")
@@ -2316,14 +2344,13 @@ class FactoryPanel(QScrollArea):
         attachments = list(dict.fromkeys([*previous.get("attachment_ids", []), *self.attachments]))
         status, notes, completed = self.status.currentData(), self.notes.toPlainText(), self.completed.isChecked()
         def operation():
-            enough_time = item < 4 or self.store.item_duration_satisfied(sn, item)
             return self.store.save_result(sn, item, status, notes, segment_ids, attachments,
-                                          completed=completed and enough_time)
+                                          completed=completed)
         def complete(saved):
             self.attachments = []
             self.refresh_local()
             self.notice.setText("人工结果已追加保存，历史结果保留。" +
-                                ("站立时长不足、状态未完成或功能子项未测，未标记完成。" if completed and not saved["completed"] else "缺失和未验证项在报告中保留。"))
+                                ("功能子项缺少明确结论，未标记完成。" if completed and not saved["completed"] else "缺失和未验证项在报告中保留。"))
         self._job(operation, complete)
 
     def export_reports(self):

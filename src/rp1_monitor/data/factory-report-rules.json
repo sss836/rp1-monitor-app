@@ -132,7 +132,7 @@
       "ended_at": "",
       "operator": "",
       "actual_result": "",
-      "criterion": "镜像身份字段与本批次允许基准一致；具体基准待补充并保留实际值、期望值和差异。",
+      "criterion": "按本次主控测试标准核对镜像发行版本，记录镜像身份原始字段。",
       "criterion_source": "src/rp1_monitor/board_check_view.py；原TUI报告对应版本",
       "verdict": "未测试",
       "evidence": "",

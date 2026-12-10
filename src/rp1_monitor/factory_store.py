@@ -698,12 +698,14 @@ class FactoryStore:
 
         return report_settings(self)
 
-    def export_result_summary(self, sn, output_dir):
+    def export_result_summary(self, sn, output_dir, *, reviews=None, reviewer="", expected_sha256=None,
+                              standing_review=None):
         if self.free_test:
             raise ValueError("自由测试只保存本地临时结果")
         from .factory_result_summary import export_result_summary
 
-        return export_result_summary(self, sn, output_dir)
+        return export_result_summary(self, sn, output_dir, reviews=reviews, reviewer=reviewer,
+                                     expected_sha256=expected_sha256, standing_review=standing_review)
 
     def export_test_report(self, sn, output_dir, *, file_format="html"):
         from .factory_test_report import export_test_report
@@ -782,14 +784,16 @@ class FactoryStore:
     def item_duration_satisfied(self, sn, item):
         if item != 4:
             return True
+        latest = self.latest_standing_segment(sn)
+        return bool(latest and latest["state"] == "sealed"
+                    and self.segment_summary(latest["segment_id"])["duration_satisfied"])
+
+    def latest_standing_segment(self, sn):
         standing = [row for row in self.list_segments(sn) if row["test_type"] == "standing"]
-        if not standing:
-            return False
         # A completed retest can supersede a short earlier attempt without deleting it.
-        latest = max(standing, key=lambda row: (
+        return max(standing, key=lambda row: (
             datetime.fromisoformat(row["started_at"].replace("Z", "+00:00")), row["segment_id"]
-        ))
-        return latest["state"] == "sealed" and self.segment_summary(latest["segment_id"])["duration_satisfied"]
+        ), default=None)
 
     def save_motion_evidence(self, sn, item):
         sn, item = _sn(sn), _item(item)
@@ -825,10 +829,15 @@ class FactoryStore:
             ids = [row["segment_id"] for row in rows]
             enough = self.item_duration_satisfied(sn, item)
             if attachment["attachment_id"] not in previous.get("attachment_ids", []) or previous.get("segment_ids") != ids:
-                self.save_result(sn, item, "incomplete", f"已归档{len(ids)}段关键数据；" +
-                                 (("站立时长要求已满足，待填写实际结论。" if item == 4 else "特技无两小时时长要求，待填写实际结论。")
-                                  if enough else "站立记录不足2小时或未完成，未标记完成。"), ids,
-                                 [*previous.get("attachment_ids", []), attachment["attachment_id"]], completed=False)
+                confirmed = bool(item == 4 and previous.get("completion_note")
+                                 and self.results(sn)[3]["completed"]
+                                 and all(datetime.fromisoformat(row["started_at"]) <= datetime.fromisoformat(previous["created_at"])
+                                         for row in rows))
+                note = previous["notes"] if confirmed else f"已归档{len(ids)}段关键数据；" + (
+                    "特技无两小时时长要求，待填写实际结论。" if item == 5 else
+                    "站立时长要求已满足，待填写实际结论。" if enough else "站立时长证据不足，待复核。")
+                self.save_result(sn, item, previous["status"] if confirmed else "incomplete", note, ids,
+                                 [*previous.get("attachment_ids", []), attachment["attachment_id"]], completed=confirmed)
             return dict(segment_count=len(ids), duration_satisfied=enough)
 
     def _remember_manual_origin(self, sn):
@@ -1237,7 +1246,7 @@ class FactoryStore:
                 if row is None or row["sn"] != sn or row["item"] != item:
                     raise ValueError("引用附件的SN或测试项不一致")
             if item == 4:
-                checks = list(self.functional_checks(sn).values()) + self._dexhand_checks(self.dexhand_history(sn))
+                checks = list(self.functional_checks(sn, include_robot=True).values()) + self._dexhand_checks(self.dexhand_history(sn))
                 if status == "pass" and not all(check["status"] == "pass" for check in checks):
                     raise ValueError("第4项通过须先确认远程急停和热换电，并使已开始的灵巧手测试双手均通过")
                 if not all(check["status"] in {"pass", "fail"} for check in checks):
@@ -1245,6 +1254,10 @@ class FactoryStore:
                         raise ValueError("第4项完成须有远程急停和热换电的明确人工结论，以及已开始的灵巧手测试双手的明确结果")
                     completed = False
             payload = dict(result_id=str(uuid4()), sn=sn, item=item, status=status, notes=notes, segment_ids=segment_ids, attachment_ids=attachment_ids, created_at=_now(), conclusion_source="human", completed=completed)
+            if item == 4 and completed and explicit_completed:
+                payload["completion_note"] = "第4项已由人员确认测试完毕。"
+                if not self.item_duration_satisfied(sn, item):
+                    payload["completion_note"] += "确认时本机站立记录未能证明达到7200秒，时长证据待复核。"
             with self.db:
                 self._remember_manual_origin(sn)
                 self.db.execute("INSERT INTO results VALUES(?,?,?,?,?)", (payload["result_id"], sn, item, payload["created_at"], _json(payload)))
@@ -1256,6 +1269,10 @@ class FactoryStore:
             raise ValueError("完成标记必须为布尔值")
         with self.lock:
             current = self.results(sn)[item - 1]
+            if completed and item == 4:
+                missing = current["completion_blockers"]
+                if missing:
+                    raise ValueError("第4项尚不能标记完成。请补存实际测试结论：" + "、".join(missing))
             previous = current["latest"] or {}
             return self.save_result(sn, item, current["status"], previous.get("notes", ""), previous.get("segment_ids", []), previous.get("attachment_ids", []), completed=completed)
 
@@ -1470,17 +1487,49 @@ class FactoryStore:
                                 (sn, kind, payload["observed_at"], _json(payload)))
             return payload
 
-    def functional_checks(self, sn):
+    def functional_checks(self, sn, *, include_robot=False):
         sn = _sn(sn)
         with self.lock:
             rows = self.db.execute("SELECT kind,payload FROM functional_checks WHERE sn=? ORDER BY sequence", (sn,)).fetchall()
             answer = {}
             for kind, name in FUNCTIONAL_CHECK_NAMES.items():
                 history = [json.loads(row["payload"]) for row in rows if row["kind"] == kind]
+                if include_robot:
+                    remote = self._mirrored_functional_check(sn, kind)
+                    if remote and (not history or datetime.fromisoformat(remote["observed_at"]) > datetime.fromisoformat(history[-1]["observed_at"])):
+                        history.append(remote)
                 latest = history[-1] if history else None
                 answer[kind] = dict(kind=kind, name=name, history=history, latest=latest,
                                     status=latest["status"] if latest else "incomplete")
             return answer
+
+    def _mirrored_functional_check(self, sn, kind):
+        code = FUNCTION_CASE_CODES[kind]
+        record = self.db.execute("SELECT payload FROM robot_result_cache WHERE sn=? AND row_key=?", (sn, code)).fetchone()
+        if not record:
+            return None
+        entry = json.loads(record["payload"])
+        row = entry["row"]
+        identity = self.sn_identity(sn)
+        if (not identity or identity["source_kind"] != "ros2" or row.get("robot_id") != identity["robot_id"]
+                or row.get("sample_id") != sn or row.get("source_kind") != "human" or row.get("source_id") != kind
+                or row.get("model_dof") != self.model_dof(sn) or row.get("case_code") != code):
+            return None
+        # Older mirrored rows carry the original observation time in their human conclusion.
+        # A report verdict by itself cannot establish that the functional test was performed.
+        header = row.get("actual_result", "").split("\n", 1)[0]
+        outcome, marker, stamp = header.partition("；确认时间：")
+        status = {"人工结论：通过": "pass", "人工结论：不通过": "fail", "人工结论：待复核": "incomplete"}.get(outcome)
+        if not marker or not status:
+            return None
+        stamp = stamp.removesuffix("。")
+        try:
+            _timestamp(stamp)
+        except ValueError:
+            return None
+        return dict(kind=kind, sn=sn, status=status, observed_at=stamp, check_id=entry["record_id"],
+                    segment_ids=[], soc_observation_ids=[], conclusion_source="robot_summary",
+                    notes=f"机器人 {row['robot_id']} 同步的人工结论（摘要 {entry['record_id']}）\n" + row["actual_result"])
 
     def results(self, sn):
         sn = _sn(sn)
@@ -1499,7 +1548,7 @@ class FactoryStore:
                     answer[-1]["estop_pairing"] = self.estop_pairing(sn)
                 if item == 4:
                     answer[-1]["dexhand"] = self.dexhand_history(sn)
-                    checks = self.functional_checks(sn)
+                    checks = self.functional_checks(sn, include_robot=True)
                     outcomes = list(checks.values()) + self._dexhand_checks(answer[-1]["dexhand"])
                     ready = all(check["status"] == "pass" for check in outcomes)
                     performed = all(check["status"] in {"pass", "fail"} for check in outcomes)

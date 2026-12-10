@@ -27,7 +27,9 @@ class BoardProfileDialog(QDialog):
         note.setWordWrap(True)
         layout.addWidget(note)
         form = QFormLayout()
-        form.addRow("RP002 镜像基准", QLabel(self.profile.image_identity["REVISION"]))
+        self.image_versions = QLineEdit("、".join(self.profile.image_versions))
+        self.image_versions.setPlaceholderText("例如 2.0.3, 2.0.4, 2.0.5")
+        form.addRow("RP002 允许的镜像版本（多个用逗号分隔）", self.image_versions)
         self.ethernet = QLineEdit("、".join(self.profile.ethernet_interfaces))
         form.addRow("必需网口（多个用逗号分隔）", self.ethernet)
         self.serial = QLineEdit("、".join(self.profile.serial_ports))
@@ -68,6 +70,7 @@ class BoardProfileDialog(QDialog):
     def values(self):
         values = self.profile.model_dump(mode="json")
         values.update(ethernet_interfaces=self._names(self.ethernet.text()), serial_ports=self._names(self.serial.text()),
+                      image_versions=self._names(self.image_versions.text()),
                       follow_bms_serial=self.follow_bms.isChecked(), bms_firmware_versions=self._names(self.bms_versions.text()),
                       motor_firmware_versions=self._names(self.motor_versions.text()),
                       imu_firmware_versions=self._names(self.imu_versions.text()), usb_devices=[])

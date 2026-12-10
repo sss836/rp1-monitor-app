@@ -143,7 +143,7 @@ def test_changed_after_preview_is_rejected_before_task_or_http(tmp_path):
     write_csv(path, [values(verdict="不通过")])
     with pytest.raises(NativePlatformError, match="factory_csv_changed_since_preview"):
         service.operation("factory_submit", {"path": str(path), "source_id": preview["source_id"], "robot_id": "robot-1",
-                                              "source_kind": "real", "reason": "人工核实", "verified": True, "completed": True,
+                                              "source_kind": "real", "reason": "人工核实", "report_uploader": "李明", "verified": True, "completed": True,
                                               "expected_sha256": preview["sha256"]})
     assert not (service.state_dir / "factory").exists()
     assert service.operation("tasks")["items"] == []

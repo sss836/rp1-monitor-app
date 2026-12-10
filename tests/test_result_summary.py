@@ -229,3 +229,29 @@ def test_rule_digest_tracks_cached_rules_not_replaced_file(tmp_path, monkeypatch
         assert audit["rules_sha256"] != hashlib.sha256(replacement).hexdigest()
     finally:
         summary._rules.cache_clear()
+def test_current_parent_summary_uses_final_child_rows_and_keeps_source(tmp_path):
+    from rp1_monitor.factory_preview import preview_result_csv
+    from rp1_monitor.factory_trace_upload import read_trace
+
+    sn = "SYNTHETIC-SUMMARY-SYNC"
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        store.save_board_snapshot(sn, "sim-sync", "simulated", {})
+        raw = store.report_rows(sn)
+        edits = []
+        original = "旧父项记录：通过2项，未测试15项。"
+        for row in raw:
+            if row["case_code"] != "SYS-001":
+                continue
+            fields = ({"verdict": "待复核", "actual_result": original} if row["level"] == "项目"
+                      else {"verdict": "待复核" if row["source_id"] == "RP022" else "通过"})
+            edits.append(dict(row_key=row["row_key"], source_token=row["source_token"], fields=fields))
+        store.save_report_edits(sn, edits, station_id="PC-DEMO")
+        parent = next(r for r in store.report_rows(sn) if r["row_key"] == "SYS-001")
+        assert parent["actual_result"] == original and parent["verdict"] == "待复核"
+        assert parent["child_summary"] == "当前子项明细：通过 16 项、待复核 1 项。"
+        csv_path = Path(store.export_result_summary(sn, tmp_path / "reports"))
+        row = next(r for r in preview_result_csv(csv_path)["rows"] if r["record_id"] == parent["record_id"])
+        assert row["actual_result"] == parent["child_summary"] + "\n父项记录：" + original
+        assert read_trace(csv_path, csv_path.read_bytes())
+        html = Path(store.export_test_report(sn, tmp_path / "reports")).read_text()
+        assert parent["child_summary"] in html and original in html

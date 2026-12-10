@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from .dexhand_test import RULE as DEXHAND_RULE
+from .factory_result_summary import current_measurement
 from .factory_test_catalog import CATEGORY_NAMES, MOTION_CASE_CODES, test_catalog
 
 
@@ -338,7 +339,7 @@ class FactoryWorkbench(QWidget):
         body.addWidget(feedback)
         self.feedback_labels[code] = feedback
         results = QHBoxLayout()
-        self._button(results, "查看结果 / 添加附件", lambda _checked=False, value=code: host.show_case_result(value))
+        self._button(results, "查看结果 / 逐项复核", lambda _checked=False, value=code: host.show_case_result(value))
         if code == "SYS-001":
             host.tool_buttons["hardware_notes"] = self._button(results, "查看灯板 / 电机参数说明",
                 lambda: host.tool_requested.emit("hardware_notes", 1))
@@ -464,14 +465,15 @@ class FactoryWorkbench(QWidget):
             color = colors.get(verdict, "#7b899e")
             item.setText(1, text)
             item.setForeground(1, QColor(color))
-            item.setToolTip(0, f"{self.catalog[code]['name']}\n{row.get('actual_result') or '尚未保存结果'}")
+            actual = current_measurement(row) if row else ""
+            item.setToolTip(0, f"{self.catalog[code]['name']}\n{actual or '尚未保存结果'}")
             self.status_labels[code].setText(text)
             self.status_labels[code].setStyleSheet(f"color:{color};background:#f5f8fc;border:1px solid #dce4ef;border-radius:5px;padding:6px 10px;")
             if code in self.motor_confirmation_labels:
                 confirmed = row.get("edited") and verdict in ("通过", "不通过")
                 self.motor_confirmation_labels[code].setText(f"已保存人工结论：{verdict}。" if confirmed else "人工复核：尚未确认。")
             if code in self.evidence_labels:
-                summary = str(row.get("actual_result") or "尚未记录结果。")
+                summary = actual or "尚未记录结果。"
                 if row.get("soc_summary"):
                     summary = row["soc_summary"] + "\n" + summary
                 if code == "SYS-013" and not self.host.sn:

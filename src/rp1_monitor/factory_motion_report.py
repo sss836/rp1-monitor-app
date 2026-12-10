@@ -1,8 +1,12 @@
 """Verified per-segment statistics and bounded trends for print and archive."""
 
+import json
+import logging
 import math
+import sqlite3
 
 from .factory_store import _open_evidence, _sample, _verify_file
+from .logging_setup import new_incident
 from .models import metric_spec
 
 TREND_BUCKETS = 120
@@ -104,3 +108,48 @@ def motion_report(store, segment):
                                "recording_duration_seconds" if has_duration else "last_recorded_elapsed"),
             "statistics_basis": "collector_observations" if observed else "stored_samples",
             "trends": [series[k] for k in sorted(series)]}
+
+
+def motion_torque_coverage(store, sn):
+    """Review the same source snapshots and per-axis metrics the upload will carry."""
+    from .factory_result_summary import report_rows
+    from .robot_result_sync import MOTION_ROWS
+
+    with store.lock:
+        dof = store.model_dof(sn)
+        rows = report_rows(store, sn)
+        coverage = {kind: [] for kind in MOTION_ROWS.values() if kind != "stunt" or dof == 24}
+        for row in rows:
+            kind = MOTION_ROWS.get(row["row_key"])
+            if kind not in coverage:
+                continue
+            record = store.db.execute(
+                """SELECT snapshot FROM report_source_history WHERE sn=? AND row_key=?
+                   AND source_token=? AND record_id=?""",
+                (sn, row["row_key"], row["source_token"], row["record_id"]),
+            ).fetchone()
+            inputs = json.loads(record[0])["evidence_inputs"] if record else []
+            if not inputs or not isinstance(inputs[0], list):
+                continue
+            for segment in inputs[0]:
+                result = {key: segment[key] for key in ("segment_id", "started_at", "ended_at")}
+                result.update(expected_axes=dof, missing_axes=[], partial_axes=[], unknown_axes=[])
+                coverage[kind].append(result)
+                try:
+                    metrics = motion_report(store, segment)["metrics"]
+                except (ValueError, OSError, sqlite3.Error):
+                    incident = new_incident()
+                    logging.getLogger("rp1.factory").exception(
+                        "factory.motion_torque_coverage_failed", extra={"incident": incident, "sn": sn},
+                    )
+                    result["error"] = f"力矩统计无法核对（诊断编号 {incident}）。"
+                    continue
+                for axis in range(dof):
+                    stat = metrics.get(f"joint.{axis}.torque")
+                    if stat is None:
+                        result["unknown_axes"].append(axis)
+                    elif not stat["valid"]:
+                        result["missing_axes"].append(axis)
+                    elif stat["missing"]:
+                        result["partial_axes"].append(axis)
+        return coverage

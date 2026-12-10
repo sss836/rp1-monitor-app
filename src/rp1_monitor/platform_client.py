@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from . import __version__
-from .factory_bridge import MAX_RESPONSE_BUDGET_BYTES, BridgeError, JsonHttpClient, timestamp
+from .factory_bridge import MAX_RESPONSE_BUDGET_BYTES, UPLOADER_HINT, BridgeError, JsonHttpClient, timestamp
 from .logging_setup import new_incident, registry
 
 
@@ -15,6 +15,8 @@ class NativePlatformError(BridgeError):
     def __init__(self, code, status=None):
         super().__init__(code, status)
         messages = {
+            "report_uploader_name_required": UPLOADER_HINT + "请填写后重新提交。",
+            "report_submission_reason_too_long": "上传人和提交说明合计超过归档长度限制，请缩短提交说明。",
             "password_login_disabled": "量产服务尚未启用个人账号登录，请联系后台管理员。",
             "mfg_password_reset_by_admin": "请联系量产后台管理员重置个人账号密码。",
             "login_rate_limited": "登录尝试过于频繁，请稍后使用个人账号重试。",
@@ -24,8 +26,7 @@ class NativePlatformError(BridgeError):
             "upload_version_too_old": "当前版本过低，任务保留，请先升级上位机后重试。",
             "sn_domain_mismatch": "请核对 SN 测试性质并登录对应系统。",
             "idempotency_conflict": "内容与原提交不一致，请重新核实后提交。",
-            "sn_plan_exception_required": "该 SN 不在量产计划中，请先登记班组长姓名和原因。",
-            "sn_plan_model_mismatch": "计划机型与已选机型不符，请核对实物。",
+            "sn_plan_model_mismatch": "工单机型与这份结果的机型不符，请核对机身 SN、实物机型和结果文件。",
             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
             "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
             "mfg_station_only": "整机上位机仅支持量产岗位或系统管理员登录。",
@@ -52,6 +53,7 @@ class NativePlatformError(BridgeError):
             "recording_not_ended": "只能导出已经封口的PostgreSQL记录；此状态不代表硬件测试完成。",
             "factory_robot_identity_mismatch": "填写的机器人编号与本地样品绑定不同，请核对后提交。",
             "invalid_selected_cases": "请重新预览并勾选原 CSV 中已有的整机项目。",
+            "factory_final_verdict_required": "请在本机核对所选项目及子项。适用项须填写通过或不通过，机型不适用项须标明不适用，再重新提交。",
             "factory_csv_changed_since_preview": "结果CSV与核实预览时的SHA256不同；未创建上传任务，请重新预览核实。",
             "csv_file_required": "请选择原17列整机结果CSV文件，文件名须以.csv结尾。",
             "invalid_17_column_csv": "结果文件须保持原17列顺序，最多1000行数据，每字段不超过65536字符；未上传。",

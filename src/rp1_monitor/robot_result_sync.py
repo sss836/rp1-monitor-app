@@ -2,6 +2,8 @@
 
 import hashlib
 import json
+import re
+import sqlite3
 from datetime import datetime, timezone
 from uuid import NAMESPACE_URL, uuid5
 
@@ -9,7 +11,7 @@ import httpx
 
 from . import factory_traceability as trace
 from .deploy_policy import station_headers
-from .factory_client import _local_url
+from .factory_client import FactoryClient, FactoryClientError, _local_url
 from .factory_result_summary import VERDICTS, report_rows
 from .factory_store import is_free_session
 
@@ -18,6 +20,13 @@ _FIELDS = ("case_code", "source_id", "test_name", "level", "category", "source_k
            "criterion", "criterion_source", "station_id")
 _SOURCES = {"human", "ros2", "socketcan", "hardware", "version_bound_encoder_observation",
             "version_bound_zero_reference_observation"}
+MOTION_ROWS = {
+    "SYS-009": "standing",
+    "SYS-010/walking": "walking",
+    "SYS-010/running": "running",
+    "SYS-011": "stunt",
+}
+_MOTION_SPAN = re.compile(r"^第\d+段：[^；\n]+；采集起始 (\S+)；结束 (\S+)；单调采集时长 ", re.MULTILINE)
 
 
 def _utc(value):
@@ -77,7 +86,33 @@ def source_clocks(store, sn):
     return attachments, edits
 
 
-def _remote_source(store, sn, row, remote):
+def _motion_matches(row, inputs, remote):
+    kind = MOTION_ROWS.get(row["row_key"])
+    if not kind or not inputs or not isinstance(inputs[0], list):
+        return []
+    recorded = remote["row"]
+    latest_span = (_utc(recorded.get("started_at")), _utc(recorded.get("ended_at")))
+    if recorded.get("source_kind") != "ros2" or None in latest_span:
+        return []
+    # The old protocol has no segment IDs. Link only a unique match of both original times
+    # for this robot, sample and test. Ignore spans split by the old text length limit.
+    spans = {(_utc(start), _utc(end)) for start, end in _MOTION_SPAN.findall(recorded.get("actual_result", ""))}
+    spans.add(latest_span)
+    found = {}
+    for segment in inputs[0]:
+        if (segment["test_type"] != kind or segment["sn"] != recorded["sample_id"]
+                or segment["robot_id"] != recorded["robot_id"] or segment["source_kind"] != "ros2"
+                or segment["state"] == "recording" or segment["summary"].get("error")):
+            continue
+        span = (_utc(segment["started_at"]), _utc(segment["ended_at"]))
+        if None not in span and span in spans:
+            found.setdefault(span, []).append(segment)
+    if len(found.get(latest_span, ())) != 1:
+        return []
+    return [matches[0] for _, matches in sorted(found.items()) if len(matches) == 1]
+
+
+def _remote_source(store, sn, row, remote, motion):
     row.update({key: value for key, value in remote["row"].items() if key in _FIELDS and key != "station_id"})
     reference = f"机器人 {remote['row']['robot_id']} 保存的结果摘要 · {remote['observed_at']} · {remote['record_id']}"
     if station_id := remote["row"].get("station_id"):
@@ -87,6 +122,15 @@ def _remote_source(store, sn, row, remote):
                record_id=str(uuid5(NAMESPACE_URL, f"rp1-robot-result:{sn}:{row['row_key']}:{remote['record_id']}")))
     # Record the imported summary and its original identity in the exportable audit.
     trace.remember_source(store.db, sn, dict(row, evidence_inputs=[remote]))
+    prior_token = row["source_token"]
+    if motion:
+        references = [[segment["segment_id"], segment["sha256"]] for segment in motion]
+        token = hashlib.sha256(trace.encoded([prior_token, references]).encode()).hexdigest()
+        row.update(source_token=token, record_id=str(uuid5(NAMESPACE_URL, f"rp1-motion:{token}")),
+                   evidence=reference + "\n" + "\n".join(
+                       str(store.packages / segment["segment_id"] / "manifest.json") for segment in motion))
+        trace.remember_source(store.db, sn, dict(row, evidence_inputs=[motion, remote]))
+    return prior_token
 
 
 def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, syncing):
@@ -104,10 +148,13 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
     if row["edited"] and not row["source_kind"]:
         content = dict(row, source_kind="human")
     local = _entry(sn, robot_id, dof, content, max(times, default=None))
-    if remote and (not local or _rank(remote) > _rank(local)):
-        _remote_source(store, sn, row, remote)
+    motion = _motion_matches(row, inputs, remote) if remote else []
+    same_observation = (motion and local and not row["edited"]
+                        and max(times) == _utc(remote["row"].get("ended_at")))
+    if remote and (not local or _rank(remote) > _rank(local) or same_observation):
+        prior_token = _remote_source(store, sn, row, remote, motion)
         local = None
-        if edit and edit["source_token"] == row["source_token"] and last_edit:
+        if edit and edit["source_token"] in {row["source_token"], prior_token} and last_edit:
             row.update(json.loads(edit["fields"]), edited=True)
             local = _entry(sn, robot_id, dof, row, _utc(last_edit["changed_at"]))
     if syncing:
@@ -185,6 +232,46 @@ def station_exchange(context, *, sn=None, entries=()):
                 detail = None
             raise ValueError(detail if isinstance(detail, str) else f"读取或保存机器人结果返回 HTTP {response.status_code}")
         return response.json()
+
+
+def recover_motion_segments(store, sn, relay_url, robot_id):
+    """Read ended recording packages for the verified sample during operator review."""
+    sn = store.validate_sn(sn)
+    identity = {"robot_id": robot_id, "source_kind": "ros2"}
+    if store.free_test or is_free_session(sn) or store.report_identity(sn) != identity:
+        raise ValueError("该整机 SN 尚未绑定当前实机，不能自动取回运动原片段")
+
+    client = FactoryClient(relay_url)
+    listing = client.list_segments()
+    if (client.robot_id, client.source_kind) != (robot_id, "ros2"):
+        raise ValueError("运动片段来源与当前实机不符")
+
+    local = {segment["segment_id"]: segment for segment in store.list_segments(sn)}
+    dof = store.model_dof(sn)
+    imported, failures = [], []
+    for segment in listing["segments"]:
+        identifier = segment["segment_id"]
+        if (segment["sn"] != sn or identifier == listing["active_segment_id"]
+                or segment["state"] == "recording" or segment["ended_at"] is None
+                or (dof == 28 and segment["test_type"] == "stunt")):
+            continue
+        try:
+            if identifier in local:
+                if any(local[identifier].get(key) != value for key, value in segment.items()):
+                    raise ValueError("采集端和本机的同编号片段内容不一致；本机原件已保留")
+                continue
+            result = client.import_segment(identifier, store, expected_info=segment)
+            local[identifier] = result
+            if not result["duplicate"]:
+                imported.append(identifier)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            failures.append((identifier, exc))
+            if isinstance(exc, OSError) or (isinstance(exc, FactoryClientError) and exc.status_code == 503):
+                break
+    if failures:
+        identifier, error = failures[0]
+        raise ValueError(f"取回了 {len(imported)} 段，{len(failures)} 段取回失败。片段 {identifier}：{error}") from error
+    return tuple(imported)
 
 
 def _rank(entry):

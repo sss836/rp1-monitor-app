@@ -131,7 +131,7 @@ def test_sn_csv_and_evidence_include_exact_version_and_readbacks(tmp_path, monke
 
         from rp1_monitor.factory_bridge import result_upload
         metadata, raw = result_upload(export, source=row[1], robot_id=req["robot_id"], kind="simulated",
-                                      verified=True, completed=True, submit=True, reason="隔离验收")
+                                      verified=True, completed=True, submit=True, reason="隔离验收", report_uploader="李明")
         client, transport = platform([(200, {"data": {**archive_receipt(metadata), "serial_number": sn}}, [])])
         reply = client.upload_result(metadata, raw, "synthetic-sys004-profile")
         assert reply["status"] == "PENDING" and reply["serial_number"] == sn

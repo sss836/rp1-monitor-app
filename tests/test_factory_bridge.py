@@ -91,7 +91,7 @@ def csv_file(directory, *, source="PC-01", serial="SN-01", model="24轴", note="
 def upload(path, **changes):
     options = dict(
         source="PC-01", robot_id="ROBOT-1", kind="real", verified=True,
-        completed=True, submit=True, reason="核对SN与完整测试结果",
+        completed=True, submit=True, reason="核对SN与完整测试结果", report_uploader="李明",
     )
     options.update(changes)
     return result_upload(path, **options)
@@ -330,6 +330,43 @@ class HttpTests(unittest.TestCase):
 
 
 class UploadTests(unittest.TestCase):
+    def test_report_uploader_is_required_and_kept_separate_from_test_operator(self):
+        from rp1_monitor.factory_bridge import report_uploader_from_reason
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = csv_file(directory)
+            for value in (None, "", "sxy", "16F-25", "管理员", "张1", "阿力··买提", "测试人员"):
+                with self.subTest(value=value), self.assertRaisesRegex(BridgeError, "report_uploader_name_required"):
+                    upload(path, report_uploader=value)
+            for value in ("欧阳琳", "葉𠮷", "阿力·买提"):
+                metadata, raw = upload(path, report_uploader=value)
+                self.assertEqual(report_uploader_from_reason(metadata["reason"]), value)
+                self.assertEqual(raw, path.read_bytes())
+
+    def test_unresolved_payload_is_blocked_at_enqueue_and_on_legacy_retry(self):
+        from hashlib import sha256
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = csv_file(directory)
+            path.write_text(path.read_text(encoding="utf-8-sig").replace(",通过,", ",待复核,"), encoding="utf-8-sig")
+            meta, raw = upload(path)
+            self.assertEqual(sha256(raw).hexdigest(), meta["sha256"])
+            client, transport = platform([])
+            box = Outbox(Path(directory) / "state" / "outbox.sqlite")
+            try:
+                with self.assertRaisesRegex(BridgeError, "factory_final_verdict_required"):
+                    box.enqueue(client.base_url, "owner-1", meta, raw)
+                self.assertEqual(box.status(), [])
+                with patch("rp1_monitor.factory_bridge.require_final_factory_results"):
+                    key = box.enqueue(client.base_url, "owner-1", meta, raw)
+                with self.assertRaisesRegex(BridgeError, "factory_final_verdict_required"):
+                    box.drain(client, task_key=key)
+                self.assertEqual(box.status()[0]["status"], "blocked")
+                self.assertFalse(any("robot-result-archives" in r.full_url for r in transport.requests))
+            finally:
+                box.close()
+
     def test_all_explicit_flags_are_required_before_read_or_network(self):
         for flag in ["verified", "completed", "submit"]:
             with self.assertRaisesRegex(BridgeError, "explicit_verified_completed_submit_required"):
@@ -409,7 +446,7 @@ class UploadTests(unittest.TestCase):
             box = Outbox(Path(directory) / "state" / "outbox.sqlite", max_pending_count=1)
             try:
                 key = box.enqueue("http://127.0.0.1:19999", "owner-1", metadata, raw)
-                changed = {**metadata, "reason": "另一次明确核实"}
+                changed = {**metadata, "reason": "报告上传人：王芳；另一次明确核实"}
                 with self.assertRaisesRegex(BridgeError, "outbox_full"):
                     box.enqueue("http://127.0.0.1:19999", "owner-1", changed, raw)
                 self.assertEqual(box.status()[0]["task_key"], key)
@@ -460,7 +497,7 @@ class UploadTests(unittest.TestCase):
             box = Outbox(Path(directory) / "state" / "outbox.sqlite")
             try:
                 old = box.enqueue("https://old.example", "owner-1", metadata, raw)
-                keys = [box.enqueue(client.base_url, "owner-1", {**metadata, "reason": str(i)}, raw) for i in range(12)]
+                keys = [box.enqueue(client.base_url, "owner-1", {**metadata, "reason": metadata["reason"] + str(i)}, raw) for i in range(12)]
                 result = box.drain(client, task_key=keys[-1], source="PC-01")
                 self.assertEqual([item["task_key"] for item in result], [keys[-1]])
                 self.assertEqual(transport.requests[-1].get_header("Idempotency-key"), keys[-1])
@@ -478,9 +515,9 @@ class UploadTests(unittest.TestCase):
             box = Outbox(Path(directory) / "state" / "outbox.sqlite")
             try:
                 for i in range(12):
-                    box.enqueue("https://old.example", "owner-1", {**metadata, "reason": str(i)}, raw)
+                    box.enqueue("https://old.example", "owner-1", {**metadata, "reason": metadata["reason"] + str(i)}, raw)
                 bad = box.enqueue(client.base_url, "owner-1", metadata, raw)
-                good = box.enqueue(client.base_url, "owner-1", {**metadata, "reason": "good"}, raw)
+                good = box.enqueue(client.base_url, "owner-1", {**metadata, "reason": metadata["reason"] + "good"}, raw)
                 result = box.drain(client, limit=2)
                 self.assertEqual([r["task_key"] for r in result], [good])
                 self.assertEqual(box.status()[-2]["status"], "blocked")
@@ -531,7 +568,7 @@ class UploadTests(unittest.TestCase):
             box = Outbox(state, max_pending_count=1)
             try:
                 with self.assertRaisesRegex(BridgeError, "outbox_full"):
-                    box.enqueue(client.base_url, "owner-1", {**metadata, "reason": "new"}, raw)
+                    box.enqueue(client.base_url, "owner-1", {**metadata, "reason": metadata["reason"] + "new"}, raw)
                 box.drain(client, task_key=key)
                 self.assertEqual(transport.requests[-1].data, raw)
                 self.assertEqual(transport.requests[-1].get_header("Idempotency-key"), key)
@@ -582,7 +619,7 @@ class UploadTests(unittest.TestCase):
                 box = Outbox(state, max_pending_count=1)
                 try:
                     barrier.wait(timeout=5)
-                    return box.enqueue("http://127.0.0.1:19999", "owner-1", {**metadata, "reason": str(number)}, raw)
+                    return box.enqueue("http://127.0.0.1:19999", "owner-1", {**metadata, "reason": metadata["reason"] + str(number)}, raw)
                 except BridgeError as exc:
                     return exc.code
                 finally:

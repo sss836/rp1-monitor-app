@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 from collections import Counter
@@ -13,10 +14,19 @@ from pathlib import Path
 from uuid import uuid4
 
 from .board_check_view import board_check_view
-from .factory_duration_policy import duration_status
+from .factory_bridge import (
+    RUNNING_NOT_APPLICABLE_NOTE,
+    applicable_walking_verdict,
+    running_not_applicable,
+)
+from .factory_duration_policy import (
+    STANDING_MINIMUM_SECONDS,
+    STANDING_REVIEW_END,
+    STANDING_REVIEW_START,
+    duration_status,
+)
 from .factory_motion_report import motion_report
 from .factory_report_channels import report_channels
-from .logging_setup import new_incident
 from .factory_store import (
     BATTERY_SWAP_STAGES,
     STATUS_NAMES,
@@ -24,6 +34,7 @@ from .factory_store import (
     is_free_session,
 )
 from .factory_test_catalog import MOTION_CASE_CODES
+from .logging_setup import new_incident
 
 
 def _text(value):
@@ -79,6 +90,11 @@ def _result_history(db, sn):
 
 _MOTION = {"standing": ("站立", "SYS-009"), "walking": ("行走", "SYS-010/walking"),
            "running": ("跑步", "SYS-010/running"), "stunt": ("UFO 特技", "SYS-011")}
+_STANDING_REVIEW = re.compile(
+    rf"^{STANDING_REVIEW_START}\r?\n实际采集时长 ([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?) 秒\r?\n"
+    rf"复核人 ([^\r\n]+)\r?\n复核理由 ([^\r\n]+)\r?\n{STANDING_REVIEW_END}\r?$",
+    re.MULTILINE,
+)
 
 
 def _number(value):
@@ -145,6 +161,20 @@ def _motion(store, segment, motion_files):
                           report.get("exception_count"))], ""))
     if report["duration_basis"] == "last_recorded_elapsed":
         parts.append("<p>旧片段未保存独立停止计时，表中秒数为末个已存样本相对开始的时刻。</p>")
+    torque = []
+    for axis in range(store.model_dof(segment["sn"])):
+        stat = report["metrics"].get(f"joint.{axis}.torque")
+        label = f"J{axis:02d}"
+        if stat is None:
+            torque.append((label, None, None, None, None, None, None, "无力矩通道"))
+            continue
+        status = "无有效观测" if not stat["valid"] else "部分采样缺失" if stat["missing"] else "有有效观测"
+        torque.append((label, stat.get("unit"), *(_number(stat.get(k)) if stat["valid"] else None
+                                                for k in ("minimum", "mean", "maximum")),
+                       stat["valid"], stat["missing"], status))
+    parts.append("<h4>逐关节上报力矩</h4>")
+    parts.append(_table(("关节", "归档单位", "最小值", "均值", "最大值", "有效次数", "缺失次数", "证据状态"),
+                        torque, "", "stats"))
     if report.get("exception_windows"):
         def events():
             for window in report["exception_windows"]:
@@ -239,15 +269,19 @@ def _comparison(board, row):
 
 
 def _actual(row):
+    from .factory_result_summary import current_measurement
     from .factory_traceability import compact_motion_text
 
-    actual = row.get("actual_result")
+    actual = "" if running_not_applicable(row) else current_measurement(row)
     if actual and row["category"] == "运控" and row.get("evidence") and not row.get("robot_summary"):
         actual = compact_motion_text(actual, "逐指标统计及趋势见运动记录与曲线。")
     lines = [row.get("zero_reference_summary"), row.get("soc_summary"), actual,
              row.get("robot_subitem_summary"), row.get("robot_summary")]
-    if row.get("notes"):
-        lines.append("备注　" + row["notes"])
+    notes = row.get("notes")
+    if notes and row["row_key"] == "SYS-009" and row["verdict"] in {"通过", "不通过"}:
+        notes = _STANDING_REVIEW.sub("", notes).strip()
+    if notes:
+        lines.append("备注　" + notes)
     if row.get("started_at") or row.get("ended_at"):
         lines.append("时间　" + (row.get("started_at") or "—") + " 至 " + (row.get("ended_at") or "—"))
     if row.get("operator"):
@@ -264,10 +298,29 @@ def _conclusions(projects, rows):
     for project in projects:
         code, verdict = project["case_code"], project["verdict"]
         children = [r for r in rows if r["case_code"] == code and r["level"] == "子项"]
-        if verdict == "通过" and any(r["verdict"] != "通过" for r in children):
+        walking_verdict = applicable_walking_verdict(children) if code == "SYS-010" else None
+        if walking_verdict is not None:
+            if verdict not in {"不通过", "中断"}:
+                verdict = walking_verdict if walking_verdict in {"通过", "不通过", "中断"} else "待复核"
+        elif verdict == "通过" and any(r["verdict"] != "通过" for r in children):
             verdict = "不通过" if any(r["verdict"] == "不通过" for r in children) else "待复核"
         verdicts[code] = verdict
     return verdicts
+
+
+def _standing_review(row):
+    if row["verdict"] not in {"通过", "不通过"}:
+        return ""
+    reviews = _STANDING_REVIEW.findall(row["notes"] or "")
+    if not reviews:
+        return ""
+    duration, reviewer, reason = reviews[-1]
+    return '<h3>站立时长人工复核</h3>' + _table(
+        ("复核事项", "记录"),
+        (("实际采集时长", f"{duration} 秒"), ("时长要求", f"2 小时（{STANDING_MINIMUM_SECONDS} 秒）"),
+         ("人工结论", row["verdict"]), ("复核人", reviewer), ("复核理由", reason)),
+        "",
+    )
 
 
 def _chapters(rows, board, verdicts):
@@ -291,9 +344,15 @@ def _chapters(rows, board, verdicts):
             verdict = verdicts[r["case_code"]] if r["level"] == "项目" else r["verdict"]
             actual = _actual(r)
             if verdict != r["verdict"]:
-                actual = "父项填报　" + r["verdict"] + "；子项仍有未通过或未完成记录。\n" + actual
+                detail = ("组合项按适用的行走结论判定。" if r["case_code"] == "SYS-010"
+                          and any(running_not_applicable(child) for child in selected)
+                          else "子项仍有未通过或未完成记录。")
+                actual = f"父项填报　{r['verdict']}。{detail}\n{actual}"
             records.append((f'{r["row_key"]}\n{r["test_name"]}\n{verdict}', actual, r["criterion"]))
         yield _table(("测试项目 / 现场结论", "实际测试结果", "测试标准"), records, "", "project-details")
+        for row in selected:
+            if row["row_key"] == "SYS-009":
+                yield _standing_review(row)
         yield "</section>"
 
 
@@ -301,7 +360,7 @@ def _local_report_only(url):
     raise ValueError("整机报告仅使用内嵌数据")
 
 
-def export_test_report(store, sn, output_dir, *, file_format="html", generated=None, selected_cases=None, motion_files=None):
+def export_test_report(store, sn, output_dir, *, file_format="html", generated=None, selected_cases=None, motion_files=None, report_uploader=None):
     if file_format not in ("html", "pdf"):
         raise ValueError("报告格式须为 HTML 或 PDF")
     sn = store.validate_sn(sn)
@@ -311,6 +370,9 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         store.db.execute("BEGIN IMMEDIATE")
         identity = store.report_identity(sn) or {}
         rows = store.report_rows(sn)
+        for row in rows:
+            if row.get("completion_note"):
+                row["notes"] = "\n".join(filter(None, (row["notes"], row["completion_note"])))
         check = store.functional_checks(sn)["battery_hot_swap"]
         observations = store.soc_observations(sn)
         segments = store.list_segments(sn)
@@ -343,6 +405,8 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
              f"<p>样品 SN　<b class='sample-id'>{_text(sn)}</b>　　 机器人　{_text(identity.get('robot_id'))}　　 "
              f"机型　RP1 · {_text(rows[0]['model'])}<br>上位机　{_text(rows[0]['station_id'])}　　 "
              f"编制时间　{_text(generated.isoformat(timespec='seconds'))}</p>"]
+    if report_uploader:
+        parts.append(f"<p>报告上传人　{_text(report_uploader)}</p>")
     if simulated:
         parts.append('<p class="alert">模拟数据（simulated）</p>')
     if selected_cases is not None:
@@ -369,20 +433,29 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         for kind, (name, key) in _MOTION.items():
             if key not in by_key:
                 continue
-            verdict = by_key[key]["verdict"]
+            row = by_key[key]
+            verdict = row["verdict"]
             recorded = sorted((s for s in segments if s["test_type"] == kind),
                               key=lambda s: (s["started_at"], s["segment_id"]))
             detail = "不适用" if verdict == "不适用" else "无片段，数据未知"
-            if recorded:
+            history_label = ""
+            if running_not_applicable(row):
+                detail = RUNNING_NOT_APPLICABLE_NOTE
+                if recorded:
+                    detail += "下列为历史片段。"
+                    history_label = "历史片段，本轮跑步不适用"
+            elif recorded:
                 detail = "本轮未测，仅列历史记录" if verdict == "未测试" else "见片段明细"
+                if verdict == "未测试":
+                    history_label = "历史片段，本轮未测"
             action_records.append((f"{name} / {kind}", verdict, len(recorded), detail))
-            ordered.extend((s, detail) for s in recorded)
+            ordered.extend((s, history_label) for s in recorded)
         parts.append(_table(("动作 / 原始类型", "现场结论", "本机片段", "统计与曲线"), action_records, ""))
         if not ordered:
             parts.append("<p>本机尚未取回此 SN 的运动片段。</p>")
-        for segment, detail in ordered:
-            if detail == "本轮未测，仅列历史记录":
-                parts.append("<p><strong>历史片段，本轮未测</strong></p>")
+        for segment, history_label in ordered:
+            if history_label:
+                parts.append(f"<p><strong>{_text(history_label)}</strong></p>")
             parts.append(_motion(store, segment, motion_files))
         parts.append("</section>")
     if selected_cases is None or "SYS-008" in selected_cases:

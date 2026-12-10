@@ -115,7 +115,7 @@ class LocalRecordIndex:
         self.store, self.ledger = store, ledger
         # V1 used the legacy CSV row IDs and provenance. Its hashes can differ at
         # the same store generation, including while an older workbench is open.
-        self.path = store.directory / "local-records-cache-v2.sqlite"
+        self.path = store.directory / "local-records-cache-v3.sqlite"
         with private_db(self.path) as db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS summaries(sn TEXT PRIMARY KEY,generation INTEGER NOT NULL,payload TEXT NOT NULL)"

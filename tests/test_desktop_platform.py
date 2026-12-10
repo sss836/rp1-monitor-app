@@ -271,6 +271,25 @@ def test_fixed_site_ca_and_explicit_overrides(app, ui, monkeypatch, address, ca,
         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
 
 
+def test_scan_starts_local_record_and_checks_connected_sample(ui, monkeypatch):
+    window, service = ui
+    window._set_session({**service.login_session, "system": "MFG"})
+    factory = window.factory_panel
+    calls = list(service.calls)
+    factory.sn_edit.setEditText("QA-SCAN-A")
+    factory.open_sn()
+    assert factory.sn == "QA-SCAN-A"
+    assert factory.store.results(factory.sn)[0]["history"]
+    robot = factory.robot_results
+    robot.sample, robot.key = factory.sn, ("QA-robot",)
+    monkeypatch.setattr(robot, "_connection", lambda: (robot.key, {}))
+    factory.sn_edit.setEditText("QA-SCAN-B")
+    factory.open_sn()
+    assert factory.sn == "QA-SCAN-A" and "QA-SCAN-A" in factory.notice.text()
+    assert not any(row["sn"] == "QA-SCAN-B" for row in factory.store.roster())
+    assert service.calls == calls
+
+
 def test_factory_light_test_requires_receipt_and_explicit_observation(app, ui, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 
@@ -357,7 +376,7 @@ def test_display_publication_starts_after_valid_login_and_stops_at_logout_and_ex
     assert window.platform_stack.currentWidget() is window.local_workbench
 
 
-def make_result_csv(window, path, *, sn="MOCK-SN-A", simulated=False):
+def make_result_csv(window, path, *, sn="MOCK-SN-A", simulated=False, finalized=False):
     store = window.factory_panel.store
     store.set_model_dof(sn, 24)
     changes = []
@@ -369,6 +388,8 @@ def make_result_csv(window, path, *, sn="MOCK-SN-A", simulated=False):
             fields.update(verdict="通过", actual_result="MOCK行走原记录")
         elif row["row_key"] == "SYS-010/running":
             fields.update(verdict="不通过", actual_result="MOCK跑步原记录")
+        elif finalized and row["verdict"] in {"未测试", "中断", "待复核"}:
+            fields.update(verdict="不通过", actual_result="MOCK 已确认失败")
         changes.append({"row_key": row["row_key"], "source_token": row["source_token"], "fields": fields})
     store.save_report_edits(sn, changes, station_id="PC-01")
     exported = store.export_result_summary(sn, path.parent / "exports")
@@ -378,7 +399,7 @@ def make_result_csv(window, path, *, sn="MOCK-SN-A", simulated=False):
 
 
 def ready_factory(window, path):
-    make_result_csv(window, path)
+    make_result_csv(window, path, finalized=True)
     window._local_exported(str(path))
     wait_for(QApplication.instance(), lambda: window.platform_worker is None)
     assert window._factory_preview is not None
@@ -387,6 +408,7 @@ def ready_factory(window, path):
     window.factory_mapping_confirmed.setChecked(True)
     window.factory_kind.setCurrentIndex(window.factory_kind.findData("real"))
     window.factory_reason.setText("已核对原始测试证据")
+    window.factory_uploader.setText("李明")
     window._factory_step_requested(2)
     window.factory_verified.setChecked(True)
     window.factory_completed.setChecked(True)

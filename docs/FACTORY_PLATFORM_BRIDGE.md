@@ -64,6 +64,8 @@ PYTHONPATH=src python3 -m rp1_monitor.factory_bridge \
 
 ## 显式提交已核实的 17 列结果
 
+提交时必填报告上传人。在终端设置 `REPORT_UPLOADER` 为本人中文姓名，平台另行记录登录账号。
+
 先使用原生上位机既有“一键保存并导出 CSV”，核对它属于已结束的测试、实际 SN/机型、上位机编号、所有待提交结果和模拟标识。桥接不会代替人完成核实，也不能仅凭文件存在确认真实设备已结束。
 
 ```bash
@@ -73,6 +75,7 @@ PYTHONPATH=src python3 -m rp1_monitor.factory_bridge \
   --state-dir /实际私有目录/factory-bridge \
   submit-results /实际导出目录/已核实结果.csv \
   --robot-id RP1-ROBOT-01 --source-kind real \
+  --report-uploader "$REPORT_UPLOADER" \
   --verified --completed --submit --reason 已核对SN机型工位与全部结果且测试已结束
 ```
 
