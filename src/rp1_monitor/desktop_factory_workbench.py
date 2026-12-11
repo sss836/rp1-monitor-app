@@ -247,6 +247,11 @@ class FactoryWorkbench(QWidget):
             }[code]
             host.tool_buttons[target] = self._button(actions, caption,
                 lambda _checked=False, route=target, item=row["item"]: host.tool_requested.emit(route, item), primary=True)
+            if code == "SYS-001" and not host.store.free_test:
+                self._button(actions, "同步部署版本", host.read_deploy_revision)
+                host.deploy_revision_label = _label("部署版本　未采集", "workbenchMuted")
+                host.deploy_revision_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                body.addWidget(host.deploy_revision_label)
         elif code in ("SYS-003", "SYS-004"):
             section = "firmware" if code == "SYS-003" else "parameters"
             button = self._button(actions,

@@ -369,6 +369,8 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
     with store.lock, store.db:
         store.db.execute("BEGIN IMMEDIATE")
         identity = store.report_identity(sn) or {}
+        from . import factory_deploy_revision as revision
+        deploy = revision.describe(revision.current(store, sn))
         rows = store.report_rows(sn)
         for row in rows:
             if row.get("completion_note"):
@@ -405,6 +407,7 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
              f"<p>样品 SN　<b class='sample-id'>{_text(sn)}</b>　　 机器人　{_text(identity.get('robot_id'))}　　 "
              f"机型　RP1 · {_text(rows[0]['model'])}<br>上位机　{_text(rows[0]['station_id'])}　　 "
              f"编制时间　{_text(generated.isoformat(timespec='seconds'))}</p>"]
+    parts.append(f"<p>roboparty_deploy 提交号　{_text(deploy)}</p>")
     if report_uploader:
         parts.append(f"<p>报告上传人　{_text(report_uploader)}</p>")
     if simulated:

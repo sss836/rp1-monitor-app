@@ -876,6 +876,9 @@ class FactoryPanel(QScrollArea):
             self.current_sn.setText(f"自由测试 · {self.sn} · {self.model.currentData()}轴 · 仅保存本机临时结果")
         else:
             self.current_sn.setText(f"样品 SN：{self.sn} · RP1 / {self.model.currentData()}轴 · 本地测试工作台")
+        if hasattr(self, "deploy_revision_label"):
+            from . import factory_deploy_revision as revision
+            self.deploy_revision_label.setText("部署版本　" + revision.describe(revision.current(self.store, self.sn)))
         self.local_rows = self.store.list_segments(self.sn)
         self.local_table.setRowCount(len(self.local_rows))
         for index, row in enumerate(self.local_rows):
@@ -1312,6 +1315,31 @@ class FactoryPanel(QScrollArea):
             self.update_motion_controls()
         if self.battery_swap_dialog:
             self.battery_swap_dialog.mark_disconnected()
+
+    def read_deploy_revision(self):
+        from . import factory_deploy_revision as revision
+        from . import ledger_sync
+
+        sn = self.sn
+        context = dict(self.motor_maintenance_context() or {})
+        robot = context.get("robot_id")
+        if (not sn or not robot or not context.get("connected") or (self.test_robot and self.test_robot != robot)
+                or not (context.get("tunnel") or context.get("station_url"))):
+            self.notice.setText("请打开样品 SN，并在设备设置连接对应机器人。")
+            return
+        ledger_sync.ensure(self.store)
+        cycle = ledger_sync.current_cycle(self.store, sn)[0]
+        keys = ("robot_id", "relay_url", "generation", "station_url", "tunnel")
+
+        def saved(value):
+            selected = self.motor_maintenance_context() or {}
+            if self.sn != sn or not selected.get("connected") or any(selected.get(k) != context.get(k) for k in keys):
+                raise ValueError("SN 或机器人连接已切换，请重新读取")
+            revision.record(self.store, sn, robot, value, cycle)
+            self.deploy_revision_label.setText("部署版本　" + revision.describe(value))
+            self.notice.setText(f"已保存 {sn} 本次读取的部署版本。")
+        self._job(lambda: revision.request_read(context), saved, progress="正在读取机器人部署版本…",
+                  on_error=lambda exc: self.notice.setText(f"读取部署版本失败：{exc}"))
 
     def test_light(self):
         sn = self.sn

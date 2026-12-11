@@ -1136,6 +1136,12 @@ def _csv_rows(store, sn):
                 row["actual_result"] = display
             else:
                 row["notes"] = row["child_summary"] + "\n" + row["notes"]
+    from .factory_deploy_revision import current
+    deployment = current(store, sn)
+    if deployment:
+        marker = "RP1-DEPLOY/1 " + deployment["source"] + " " + (deployment["commit_id"] or "-")
+        for row in rows:
+            row["notes"] = "\n".join(filter(None, (marker, row.get("notes"))))
     return rows
 
 

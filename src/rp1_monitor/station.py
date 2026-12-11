@@ -400,6 +400,18 @@ class StationManager:
             raise ValueError("机器人返回的测试结果身份或格式不匹配")
         return result
 
+    def deploy_revision(self, query):
+        from .factory_deploy_revision import read_ssh
+
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url, require_robo=False)
+            tunnel = connection.tunnel
+        revision = read_ssh(tunnel, query.robot_id)
+        with self.state_lock:
+            if self.connections.get(query.robot_id) is not connection or connection.tunnel is not tunnel:
+                raise ValueError("读取期间机器人连接已变化，请重试")
+        return {**revision, "robot_id": query.robot_id}
+
     def factory_ledger(self, query):
         """Schema 2 robot archive: header with identity plus content-addressed test events."""
         from .collector_manager import CollectorManager
@@ -778,6 +790,15 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         except Exception:
             raise failure("factory_latest", "E-FACTORY-LATEST", 503,
                           "机器人测试结果同步回执未确认，请重新读取", query.robot_id) from None
+
+    @app.post("/api/v1/station/deploy-revision", dependencies=[Depends(reader)])
+    def deploy_revision(query: NativeRobotRequest):
+        try:
+            return manager.deploy_revision(query)
+        except ValueError as error:
+            raise failure("deploy_revision", "E-DEPLOY-READ", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("deploy_revision", "E-DEPLOY-READ", 503, "读取部署版本失败，请检查机器人连接", query.robot_id) from None
 
     @app.post("/api/v1/station/factory-ledger", dependencies=[Depends(reader)])
     def factory_ledger(query: FactoryLedgerRequest):

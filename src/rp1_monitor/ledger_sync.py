@@ -37,6 +37,18 @@ CREATE TABLE IF NOT EXISTS ledger_events (
     payload TEXT NOT NULL, created_here INTEGER NOT NULL DEFAULT 0,
     on_backend INTEGER NOT NULL DEFAULT 0, on_robot INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS ledger_events_cycle ON ledger_events(sample, cycle_id);
+CREATE TRIGGER IF NOT EXISTS deploy_version_new AFTER INSERT ON ledger_events
+WHEN NEW.row_key='SYS-001/deploy-version' AND json_extract(NEW.payload,'$.summary') IS NOT NULL
+BEGIN
+    INSERT INTO record_dirty VALUES(NEW.sample,strftime('%Y-%m-%dT%H:%M:%fZ','now'),1)
+    ON CONFLICT(sn) DO UPDATE SET marked_at=excluded.marked_at,generation=generation+1;
+END;
+CREATE TRIGGER IF NOT EXISTS deploy_version_resolved AFTER UPDATE OF payload ON ledger_events
+WHEN NEW.row_key='SYS-001/deploy-version' AND json_extract(NEW.payload,'$.summary') IS NOT NULL AND json_extract(OLD.payload,'$.summary') IS NULL
+BEGIN
+    INSERT INTO record_dirty VALUES(NEW.sample,strftime('%Y-%m-%dT%H:%M:%fZ','now'),1)
+    ON CONFLICT(sn) DO UPDATE SET marked_at=excluded.marked_at,generation=generation+1;
+END;
 CREATE TABLE IF NOT EXISTS ledger_cycles (
     sample TEXT PRIMARY KEY, cycle_id TEXT NOT NULL, state TEXT NOT NULL, opened_at TEXT,
     checked_at TEXT NOT NULL, last_receipt TEXT);
