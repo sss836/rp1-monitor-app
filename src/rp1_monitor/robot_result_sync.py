@@ -303,7 +303,7 @@ def _validate(result, robot_id, expected_sn=None):
     return seen
 
 
-def synchronize(store, context, *, exchange=station_exchange):
+def synchronize(store, context, *, exchange=station_exchange, ledger_exchange=None):
     """Local durable evidence is the queue. Compare actual result times after every reconnect."""
     if store.free_test:
         raise ValueError("自由测试保存在本机临时目录")
@@ -327,6 +327,11 @@ def synchronize(store, context, *, exchange=station_exchange):
                 store.db.execute("INSERT INTO sn_models VALUES(?,?)", (sn, latest["model_dof"]))
         local = _entries(store, sn, robot_id)
         version = generation(store, sn)
+    # Schema 2 event archive first, so its schema 1 view already holds these entries; best effort.
+    from . import ledger_sync
+
+    ledger = ledger_sync.robot_step(store, context, sn, local,
+                                    **({"exchange": ledger_exchange} if ledger_exchange else {}))
     changes = [e for e in local if e["row_key"] not in remote or _rank(e) > _rank(remote[e["row_key"]])]
     if changes:
         result = exchange(context, sn=sn, entries=changes)
@@ -342,4 +347,4 @@ def synchronize(store, context, *, exchange=station_exchange):
             version = generation(store, sn)
         store.db.execute("UPDATE robot_sample_binding SET synced_generation=max(coalesce(synced_generation,0),?) "
                          "WHERE sample_id=? AND robot_id=?", (version, sn, robot_id))
-    return result, version
+    return dict(result, ledger=ledger), version

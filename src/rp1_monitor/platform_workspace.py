@@ -296,6 +296,8 @@ class NativePlatformService:
             return {name: self.client.call("GET", f"/api/v1/setup/{name}") for name in ("catalog", "campaigns", "options")}
         if action == "contexts":
             return {"items": self.client.call("GET", f"/api/v1/setup/campaigns/{uid(p['campaign_id'])}/contexts")}
+        if action in {"ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup"}:
+            return self._ledger(action, p)
         if action == "factory_results":
             return self._listing("/api/v1/factory/robot-result-archives", p, {"source_id", "robot_id", "serial_number", "status", "before", "limit"})
         if action == "research_results":
@@ -371,6 +373,47 @@ class NativePlatformService:
         site = hashlib.sha256(self.client.base_url.encode()).hexdigest()
         directory = self.state_dir / system.lower() / site / "factory" / uid(owner)
         return [directory] if system == "MFG" else [directory, self.state_dir / "factory" / uid(owner)]
+
+    def _ledger(self, action, p):
+        """Robot test ledger: union with the platform, then (only on request) a final submission.
+
+        The executor's "all tests done and uploaded" is the only trigger of a report. The
+        platform recomputes everything from the exact event set the desktop saw.
+        """
+        from . import ledger_sync
+
+        if self.session().get("system") != "MFG":
+            raise NativePlatformError("factory_mfg_only")
+        if action == "ledger_lookup":
+            query = {k: p[k] for k in ("hw_fingerprint", "robot_id") if p.get(k)}
+            return self.client.call("GET", "/api/v1/factory/robot-ledgers/lookup?" + urlencode(query))
+        with closing(self._records_store()) as store:
+            sn = store.validate_sn(p["sn"])
+            if store.sn_domain(sn)["system"] != "MFG":
+                raise NativePlatformError("sn_domain_mismatch")
+            try:
+                if action == "ledger_status":
+                    return {"ledger": ledger_sync.status(store, sn)}
+                self._require("can_submit_factory")
+                ledger_sync.ensure(store)
+                ledger_sync.record_local(store, sn)
+                if action == "ledger_sync":
+                    try:
+                        state = ledger_sync.sync_backend(store, self.client, sn)
+                    except BridgeError as exc:
+                        ledger_sync.remember_status(store, sn, "platform", {"state": "error", "code": exc.code})
+                        raise
+                    ledger_sync.remember_status(store, sn, "platform", {"state": "synced", "problems": state["problems"]})
+                    return {"ledger": ledger_sync.status(store, sn) | {"problems": state["problems"],
+                                                                        "submissions": state["submissions"]}}
+                receipt = ledger_sync.final_submit(store, self.client, sn, acknowledged=list(p.get("acknowledged_rows") or ()),
+                                                   note=str(p.get("note") or "")[:1000])
+                logging.getLogger("rp1.platform").info("platform.ledger_final_submit")
+                return {"receipt": receipt, "ledger": ledger_sync.status(store, sn)}
+            except ledger_sync.LedgerSyncError as exc:
+                error = NativePlatformError(exc.code)
+                error.message = exc.message
+                raise error from None
 
     def _factory_submit(self, p):
         if self.session().get("system") != "MFG":

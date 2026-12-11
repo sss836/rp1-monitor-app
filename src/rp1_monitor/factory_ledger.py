@@ -1,0 +1,341 @@
+"""Shared rules of the robot test ledger. Pure functions, no database or web framework.
+
+The same rules run on the backend (rp1-system-test-factory
+``backend/app/services/ledger_core.py``), on every desktop (this module) and, for hashing and
+union only, inside the robot runtime (``collector_runtime._factory_ledger``). Keep the three
+copies in step: the event hash and the projection must agree, otherwise two ends compute
+different effective results for the same facts. ``tests/test_factory_ledger.py`` pins the hash
+of a fixed event so a drift is caught.
+
+Facts are immutable events addressed by the SHA-256 of their canonical JSON. Every end keeps
+the union of the events it has seen; the effective verdict of each row is a deterministic
+function of that union, so no end has to be "the" authority for facts. Only the final
+submission (accepted by the backend against an exact ``basis_digest``) decides what the report
+and the Feishu message show.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+
+VERDICTS = ("通过", "不通过", "中断", "待复核", "不适用")
+KINDS = ("measurement", "manual", "void")
+# New snapshots distinguish missing evidence, retesting and review. Keep old snapshot labels readable.
+OPEN_DISPLAYS = ("未测试", "需复测", "待复核")
+LEGACY_PENDING = "待测试"
+PASSING = frozenset({"通过", "不适用"})
+HASHED = (
+    "sn",
+    "cycle_id",
+    "row_key",
+    "kind",
+    "verdict",
+    "hlc",
+    "parents",
+    "origin",
+    "operator",
+    "summary_sha256",
+    "evidence",
+    "legacy_record_id",
+)
+ROW_KEY = re.compile(r"^SYS-\d{3}(?:/[A-Za-z0-9_.\-]{1,64})?$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+SN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+CYCLE = re.compile(r"^(?P<sn>[A-Za-z0-9][A-Za-z0-9_.\-]{0,63})#(?P<n>[1-9][0-9]{0,3})$")
+MAX_SUMMARY_BYTES = 64 * 1024
+MAX_PARENTS = 32
+MAX_EVIDENCE = 64
+MAX_TEXT = 128
+CONCURRENT_MEASUREMENTS = "不同上位机并发测量且结论不同，按时间取最新，原记录均保留"
+CONCURRENT_MANUAL = "不同上位机给出相互未知的人工结论，须执行者裁决"
+
+
+class LedgerError(ValueError):
+    """An event or request that breaks a ledger rule. ``code`` is stable for clients."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def canonical(value) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode("utf-8")
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def cycle_id_for(sn, n=1):
+    return f"{sn}#{int(n)}"
+
+
+def parse_cycle(cycle_id):
+    match = CYCLE.fullmatch(cycle_id or "")
+    if not match:
+        raise LedgerError("ledger_invalid_cycle", "测试轮次编号无效")
+    return match["sn"], int(match["n"])
+
+
+def compute_id(event) -> str:
+    return sha256_hex(canonical({key: event[key] for key in HASHED}))
+
+
+def _text(raw, key, *, required=False, limit=MAX_TEXT):
+    value = raw.get(key, "")
+    if value is None:
+        value = ""
+    if not isinstance(value, str) or len(value) > limit or (required and not value):
+        raise LedgerError("ledger_invalid_event", f"事件字段 {key} 无效")
+    return value
+
+
+def _ids(raw, key, limit):
+    value = raw.get(key, [])
+    if (
+        not isinstance(value, (list, tuple))
+        or len(value) > limit
+        or not all(isinstance(item, str) and HEX64.fullmatch(item) for item in value)
+        or len(set(value)) != len(value)
+    ):
+        raise LedgerError("ledger_invalid_event", f"事件字段 {key} 无效")
+    return sorted(value)
+
+
+def normalize(raw) -> dict:
+    """Validate one wire event and return it in canonical form. The id must match the content."""
+    if not isinstance(raw, dict):
+        raise LedgerError("ledger_invalid_event", "事件格式无效")
+    event = {
+        "sn": _text(raw, "sn", required=True, limit=64),
+        "cycle_id": _text(raw, "cycle_id", required=True, limit=70),
+        "row_key": _text(raw, "row_key", required=True, limit=80),
+        "kind": raw.get("kind"),
+        "verdict": raw.get("verdict"),
+        "origin": _text(raw, "origin", required=True),
+        "operator": _text(raw, "operator"),
+        "summary_sha256": _text(raw, "summary_sha256", limit=64),
+        "legacy_record_id": _text(raw, "legacy_record_id"),
+        "parents": _ids(raw, "parents", MAX_PARENTS),
+        "evidence": _ids(raw, "evidence", MAX_EVIDENCE),
+    }
+    if not SN.fullmatch(event["sn"]) or parse_cycle(event["cycle_id"])[0] != event["sn"]:
+        raise LedgerError("ledger_invalid_event", "事件的 SN 与测试轮次不一致")
+    if not ROW_KEY.fullmatch(event["row_key"]):
+        raise LedgerError("ledger_invalid_event", "事件的测试项目编号无效")
+    hlc = raw.get("hlc")
+    if (
+        not isinstance(hlc, (list, tuple))
+        or len(hlc) != 3
+        or not all(isinstance(x, int) and not isinstance(x, bool) for x in hlc[:2])
+        or not 0 <= hlc[0] < 2**53
+        or not 0 <= hlc[1] < 2**31
+        or not isinstance(hlc[2], str)
+        or not 0 < len(hlc[2]) <= MAX_TEXT
+    ):
+        raise LedgerError("ledger_invalid_event", "事件时钟无效")
+    event["hlc"] = [hlc[0], hlc[1], hlc[2]]
+    if event["kind"] not in KINDS:
+        raise LedgerError("ledger_invalid_event", "事件类型无效")
+    if event["kind"] == "void":
+        if event["verdict"] is not None or len(event["parents"]) != 1 or not event["operator"]:
+            raise LedgerError("ledger_invalid_event", "作废事件必须只指向一条原事件并记录执行者")
+    elif event["verdict"] not in VERDICTS:
+        raise LedgerError("ledger_invalid_event", "事件结论无效；未测试不写入事件")
+    if event["kind"] == "manual" and not event["operator"]:
+        raise LedgerError("ledger_invalid_event", "人工结论必须记录执行者")
+    if event["summary_sha256"] and not HEX64.fullmatch(event["summary_sha256"]):
+        raise LedgerError("ledger_invalid_event", "摘要哈希无效")
+    summary = raw.get("summary")
+    if summary is not None:
+        if not isinstance(summary, dict):
+            raise LedgerError("ledger_invalid_event", "事件摘要必须是对象")
+        body = canonical(summary)
+        if len(body) > MAX_SUMMARY_BYTES or sha256_hex(body) != event["summary_sha256"]:
+            raise LedgerError("ledger_summary_mismatch", "事件摘要与哈希不符或过大")
+    event["event_id"] = compute_id(event)
+    if raw.get("event_id") != event["event_id"]:
+        raise LedgerError("ledger_integrity", "事件编号与内容不符")
+    event["summary"] = summary
+    return event
+
+
+def make_event(**fields) -> dict:
+    """Build a new event; fills summary_sha256 from summary and computes the id."""
+    summary = fields.pop("summary", None)
+    raw = {
+        "operator": "",
+        "legacy_record_id": "",
+        "parents": [],
+        "evidence": [],
+        **fields,
+        "summary_sha256": sha256_hex(canonical(summary)) if summary is not None else "",
+    }
+    raw["parents"] = sorted(raw["parents"])
+    raw["evidence"] = sorted(raw["evidence"])
+    raw["hlc"] = list(raw["hlc"])
+    raw["event_id"] = compute_id(raw)
+    raw["summary"] = summary
+    return normalize(raw)
+
+
+def merge(*sources) -> dict:
+    """Union of event collections. None stands for an unreachable end and is skipped."""
+    merged = {}
+    for source in sources:
+        for raw in source or ():
+            event = normalize(raw)
+            known = merged.get(event["event_id"])
+            if known is None or (known["summary"] is None and event["summary"] is not None):
+                merged[event["event_id"]] = event
+    return merged
+
+
+def hlc_key(event):
+    return tuple(event["hlc"])
+
+
+def project(events, cycle_id) -> dict:
+    """Effective state of every row of one cycle that has at least one event."""
+    rows = {}
+    for event in events:
+        if event["cycle_id"] == cycle_id:
+            rows.setdefault(event["row_key"], []).append(event)
+    states = {}
+    for row_key, items in sorted(rows.items()):
+        ids = {e["event_id"] for e in items}
+        voided = {
+            e["parents"][0] for e in items if e["kind"] == "void" and e["parents"][0] in ids
+        }
+        live = [e for e in items if e["kind"] != "void" and e["event_id"] not in voided]
+        superseded = {parent for e in live for parent in e["parents"]}
+        frontier = sorted((e for e in live if e["event_id"] not in superseded), key=hlc_key)
+        state = {
+            "row_key": row_key,
+            "status": "未测试",
+            "verdict": None,
+            "head": None,
+            "frontier": [e["event_id"] for e in frontier],
+            "warning": "",
+            "kind": None,
+            "hlc": None,
+            "origin": None,
+        }
+        if frontier:
+            verdicts = {e["verdict"] for e in frontier}
+            head = frontier[-1]
+            if len(verdicts) == 1 or all(e["kind"] == "measurement" for e in frontier):
+                state.update(
+                    status="有效",
+                    verdict=head["verdict"],
+                    head=head["event_id"],
+                    kind=head["kind"],
+                    hlc=list(head["hlc"]),
+                    origin=head["origin"],
+                    warning="" if len(verdicts) == 1 else CONCURRENT_MEASUREMENTS,
+                )
+            else:
+                state.update(status="冲突", warning=CONCURRENT_MANUAL)
+        states[row_key] = state
+    return states
+
+
+def head_ids(state):
+    if state["status"] == "冲突":
+        return list(state["frontier"])
+    return [state["head"]] if state["head"] else []
+
+
+def basis_digest(events, cycle_id) -> str:
+    return sha256_hex(canonical(sorted(e["event_id"] for e in events if e["cycle_id"] == cycle_id)))
+
+
+def applicable(case_code, model):
+    """Model rules already enforced by the desktop: 28-axis has no UFO stunt, 24-axis no dexhand."""
+    if model == "28轴" and case_code == "SYS-011":
+        return False
+    if model == "24轴" and case_code == "SYS-013":
+        return False
+    return True
+
+
+def catalog_for(project_rows, model):
+    """project_rows: iterable of (case_code, name) for project-level rows, in report order."""
+    return [
+        {"row_key": code, "name": name, "applicable": applicable(code, model)}
+        for code, name in project_rows
+    ]
+
+
+def readiness(catalog, states) -> dict:
+    """Hard blockers stop a final submission; pending rows only need the executor's acknowledgement."""
+    hard, pending = [], []
+    for item in catalog:
+        state = states.get(item["row_key"])
+        if state and state["status"] == "冲突":
+            hard.append({"row_key": item["row_key"], "name": item["name"], "reason": CONCURRENT_MANUAL})
+            continue
+        if not item["applicable"]:
+            continue
+        verdict = state["verdict"] if state and state["status"] == "有效" else "未测试"
+        if verdict not in PASSING:
+            pending.append({"row_key": item["row_key"], "name": item["name"], "verdict": verdict})
+    # Subitem conflicts block as well; they would otherwise hide behind a parent verdict.
+    listed = {item["row_key"] for item in catalog}
+    for row_key, state in sorted(states.items()):
+        if row_key not in listed and state["status"] == "冲突":
+            hard.append({"row_key": row_key, "name": row_key, "reason": CONCURRENT_MANUAL})
+    return {"hard_blockers": hard, "pending": pending}
+
+
+def display_verdict(item, state):
+    """Report wording only. The original verdict is kept next to it in every snapshot."""
+    verdict = state["verdict"] if state and state["status"] == "有效" else "未测试"
+    if state and state["status"] == "冲突":
+        return "待裁决"  # preview only: check_final_submission blocks unresolved conflicts
+    if not item["applicable"] or verdict == "不适用":
+        return "通过（不适用）"
+    if verdict in ("不通过", "中断"):
+        return "需复测"
+    return verdict
+
+
+def report_lines(catalog, states):
+    lines = []
+    for item in catalog:
+        state = states.get(item["row_key"])
+        original = state["verdict"] if state and state["status"] == "有效" else "未测试"
+        if state and state["status"] == "冲突":
+            original = "冲突"
+        lines.append(
+            {
+                "row_key": item["row_key"],
+                "name": item["name"],
+                "applicable": item["applicable"],
+                "display": display_verdict(item, state),
+                "original": original,
+                "head": state["head"] if state else None,
+            }
+        )
+    overall = "部分功能待测试" if any(line["display"] not in ("通过", "通过（不适用）") for line in lines) else "通过"
+    return lines, overall
+
+
+def check_final_submission(events, cycle_id, *, basis, catalog, acknowledged):
+    """Raise LedgerError unless the client saw exactly these events and acknowledged every pending row."""
+    current = basis_digest(events, cycle_id)
+    if basis != current:
+        raise LedgerError("ledger_basis_stale", "平台已有本机未同步的记录，请先同步再提交")
+    states = project(events, cycle_id)
+    ready = readiness(catalog, states)
+    if ready["hard_blockers"]:
+        raise LedgerError("ledger_conflict", "存在不同上位机互相未知的人工结论，须先裁决")
+    pending = {row["row_key"] for row in ready["pending"]}
+    if pending != set(acknowledged):
+        raise LedgerError("ledger_ack_mismatch", "确认的待测试项目与平台计算结果不一致，请重新确认")
+    return states, ready

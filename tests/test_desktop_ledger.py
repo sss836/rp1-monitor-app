@@ -1,0 +1,77 @@
+"""Ledger tab and reminder dialog with a synchronous fake request; no platform or robot access."""
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication, QDialogButtonBox  # noqa: E402
+
+from rp1_monitor.desktop_ledger import LedgerPanel, LedgerReminderDialog  # noqa: E402
+
+
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def ledger(pending=(), blockers=(), unsent=0, state="OPEN"):
+    rows = [{"row_key": "SYS-001", "name": "基础自检", "applicable": True, "original": "通过", "display": "通过"},
+            {"row_key": "SYS-007", "name": "远程急停", "applicable": True, "original": "不通过", "display": "需复测"},
+            {"row_key": "SYS-011", "name": "UFO特技", "applicable": False, "original": "未测试",
+             "display": "通过（不适用）"}]
+    return {"ledger": {"sn": "RP1-0001", "cycle_id": "RP1-0001#1", "cycle_state": state, "event_count": 3,
+                       "unsent": unsent, "overall_if_submitted": "部分功能待测试" if pending else "通过",
+                       "readiness": {"pending": list(pending), "hard_blockers": list(blockers)},
+                       "rows": rows, "warnings": [], "last_sync": {"robot": {"state": "synced"}}}}
+
+
+PENDING = {"row_key": "SYS-007", "name": "远程急停", "verdict": "不通过"}
+
+
+def test_reminder_defaults_to_retest_and_needs_every_item_acknowledged():
+    app()
+    dialog = LedgerReminderDialog(ledger([PENDING])["ledger"])
+    assert dialog.back.text() == "返回复测" and dialog.back.isDefault()
+    assert not dialog.proceed.isEnabled()
+    dialog.checks["SYS-007"].setChecked(True)
+    assert dialog.proceed.isEnabled() and dialog.acknowledged() == ["SYS-007"]
+    texts = " ".join(label.text() for label in dialog.findChildren(type(dialog.checks["SYS-007"])))
+    assert "不通过" in texts  # the executor sees the original verdict; the report does not
+    clean = LedgerReminderDialog(ledger()["ledger"])
+    assert clean.proceed.isEnabled() and clean.acknowledged() == []
+    assert clean.findChild(QDialogButtonBox) is not None
+
+
+def test_panel_submits_only_after_the_executor_decides():
+    app()
+    calls, replies, answers = [], {}, []
+
+    def request(action, payload, callback):
+        calls.append((action, payload))
+        callback(replies[action])
+        return True
+
+    panel = LedgerPanel(request, lambda: "RP1-0001", ask=lambda value: answers.pop(0) if answers else None)
+    replies["ledger_sync"] = ledger([PENDING])
+    panel.sync()
+    assert calls == [("ledger_sync", {"sn": "RP1-0001"})] and panel.sn.text() == "RP1-0001"
+    assert panel.table.rowCount() == 3 and panel.table.item(1, 2).text() == "需复测"
+    assert panel.table.item(2, 3).text() == "该机型不适用"
+
+    panel.finish()  # executor chose to go back and retest
+    assert [action for action, _ in calls] == ["ledger_sync", "ledger_sync"] and "未生成报告" in panel.status.text()
+
+    answers.append((["SYS-007"], "急停接收器待更换"))
+    replies["ledger_final_submit"] = {"receipt": {"revision": 1, "overall": "部分功能待测试"}}
+    panel.finish()
+    assert calls[-1] == ("ledger_final_submit", {"sn": "RP1-0001", "acknowledged_rows": ["SYS-007"],
+                                                 "note": "急停接收器待更换"})
+    assert "部分功能待测试" in panel.status.text()
+
+    calls.clear()
+    for blocked in (ledger(blockers=[{"row_key": "SYS-004"}]), ledger(unsent=2), ledger(state="CLOSED")):
+        replies["ledger_sync"] = blocked
+        answers.append(([], ""))
+        panel.finish()
+        assert [action for action, _ in calls] == ["ledger_sync"]
+        calls.clear()
+        answers.clear()

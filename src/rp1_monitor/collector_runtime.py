@@ -587,6 +587,49 @@ def _factory_latest(home, root, request):
     result = {"robot_id": robot_id, "sn": sn, "entries": []}
     if sn is None:
         return result
+    result["entries"] = _merge_latest(home, robot_id, sn, incoming)
+    return result
+
+
+def _results_directory(home):
+    directory = _plain_parents(home / _LATEST_DIRECTORY, home)
+    if directory.exists() and (not directory.is_dir() or directory.stat().st_uid != os.getuid()
+                               or directory.stat().st_mode & 0o077):
+        raise ValueError("机器人测试结果目录必须为当前账户私有目录")
+    return directory
+
+
+def _private_bytes(path, limit):
+    """Read a file of the private results directory; None when it does not exist."""
+    if not path.exists():
+        return None
+    info = path.stat()
+    if (path.is_symlink() or not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > limit):
+        raise ValueError("机器人测试结果文件归属、权限或长度无效")
+    return path.read_bytes()
+
+
+def _publish_private(directory, path, data):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".pending-", delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _merge_latest(home, robot_id, sn, incoming):
+    """Merge schema 1 summaries (newest per row) and return the saved entries."""
     directory = _plain_parents(home / _LATEST_DIRECTORY, home)
     digest = hashlib.sha256(_latest_bytes([robot_id, sn])).hexdigest()
     path = _plain_parents(directory / (digest + ".json"), home)
@@ -620,9 +663,9 @@ def _factory_latest(home, root, request):
         if previous is None or order > previous[0]:
             heads[entry["row_key"]] = (order, entry)
             changed = True
-    result["entries"] = [heads[key][1] for key in sorted(heads)]
+    entries = [heads[key][1] for key in sorted(heads)]
     if changed:
-        data = _latest_bytes(dict(schema=1, **result))
+        data = _latest_bytes({"schema": 1, "robot_id": robot_id, "sn": sn, "entries": entries})
         if len(heads) > 512 or len(data) > _LATEST_BYTES:
             raise ValueError("样品测试结果摘要超过机器人保存上限")
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -640,7 +683,201 @@ def _factory_latest(home, root, request):
                     os.close(fd)
             finally:
                 temporary.unlink(missing_ok=True)
-    return result
+    return entries
+
+
+# Schema 2: an archive header that survives collector reinstalls (it is not inside MANAGED)
+# and an immutable, content-addressed event file per robot and sample. Any desktop may read and
+# append; appends are unions, so the order of writers does not matter. The hash rules must
+# match rp1_monitor.factory_ledger (and the backend's ledger_core) exactly.
+_LEDGER_SCHEMA = 2
+_LEDGER_EVENTS = 4096
+_LEDGER_BYTES = 8 * 1024**2
+_LEDGER_FILE_BYTES = 9 * 1024**2  # read guard; writes stay under _LEDGER_BYTES
+_LEDGER_SUMMARY = 64 * 1024
+_LEDGER_HASHED = ("sn", "cycle_id", "row_key", "kind", "verdict", "hlc", "parents", "origin", "operator",
+                  "summary_sha256", "evidence", "legacy_record_id")
+_LEDGER_KEYS = set(_LEDGER_HASHED) | {"event_id", "summary"}
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _ledger_canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8")
+
+
+def _ledger_event(raw, sn):
+    """Check identity and content hash only; projection rules stay on the desktop and backend."""
+    if not isinstance(raw, dict) or not set(_LEDGER_HASHED) <= set(raw) or set(raw) - _LEDGER_KEYS:
+        raise ValueError("测试事件字段不完整")
+    if raw["sn"] != sn or not isinstance(raw["cycle_id"], str) or not raw["cycle_id"].startswith(sn + "#"):
+        raise ValueError("测试事件的样品或轮次与机器人档案不一致")
+    if (not isinstance(raw["row_key"], str)
+            or not re.fullmatch(r"SYS-[0-9]{3}(?:/[A-Za-z0-9_.-]{1,64})?", raw["row_key"])
+            or raw["kind"] not in ("measurement", "manual", "void")
+            or not isinstance(raw["parents"], list) or not isinstance(raw["evidence"], list)
+            or not all(isinstance(x, str) and _HEX64.fullmatch(x) for x in raw["parents"] + raw["evidence"])):
+        raise ValueError("测试事件内容无效")
+    identifier = hashlib.sha256(_ledger_canonical({k: raw[k] for k in _LEDGER_HASHED})).hexdigest()
+    if raw.get("event_id") != identifier:
+        raise ValueError("测试事件编号与内容不符，拒绝写入机器人")
+    summary = raw.get("summary")
+    if summary is not None:
+        body = _ledger_canonical(summary)
+        if len(body) > _LEDGER_SUMMARY or hashlib.sha256(body).hexdigest() != raw["summary_sha256"]:
+            raise ValueError("测试事件摘要与哈希不符或过大")
+    return {key: raw.get(key) for key in sorted(_LEDGER_KEYS)}
+
+
+def _fingerprints():
+    """os_instance_id changes on reimage; hw_fingerprint should survive it (best available source)."""
+    os_instance = None
+    try:
+        machine = Path("/etc/machine-id").read_text().strip()
+        if machine:
+            os_instance = hashlib.sha256(("rp1-os:" + machine).encode()).hexdigest()
+    except OSError:
+        pass
+    sources = [("serial", Path("/proc/device-tree/serial-number")),
+               ("serial", Path("/sys/firmware/devicetree/base/serial-number")),
+               ("product_uuid", Path("/sys/class/dmi/id/product_uuid")),
+               ("board_serial", Path("/sys/class/dmi/id/board_serial"))]
+    try:
+        nets = sorted(Path("/sys/class/net").iterdir())
+    except OSError:
+        nets = []
+    sources += [("mac", net / "address") for net in nets if (net / "device").exists()]
+    for kind, path in sources:
+        try:
+            value = path.read_bytes().replace(b"\x00", b"").strip().decode("ascii", "replace")
+        except OSError:
+            continue
+        if value and value not in {"00:00:00:00:00:00", "None", "Default string", "To be filled by O.E.M."}:
+            return os_instance, hashlib.sha256(("rp1-hw:" + kind + ":" + value).encode()).hexdigest()
+    return os_instance, None
+
+
+def _ledger_header(directory, robot_id):
+    raw = _private_bytes(directory / "identity.json", 64 * 1024)
+    if raw is None:
+        return None
+    header = json.loads(raw)
+    if (not isinstance(header, dict) or header.get("schema") != _LEDGER_SCHEMA
+            or not isinstance(header.get("archive_id"), str) or not isinstance(header.get("sn"), str)):
+        raise ValueError("机器人测试档案头格式无效")
+    if header.get("robot_id") != robot_id:
+        raise ValueError("机器人测试档案登记的机器人编号与当前连接不一致，请核对后再操作")
+    return header
+
+
+def _ledger_path(directory, robot_id, sn):
+    digest = hashlib.sha256(_latest_bytes([robot_id, sn])).hexdigest()
+    return directory / ("ledger-" + digest + ".json")
+
+
+def _ledger_events(directory, robot_id, sn):
+    raw = _private_bytes(_ledger_path(directory, robot_id, sn), _LEDGER_FILE_BYTES)
+    if raw is None:
+        return {}
+    archive = json.loads(raw)
+    if (not isinstance(archive, dict) or archive.get("schema") != _LEDGER_SCHEMA
+            or archive.get("sn") != sn or archive.get("robot_id") != robot_id
+            or not isinstance(archive.get("events"), list)):
+        raise ValueError("机器人测试事件档案身份或格式不匹配")
+    return {event["event_id"]: event for event in (_ledger_event(e, sn) for e in archive["events"])}
+
+
+def _factory_ledger(home, root, request):
+    """Read, bind, append or note a submission in the schema 2 archive under the management lock."""
+    robot_id = request["robot_id"]
+    op = request.get("op", "read")
+    if op not in {"read", "bind", "append", "note_submission"}:
+        raise ValueError("不支持的机器人测试档案操作")
+    directory = _results_directory(home)
+    header = _ledger_header(directory, robot_id)
+    os_instance, hardware = _fingerprints()
+    installed_sn = _sample_identity(home, root, robot_id) if root.exists() else None
+    now = datetime.now().astimezone().isoformat(timespec="seconds")
+    current_archive = header["archive_id"] if header else None
+    if op != "read" and request.get("expected_archive_id") != current_archive:
+        raise ValueError("机器人测试档案已被其他上位机更新，请重新读取后再操作")
+    if op == "bind":
+        sn = _validate_sample_sn(request.get("sn"))
+        reset = request.get("reset") is True or header is None
+        same_sample = header is not None and header["sn"] == sn and not reset
+        header = {
+            "schema": _LEDGER_SCHEMA, "min_reader": _LEDGER_SCHEMA, "robot_id": robot_id, "sn": sn,
+            "archive_id": str(uuid.uuid4()) if reset else header["archive_id"],
+            "created_at": now if reset else header["created_at"],
+            "os_instance_id": os_instance, "hw_fingerprint": hardware,
+            "sn_bound_at": header["sn_bound_at"] if same_sample else now,
+            "sn_bound_by": str(request.get("bound_by") or "")[:128],
+            "last_submission": header.get("last_submission") if same_sample else None,
+        }
+        _publish_private(directory, directory / "identity.json", _latest_bytes(header))
+    sn = header["sn"] if header else installed_sn
+    events = _ledger_events(directory, robot_id, sn) if sn else {}
+    if op == "append":
+        incoming = request.get("events")
+        if header is None or request.get("sn") != header["sn"]:
+            raise ValueError("机器人尚未建立测试档案或登记的SN不同，请重新读取")
+        if not isinstance(incoming, list) or not 1 <= len(incoming) <= 256:
+            raise ValueError("每次向机器人写入1到256条测试事件")
+        changed, latest = False, []
+        for raw in incoming:
+            event = _ledger_event(raw, sn)
+            known = events.get(event["event_id"])
+            if known is None or (known["summary"] is None and event["summary"] is not None):
+                events[event["event_id"]] = event
+                changed = True
+            entry = (event["summary"] or {}).get("entry")
+            if isinstance(entry, dict):
+                latest.append(entry)
+        if changed:
+            keep = request.get("cycle_id")
+            ordered = sorted(events.values(), key=lambda e: (e["hlc"][0], e["hlc"][1], str(e["hlc"][2]), e["event_id"]))
+            data = _latest_bytes({"schema": _LEDGER_SCHEMA, "robot_id": robot_id, "sn": sn, "events": ordered})
+            # Over capacity: drop the summary bodies of other cycles first; ids and verdicts stay.
+            if len(ordered) > _LEDGER_EVENTS or len(data) > _LEDGER_BYTES:
+                ordered = [e if e["cycle_id"] == keep else dict(e, summary=None) for e in ordered]
+                data = _latest_bytes({"schema": _LEDGER_SCHEMA, "robot_id": robot_id, "sn": sn, "events": ordered})
+            if len(ordered) > _LEDGER_EVENTS or len(data) > _LEDGER_BYTES:
+                raise ValueError("机器人测试事件档案超过保存上限，平台与上位机仍保留全部记录")
+            _publish_private(directory, _ledger_path(directory, robot_id, sn), data)
+            events = {e["event_id"]: e for e in ordered}
+        if latest:
+            # Derived schema 1 view for desktops that do not read schema 2 yet. The events are
+            # already saved; a summary the schema 1 rules reject only stays out of that view.
+            try:
+                _merge_latest(home, robot_id, sn, latest)
+            except ValueError:
+                pass
+    if op == "note_submission":
+        note = request.get("submission")
+        if header is None or not isinstance(note, dict):
+            raise ValueError("机器人尚未建立测试档案")
+        header = dict(header, last_submission={key: str(note.get(key) or "")[:128] for key in (
+            "cycle_id", "revision", "overall", "report_id", "submitted_at", "station_id")})
+        _publish_private(directory, directory / "identity.json", _latest_bytes(header))
+    cycle = request.get("cycle_id")
+    # Bodies only for the requested cycle keep the SSH reply bounded; ids cover every cycle.
+    selected = [e for e in events.values() if e["cycle_id"] == cycle] if cycle else []
+    legacy = []
+    if sn:
+        raw = _private_bytes(directory / (hashlib.sha256(_latest_bytes([robot_id, sn])).hexdigest() + ".json"),
+                             _LATEST_BYTES)
+        snapshot = json.loads(raw) if raw else {}
+        if snapshot.get("sn") == sn and snapshot.get("robot_id") == robot_id:
+            legacy = snapshot.get("entries") or []
+    return {
+        "robot_id": robot_id, "sn": sn, "installed_sn": installed_sn, "header": header,
+        "os_instance_id": os_instance, "hw_fingerprint": hardware,
+        "os_changed": bool(header and header.get("os_instance_id") and os_instance
+                           and header["os_instance_id"] != os_instance),
+        "event_ids": sorted(events), "events": sorted(selected, key=lambda e: e["event_id"]),
+        "cycles": sorted({e["cycle_id"] for e in events.values()}),
+        "legacy_entries": legacy,
+    }
 
 
 def _operate(request, *, _home=None):
@@ -653,7 +890,8 @@ def _operate(request, *, _home=None):
     home = home.resolve(strict=True)
     root = _plain_parents(home / MANAGED, home)
     action = request.get("action")
-    if action not in {"status", "install", "update", "start", "stop", "uninstall", "set_sample_sn", "factory-latest"}:
+    if action not in {"status", "install", "update", "start", "stop", "uninstall", "set_sample_sn", "factory-latest",
+                      "factory-ledger"}:
         raise ValueError("不支持的采集端操作")
     selected = request.get("robot_id")
     if selected is not None and (not isinstance(selected, str)
@@ -690,6 +928,8 @@ def _operate(request, *, _home=None):
             raise ValueError("另一个采集端管理操作正在进行，请稍后刷新状态") from exc
         if action == "factory-latest":
             return _factory_latest(home, root, request)
+        if action == "factory-ledger":
+            return _factory_ledger(home, root, request)
         if action in {"install", "update"}:
             return _install(root, home, request, update=action == "update")
         if action == "set_sample_sn":
@@ -758,7 +998,7 @@ def _operate(request, *, _home=None):
 
 def main(request, *, _home=None):
     report = _operate(request, _home=_home)
-    if request.get("action") == "factory-latest":
+    if request.get("action") in {"factory-latest", "factory-ledger"}:
         return report
     home = (Path(_home) if _home is not None else Path.home()).resolve(strict=True)
     identity = report.get("robot_id") or request.get("robot_id")

@@ -134,7 +134,8 @@ class CollectorManager:
 
     @staticmethod
     def request_over_ssh(transport, request):
-        limit = (9 if request["action"] == "factory-latest" else 2) * 1024**2
+        archive = request["action"] in {"factory-latest", "factory-ledger"}
+        limit = (9 if archive else 2) * 1024**2
         body = json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         if len(body) > limit:
             raise ValueError("采集端管理请求超过上限")
@@ -142,7 +143,7 @@ class CollectorManager:
         raw_out, raw_err = bytearray(), bytearray()
         try:
             channel.exec_command(_runtime_command())
-            if request["action"] == "factory-latest":
+            if archive:
                 channel.settimeout(15)
             channel.sendall(body)
             channel.shutdown_write()

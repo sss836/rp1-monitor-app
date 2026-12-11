@@ -16,7 +16,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from fastapi import Depends, Header, HTTPException, Request
@@ -90,6 +90,17 @@ class NativeRobotRequest(BaseModel):
 class FactoryLatestRequest(NativeRobotRequest):
     sn: str | None = Field(default=None, min_length=1, max_length=96)
     entries: list[dict] = Field(default_factory=list, max_length=128)
+
+
+class FactoryLedgerRequest(NativeRobotRequest):
+    op: Literal["read", "bind", "append", "note_submission"] = "read"
+    sn: str | None = Field(default=None, min_length=1, max_length=96)
+    cycle_id: str | None = Field(default=None, min_length=3, max_length=110)
+    expected_archive_id: str | None = Field(default=None, max_length=64)
+    reset: bool = False
+    bound_by: str | None = Field(default=None, max_length=128)
+    events: list[dict] = Field(default_factory=list, max_length=256)
+    submission: dict | None = Field(default=None, max_length=8)
 
 
 class MotorParameterRequest(NativeRobotRequest):
@@ -387,6 +398,32 @@ class StationManager:
         if (result.get("robot_id") != query.robot_id or (query.sn is not None and result.get("sn") != query.sn)
                 or "sn" not in result or not isinstance(result.get("entries"), list)):
             raise ValueError("机器人返回的测试结果身份或格式不匹配")
+        return result
+
+    def factory_ledger(self, query):
+        """Schema 2 robot archive: header with identity plus content-addressed test events."""
+        from .collector_manager import CollectorManager
+        from .factory_client import FactoryClient
+
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url, require_robo=False)
+            tunnel = connection.tunnel
+        identity = FactoryClient(tunnel.url, timeout=5).probe()
+        if (identity.get("robot_id"), identity.get("source_kind")) != (query.robot_id, "ros2"):
+            raise ValueError("采集端的机器人身份或来源已变更，请重新连接后读取测试档案")
+        request = {"action": "factory-ledger", "robot_id": query.robot_id, "op": query.op}
+        for key in ("sn", "cycle_id", "expected_archive_id", "bound_by", "submission"):
+            if getattr(query, key) is not None:
+                request[key] = getattr(query, key)
+        if query.op != "read":
+            request["expected_archive_id"] = query.expected_archive_id
+        if query.op == "append":
+            request["events"] = query.events
+        if query.reset:
+            request["reset"] = True
+        result = CollectorManager.request_over_ssh(tunnel.transport, request)
+        if result.get("robot_id") != query.robot_id or not isinstance(result.get("events"), list):
+            raise ValueError("机器人返回的测试档案身份或格式不匹配")
         return result
 
     def deploy_connection(self, robot_id, relay_url):
@@ -741,6 +778,16 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         except Exception:
             raise failure("factory_latest", "E-FACTORY-LATEST", 503,
                           "机器人测试结果同步回执未确认，请重新读取", query.robot_id) from None
+
+    @app.post("/api/v1/station/factory-ledger", dependencies=[Depends(reader)])
+    def factory_ledger(query: FactoryLedgerRequest):
+        try:
+            return manager.factory_ledger(query)
+        except ValueError as error:
+            raise failure("factory_ledger", "E-FACTORY-LEDGER", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("factory_ledger", "E-FACTORY-LEDGER", 503,
+                          "机器人测试档案回执未确认，请重新读取", query.robot_id) from None
 
     @app.get("/api/v1/station/deploy-connection", dependencies=[Depends(reader)])
     def deploy_connection(robot_id: RobotId, relay_url: str):

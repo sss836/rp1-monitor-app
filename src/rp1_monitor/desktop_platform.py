@@ -746,6 +746,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
         task_actions.addStretch()
         tasks_layout.addLayout(task_actions)
         self.workspace_tabs.addTab(tasks, "待传任务")
+        from .desktop_ledger import LedgerPanel
+
+        ledger, ledger_layout = card("整机测试台账", "")
+        self.ledger_panel = LedgerPanel(self.request, lambda: getattr(self.factory_panel, "sn", ""), ledger)
+        ledger_layout.addWidget(self.ledger_panel, 1)
+        self.ledger_tab_index = self.workspace_tabs.addTab(ledger, "整机测试台账")
         layout.addWidget(self.workspace_tabs, 1)
         footer = QHBoxLayout()
         footer.addWidget(text("本地工作持续运行；平台提交使用当前登录账号。", "cardHint"), 1)
@@ -1172,6 +1178,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
                                               and valid_report_uploader(self.factory_uploader.text()))
         self.factory_submit_button.setToolTip("工厂整机结果请登录量产测试系统上传" if self.session.get("system") == "RD" else "")
         self.research_submit_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
+        self.ledger_panel.set_available(idle and valid and self.session.get("system") == "MFG"
+                                        and bool(self.session.get("can_submit_factory")))
+        self.workspace_tabs.setTabVisible(self.ledger_tab_index, self.domain == "FACTORY")
         self.records_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
         self.export_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
         self.setup_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
