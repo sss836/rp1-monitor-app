@@ -21,17 +21,24 @@ def default_bundle_path():
     return path if path.is_file() else None
 
 
-def _runtime_command(*, deployment=False):
+# Reviewed standard-library helpers that a runtime action imports as ``rp1_monitor.<name>``.
+RUNTIME_HELPERS = {"capture-deployment": ("deploy_revision",), "mtbf-journal": ("mtbf_events",)}
+
+
+def _runtime_command(*, deployment=False, helpers=()):
     source = Path(__file__).with_name("collector_runtime.py").read_bytes()
     encoded = base64.b64encode(source).decode("ascii")
     modules = ""
-    if deployment:
-        helper = base64.b64encode(Path(__file__).with_name("deploy_revision.py").read_bytes()).decode("ascii")
-        modules = (
-            "import types\n"
-            "pkg=types.ModuleType('rp1_monitor'); pkg.__path__=[]; sys.modules[pkg.__name__]=pkg\n"
-            "mod=types.ModuleType('rp1_monitor.deploy_revision'); sys.modules[mod.__name__]=mod\n"
-            f"exec(compile(base64.b64decode('{helper}'),'<rp1-deploy-revision>','exec'),mod.__dict__)\n"
+    names = (("deploy_revision",) if deployment else ()) + tuple(helpers)
+    if names:
+        modules = ("import types\n"
+                   "pkg=types.ModuleType('rp1_monitor'); pkg.__path__=[]; sys.modules[pkg.__name__]=pkg\n")
+    for name in names:
+        helper = base64.b64encode(Path(__file__).with_name(name + ".py").read_bytes()).decode("ascii")
+        tag = name.replace("_", "-")
+        modules += (
+            f"mod=types.ModuleType('rp1_monitor.{name}'); sys.modules[mod.__name__]=mod\n"
+            f"exec(compile(base64.b64decode('{helper}'),'<rp1-{tag}>','exec'),mod.__dict__)\n"
         )
     # Only the constant reviewed helper is shell-quoted; requests use stdin JSON.
     code = (
@@ -143,7 +150,7 @@ class CollectorManager:
 
     @staticmethod
     def request_over_ssh(transport, request):
-        archive = request["action"] in {"factory-latest", "factory-ledger"}
+        archive = request["action"] in {"factory-latest", "factory-ledger", "mtbf-journal"}
         limit = (9 if archive else 2) * 1024**2
         body = json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         if len(body) > limit:
@@ -152,7 +159,7 @@ class CollectorManager:
         raw_out, raw_err = bytearray(), bytearray()
         try:
             capture = request["action"] == "capture-deployment"
-            channel.exec_command(_runtime_command(deployment=True) if capture else _runtime_command())
+            channel.exec_command(_runtime_command(helpers=RUNTIME_HELPERS.get(request["action"], ())))
             if archive or capture:
                 channel.settimeout(15)
             channel.sendall(body)

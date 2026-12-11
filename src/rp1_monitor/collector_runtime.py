@@ -924,6 +924,122 @@ def _factory_ledger(home, root, request):
     }
 
 
+# MTBF run journal of rp1_robot 0.4.3 (``rp1_robot.mtbf_journal``): one append-only JSON Lines
+# file per robot beside the factory archive, outside the removable install. The observer appends
+# under the same flock, so a desktop may read it or restore events (after a reimage) at any time.
+# Event rules come from ``rp1_monitor.mtbf_events``, which the manager sends with this action.
+_MTBF_DIRECTORY = _LATEST_DIRECTORY + "/mtbf"
+_MTBF_BYTES = 64 * 1024**2
+_MTBF_PAGE = 2000
+_MTBF_BATCH = 256
+
+
+def _mtbf_private(path, kind):
+    info = os.lstat(path)
+    if not kind(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("MTBF运行日志目录或文件必须为当前账户私有")
+    return info
+
+
+def _mtbf_load(path, robot_id, validate):
+    """(events, size of the complete prefix); a torn last line from power loss is ignored."""
+    if not os.path.lexists(path):
+        return [], 0
+    info = _mtbf_private(path, stat.S_ISREG)
+    if info.st_nlink != 1 or info.st_size > _MTBF_BYTES:
+        raise ValueError("MTBF运行日志文件链接数或大小无效")
+    raw = path.read_bytes()
+    complete = raw.rfind(b"\n") + 1
+    events = []
+    for number, line in enumerate(raw[:complete].splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            event = validate(json.loads(line))
+        except ValueError as exc:
+            raise ValueError(f"MTBF运行日志第{number}行损坏：{exc}") from None
+        if event["robot_id"] != robot_id:
+            raise ValueError("MTBF运行日志包含其他机器人的事件")
+        events.append(event)
+    return events, complete
+
+
+def _mtbf_journal(home, request):
+    """Read one page of the run journal, or union-append restored events to it."""
+    from .mtbf_events import canonical, journal_name, validate
+
+    robot_id = request["robot_id"]
+    op = request.get("op", "read")
+    offset, limit = request.get("offset", 0), request.get("limit", _MTBF_PAGE)
+    if op not in {"read", "append"}:
+        raise ValueError("不支持的MTBF运行日志操作")
+    if any(not isinstance(value, int) or isinstance(value, bool) for value in (offset, limit)) or (
+            offset < 0 or not 1 <= limit <= _MTBF_PAGE):
+        raise ValueError("MTBF运行日志分页参数无效")
+    incoming = []
+    if op == "append":
+        raw = request.get("events")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= _MTBF_BATCH:
+            raise ValueError("每次向机器人写入1到256条MTBF运行事件")
+        incoming = [validate(event) for event in raw]
+        if any(event["robot_id"] != robot_id for event in incoming):
+            raise ValueError("MTBF运行事件不属于该机器人，未写入")
+    parent = _plain_parents(home / _LATEST_DIRECTORY, home)
+    directory = _plain_parents(home / _MTBF_DIRECTORY, home)
+    path = directory / journal_name(robot_id)
+    result = {"robot_id": robot_id, "journal": path.name, "offset": offset}
+    if not directory.exists():
+        if op == "read":
+            return {**result, "exists": False, "total": 0, "events": []}
+        if not parent.exists():
+            parent.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700)
+    _mtbf_private(directory, stat.S_ISDIR)
+    lock = directory / ".journal.lock"
+    if lock.is_symlink():
+        raise ValueError("MTBF运行日志锁路径不安全")
+    with lock.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        events, complete = _mtbf_load(path, robot_id, validate)
+        known = {event["event_id"]: event for event in events}
+        added = []
+        for event in incoming:
+            prior = known.get(event["event_id"])
+            if prior is not None:
+                if prior != event:
+                    raise ValueError("同一MTBF事件编号携带不同内容，未写入机器人")
+                continue
+            known[event["event_id"]] = event
+            added.append(event)
+        if added:
+            payload = memoryview(b"".join(canonical(event) + b"\n" for event in added))
+            if complete + len(payload) > _MTBF_BYTES:
+                raise ValueError("MTBF运行日志超过机器人保存上限，上位机与平台仍保留全部记录")
+            created = not path.exists()
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            try:
+                os.ftruncate(fd, complete)
+                os.lseek(fd, complete, os.SEEK_SET)
+                while payload:
+                    payload = payload[os.write(fd, payload):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if created:
+                fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+            events += added
+    if op == "append":
+        # Every incoming event is on the robot now (it was there already, or was just added).
+        return {**result, "exists": True, "total": len(events), "events": [],
+                "added": [event["event_id"] for event in added],
+                "confirmed": [event["event_id"] for event in incoming]}
+    return {**result, "exists": True, "total": len(events), "events": events[offset:offset + limit]}
+
+
 def _operate(request, *, _home=None):
     """Return a result dictionary; failures raise and never run arbitrary shell input."""
     if not isinstance(request, dict):
@@ -935,7 +1051,7 @@ def _operate(request, *, _home=None):
     root = _plain_parents(home / MANAGED, home)
     action = request.get("action")
     if action not in {"status", "install", "update", "start", "stop", "uninstall", "set_sample_sn", "factory-latest",
-                      "factory-ledger", "capture-deployment"}:
+                      "factory-ledger", "capture-deployment", "mtbf-journal"}:
         raise ValueError("不支持的采集端操作")
     selected = request.get("robot_id")
     if selected is not None and (not isinstance(selected, str)
@@ -976,6 +1092,8 @@ def _operate(request, *, _home=None):
             return _factory_latest(home, root, request)
         if action == "factory-ledger":
             return _factory_ledger(home, root, request)
+        if action == "mtbf-journal":
+            return _mtbf_journal(home, request)
         if action in {"install", "update"}:
             return _install(root, home, request, update=action == "update")
         if action == "set_sample_sn":
@@ -1044,7 +1162,7 @@ def _operate(request, *, _home=None):
 
 def main(request, *, _home=None):
     report = _operate(request, _home=_home)
-    if request.get("action") in {"factory-latest", "factory-ledger", "capture-deployment"}:
+    if request.get("action") in {"factory-latest", "factory-ledger", "capture-deployment", "mtbf-journal"}:
         return report
     home = (Path(_home) if _home is not None else Path.home()).resolve(strict=True)
     identity = report.get("robot_id") or request.get("robot_id")

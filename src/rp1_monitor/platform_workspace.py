@@ -37,6 +37,7 @@ from .recording_export import (
 
 CONTEXT_KEYS = {"campaign_id", "cycle_id", "segment_id", "asset_id", "configuration_id", "test_case_version_id", "station_id"}
 VERIFY_KEYS = {"tester", "station_id", "verdict", "notes", "declared_started_at", "declared_ended_at", "declared_active_seconds", "declared_completed_cycles", "declared_exception_count", "discrepancy_reason"}
+MTBF_ACTIONS = {"mtbf_view", "mtbf_sync", "mtbf_start", "mtbf_end"}
 CHUNK_BYTES = 4 * 1024**2
 MAX_PENDING_BYTES = 64 * 1024**3
 
@@ -228,6 +229,9 @@ class NativePlatformService:
             self.workstation_type = client.workstation_type
             self.client.cancel_event = self._event
             return {"url": self.client.base_url}
+        if action in MTBF_ACTIONS:
+            # Robot and this desktop work without a platform login; see _mtbf.
+            return self._mtbf(action, p)
         if self.client is None:
             raise NativePlatformError("platform_not_configured")
         if action == "login":
@@ -414,6 +418,60 @@ class NativePlatformService:
                 error = NativePlatformError(exc.code)
                 error.message = exc.message
                 raise error from None
+
+    def _mtbf(self, action, p):
+        """MTBF run records: the robot and this desktop always, the platform with a research session.
+
+        Start and end act on the robot's run recording only, never on a policy or motor. Records
+        are unverified operating time; formal MTBF still needs a verified, approved archive.
+        """
+        from . import ledger_sync, mtbf_sync
+
+        session = self.session()
+        user = session.get("user") or {}
+        online = bool(self.client is not None and session["authenticated"] and not user.get("must_change_password")
+                      and session.get("system") != "MFG")
+        plan_code = str(p.get("plan_code") or "").strip()[:64]
+        result = {}
+        try:
+            context = mtbf_sync.robot_context(p.get("robot"))
+            if action in {"mtbf_start", "mtbf_end"} and context is None:
+                raise mtbf_sync.MtbfSyncError("mtbf_robot_required", "请先在设备连接中接入真实机器人，再开始或结束运行段")
+            with closing(self._records_store()) as store:
+                mtbf_sync.ensure(store)
+                if action == "mtbf_start":
+                    plan = mtbf_sync._plan(store, plan_code) or {}
+                    operator = str(p.get("operator") or "").strip() or user.get("display_name") or user.get("username") or ""
+                    result["run"] = mtbf_sync.start(
+                        context, plan_code=plan_code, action=p.get("action"), scene=str(p.get("scene") or ""),
+                        sn=str(plan.get("serial_number") or ""), operator=str(operator),
+                        station=ledger_sync.origin_of(store))
+                elif action == "mtbf_end":
+                    result["run"] = mtbf_sync.end(context, p.get("segment_id"), p.get("reason") or "normal")
+                listing = None
+                if context is not None and action != "mtbf_view":
+                    result["robot"], listing = mtbf_sync.robot_step(store, context)
+                if online and action != "mtbf_view":
+                    cancelled(self._event)
+                    try:
+                        state = mtbf_sync.sync_backend(
+                            store, self.client, robot_ids=[context["robot_id"]] if context else [],
+                            plan_codes=[plan_code] if plan_code else [],
+                            upload=bool(session.get("can_submit_research")))
+                    except BridgeError as exc:
+                        state = {"state": "error", "code": exc.code, "message": getattr(exc, "message", exc.code)}
+                    except mtbf_sync.MtbfSyncError as exc:
+                        state = {"state": "error", "code": exc.code, "message": exc.message}
+                    mtbf_sync.remember_status(store, "platform", "platform", state)
+                    result["platform"] = state
+                view = mtbf_sync.view(store, robot_id=context["robot_id"] if context else None,
+                                      plan_code=plan_code or None, listing=listing)
+                return {**result, "mtbf": view | {"online": online,
+                                                   "can_upload": online and bool(session.get("can_submit_research"))}}
+        except mtbf_sync.MtbfSyncError as exc:
+            error = NativePlatformError(exc.code)
+            error.message = exc.message
+            raise error from None
 
     def _factory_submit(self, p):
         if self.session().get("system") != "MFG":

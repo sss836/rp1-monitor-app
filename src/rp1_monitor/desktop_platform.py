@@ -523,6 +523,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_stack.addWidget(self.workspace)
         self.offline_history = self._build_offline_history()
         self.platform_stack.addWidget(self.offline_history)
+        self.mtbf_page = self._build_mtbf_page()
+        self.platform_stack.addWidget(self.mtbf_page)
         self.platform_stack.currentChanged.connect(self._maintenance_workbench_visibility_changed)
         layout.addWidget(self.platform_stack, 1)
         self.setCentralWidget(root)
@@ -569,7 +571,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         layout.addWidget(self.local_nav)
         self.research_nav = button("研发平台", lambda: self.select_domain("RESEARCH"), "domainNav")
         self.factory_nav = button("工厂平台", lambda: self.select_domain("FACTORY"), "domainNav")
-        for item in (self.research_nav, self.factory_nav):
+        # Research stations reach the MTBF run panel with or without a platform login.
+        self.mtbf_nav = button("MTBF 运行", self.open_mtbf, "domainNav")
+        for item in (self.research_nav, self.factory_nav, self.mtbf_nav):
             item.setCheckable(True)
             layout.addWidget(item)
         self.screen_button = button("打开大屏", self.open_bigscreen)
@@ -752,6 +756,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.ledger_panel = LedgerPanel(self.request, lambda: getattr(self.factory_panel, "sn", ""), ledger)
         ledger_layout.addWidget(self.ledger_panel, 1)
         self.ledger_tab_index = self.workspace_tabs.addTab(ledger, "整机测试台账")
+        from .desktop_mtbf import MtbfPanel
+
+        mtbf, self.mtbf_tab_layout = card("MTBF 运行", "")
+        self.mtbf_panel = MtbfPanel(self._mtbf_request, self._mtbf_robot, self._mtbf_online, mtbf)
+        self.mtbf_tab_layout.addWidget(self.mtbf_panel, 1)
+        self.mtbf_tab_index = self.workspace_tabs.addTab(mtbf, "MTBF 运行")
+        self.workspace_tabs.currentChanged.connect(self._mtbf_tab_changed)
         layout.addWidget(self.workspace_tabs, 1)
         footer = QHBoxLayout()
         footer.addWidget(text("本地工作持续运行；平台提交使用当前登录账号。", "cardHint"), 1)
@@ -1038,6 +1049,71 @@ class PlatformMonitorWindow(AppMonitorWindow):
         layout.addWidget(self.offline_table, 1)
         return page
 
+    def _build_mtbf_page(self):
+        page, self.mtbf_page_layout = card("MTBF 运行", "未登录研发平台时只与机器人和本机同步；登录后同步会把运行记录上传平台。")
+        return page
+
+    def _dock_mtbf(self, layout):
+        """One panel serves the research tab and the page used without a platform login."""
+        panel = self.mtbf_panel
+        if panel.parentWidget() is layout.parentWidget():
+            return
+        previous = panel.parentWidget().layout() if panel.parentWidget() else None
+        if previous is not None:
+            previous.removeWidget(panel)
+        layout.addWidget(panel, 1)
+        panel.show()
+
+    def _mtbf_tab_changed(self, index):
+        if getattr(self, "mtbf_tab_index", None) == index:
+            self._dock_mtbf(self.mtbf_tab_layout)
+            if self.platform_ready:
+                self.mtbf_panel.refresh()
+        if self.platform_ready:
+            self._update_platform_actions()
+
+    def open_mtbf(self):
+        user = self.session.get("user") or {}
+        if (self._valid_session() and self.session.get("system") != "MFG" and user.get("role") != "FACTORY_REVIEWER"
+                and self.platform_worker is None):
+            self.select_domain("RESEARCH")
+            if self.workspace_tabs.currentIndex() == self.mtbf_tab_index:
+                self._mtbf_tab_changed(self.mtbf_tab_index)
+            else:
+                self.workspace_tabs.setCurrentIndex(self.mtbf_tab_index)
+            return
+        self.account_dialog.hide()
+        self._dock_mtbf(self.mtbf_page_layout)
+        self.platform_stack.setCurrentWidget(self.mtbf_page)
+        self._update_platform_actions()
+        self.mtbf_panel.refresh()
+
+    def _mtbf_robot(self):
+        """Station context of the connected real robot, or None (not connected or simulated)."""
+        frame = self.last_frame if isinstance(self.last_frame, dict) else {}
+        if (frame.get("source_kind") != "ros2" or (frame.get("upload") or {}).get("collector_connected") is False
+                or not self.last_received or time.monotonic() - self.last_received > 5):
+            return None
+        context = self.calibration_connection()
+        if not context.get("connected") or not self.station_url or not self.station_token_file:
+            return None
+        return {"robot_id": context["robot_id"], "relay_url": context["relay_url"],
+                "station_url": self.station_url, "station_token_file": str(self.station_token_file)}
+
+    def _mtbf_online(self):
+        return self._valid_session() and self.session.get("system") != "MFG"
+
+    def _mtbf_request(self, action, payload, callback):
+        # A local operation, so the robot and this desktop stay usable without a platform login;
+        # the service adds the platform only for a valid research session.
+        frozen = deepcopy(payload)
+
+        def done(value):
+            callback(value)
+            self.platform_notice.setText("")
+
+        return self.request(action, frozen, done, local_operation=lambda: self.platform_service.operation(action, frozen))
+
     def _valid_session(self):
         user = self.session.get("user") or {}
         try:
@@ -1181,6 +1257,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.ledger_panel.set_available(idle and valid and self.session.get("system") == "MFG"
                                         and bool(self.session.get("can_submit_factory")))
         self.workspace_tabs.setTabVisible(self.ledger_tab_index, self.domain == "FACTORY")
+        self.mtbf_panel.set_available(idle)
+        self.workspace_tabs.setTabVisible(self.mtbf_tab_index, self.domain == "RESEARCH")
+        self.mtbf_nav.setVisible(self.workstation_type == "RD")
+        self.mtbf_nav.setEnabled(not self._platform_closing)
+        self.mtbf_nav.setChecked(self.platform_stack.currentWidget() is self.mtbf_page or (
+            in_domain and self.domain == "RESEARCH" and self.workspace_tabs.currentIndex() == self.mtbf_tab_index))
         self.records_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
         self.export_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
         self.setup_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))

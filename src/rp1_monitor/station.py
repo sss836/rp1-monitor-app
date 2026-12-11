@@ -108,6 +108,20 @@ class FactoryLedgerRequest(NativeRobotRequest):
     submission: dict | None = Field(default=None, max_length=8)
 
 
+class MtbfJournalRequest(NativeRobotRequest):
+    op: Literal["read", "append"] = "read"
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=1000, ge=1, le=2000)
+    events: list[dict] = Field(default_factory=list, max_length=256)
+
+
+class MtbfRunRequest(NativeRobotRequest):
+    op: Literal["list", "start", "end"] = "list"
+    run: dict | None = Field(default=None, max_length=9)
+    segment_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+    reason: Literal["normal", "interrupted"] = "normal"
+
+
 class MotorParameterRequest(NativeRobotRequest):
     request: dict = Field(max_length=12)
     sudo_password: SecretStr = Field(min_length=1, max_length=4096)
@@ -445,6 +459,48 @@ class StationManager:
         if result.get("robot_id") != query.robot_id or not isinstance(result.get("events"), list):
             raise ValueError("机器人返回的测试档案身份或格式不匹配")
         return result
+
+    def _mtbf_tunnel(self, query):
+        from .factory_client import FactoryClient
+
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url, require_robo=False)
+            tunnel = connection.tunnel
+        identity = FactoryClient(tunnel.url, timeout=5).probe()
+        if (identity.get("robot_id"), identity.get("source_kind")) != (query.robot_id, "ros2"):
+            raise ValueError("采集端的机器人身份或来源已变更，请重新连接后再操作MTBF运行记录")
+        return tunnel
+
+    def mtbf_journal(self, query):
+        """The robot's MTBF run journal over SSH; works whether or not a run is active."""
+        from .collector_manager import CollectorManager
+
+        tunnel = self._mtbf_tunnel(query)
+        request = {"action": "mtbf-journal", "robot_id": query.robot_id, "op": query.op,
+                   "offset": query.offset, "limit": query.limit}
+        if query.op == "append":
+            request["events"] = query.events
+        result = CollectorManager.request_over_ssh(tunnel.transport, request)
+        if (result.get("robot_id") != query.robot_id or not isinstance(result.get("events"), list)
+                or not isinstance(result.get("total"), int)):
+            raise ValueError("机器人返回的MTBF运行日志身份或格式不匹配")
+        return result
+
+    def mtbf_runs(self, query):
+        """Start, end or list run segments on the observer; ending never stops a policy."""
+        from .mtbf_sync import RobotMtbfClient
+
+        tunnel = self._mtbf_tunnel(query)
+        client = RobotMtbfClient(tunnel.url)
+        if query.op == "start":
+            if not query.run:
+                raise ValueError("开始运行段需要计划、动作和场景")
+            return client.start(query.run)
+        if query.op == "end":
+            if not query.segment_id:
+                raise ValueError("结束运行段需要运行段编号")
+            return client.end(query.segment_id, query.reason)
+        return client.runs()
 
     def deploy_connection(self, robot_id, relay_url):
         from .factory_client import FactoryClient
@@ -826,6 +882,31 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         except Exception:
             raise failure("factory_ledger", "E-FACTORY-LEDGER", 503,
                           "机器人测试档案回执未确认，请重新读取", query.robot_id) from None
+
+    @app.post("/api/v1/station/mtbf-journal", dependencies=[Depends(reader)])
+    def mtbf_journal(query: MtbfJournalRequest):
+        try:
+            return manager.mtbf_journal(query)
+        except ValueError as error:
+            raise failure("mtbf_journal", "E-MTBF-JOURNAL", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("mtbf_journal", "E-MTBF-JOURNAL", 503,
+                          "机器人MTBF运行日志回执未确认，请重新同步", query.robot_id) from None
+
+    @app.post("/api/v1/station/mtbf-runs", dependencies=[Depends(reader)])
+    def mtbf_runs(query: MtbfRunRequest):
+        from .factory_client import FactoryClientError
+
+        try:
+            return manager.mtbf_runs(query)
+        except FactoryClientError as error:
+            raise failure("mtbf_runs", "E-MTBF-RUN", error.status_code if error.status_code < 500 else 503,
+                          str(error), query.robot_id) from None
+        except ValueError as error:
+            raise failure("mtbf_runs", "E-MTBF-RUN", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("mtbf_runs", "E-MTBF-RUN", 503,
+                          "机器人MTBF运行段回执未确认，请同步后核对当前运行段", query.robot_id) from None
 
     @app.get("/api/v1/station/deploy-connection", dependencies=[Depends(reader)])
     def deploy_connection(robot_id: RobotId, relay_url: str):
