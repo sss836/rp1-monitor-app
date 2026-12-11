@@ -21,13 +21,22 @@ def default_bundle_path():
     return path if path.is_file() else None
 
 
-def _runtime_command():
+def _runtime_command(*, deployment=False):
     source = Path(__file__).with_name("collector_runtime.py").read_bytes()
     encoded = base64.b64encode(source).decode("ascii")
+    modules = ""
+    if deployment:
+        helper = base64.b64encode(Path(__file__).with_name("deploy_revision.py").read_bytes()).decode("ascii")
+        modules = (
+            "import types\n"
+            "pkg=types.ModuleType('rp1_monitor'); pkg.__path__=[]; sys.modules[pkg.__name__]=pkg\n"
+            "mod=types.ModuleType('rp1_monitor.deploy_revision'); sys.modules[mod.__name__]=mod\n"
+            f"exec(compile(base64.b64decode('{helper}'),'<rp1-deploy-revision>','exec'),mod.__dict__)\n"
+        )
     # Only the constant reviewed helper is shell-quoted; requests use stdin JSON.
     code = (
-        "import base64,json,sys\nnamespace={'__name__':'rp1_collector_runtime'}\n"
-        f"exec(compile(base64.b64decode('{encoded}'),'<rp1-collector-manager>','exec'),namespace)\n"
+        "import base64,json,sys\nnamespace={'__name__':'rp1_collector_runtime','__package__':'rp1_monitor'}\n"
+        f"{modules}exec(compile(base64.b64decode('{encoded}'),'<rp1-collector-manager>','exec'),namespace)\n"
         "try:\n"
         " request=json.loads(sys.stdin.read())\n result=namespace['main'](request)\n"
         "except Exception as error:\n result={'ok':False,'error':str(error)}\n"
@@ -142,12 +151,14 @@ class CollectorManager:
         channel = transport.open_session(timeout=10)
         raw_out, raw_err = bytearray(), bytearray()
         try:
-            channel.exec_command(_runtime_command())
-            if archive:
+            capture = request["action"] == "capture-deployment"
+            channel.exec_command(_runtime_command(deployment=True) if capture else _runtime_command())
+            if archive or capture:
                 channel.settimeout(15)
             channel.sendall(body)
             channel.shutdown_write()
-            deadline = time.monotonic() + (240 if request["action"] in {"install", "update"} else 45)
+            timeout = 240 if request["action"] in {"install", "update"} else 45
+            deadline = time.monotonic() + (150 if capture else timeout)
             while True:
                 if channel.recv_ready():
                     raw_out.extend(channel.recv(65536))

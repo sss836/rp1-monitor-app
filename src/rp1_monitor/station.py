@@ -87,6 +87,11 @@ class NativeRobotRequest(BaseModel):
     relay_url: str = Field(min_length=10, max_length=256)
 
 
+class DeploymentCaptureRequest(NativeRobotRequest):
+    sn: str = Field(min_length=1, max_length=96)
+    capture_id: str = Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+
+
 class FactoryLatestRequest(NativeRobotRequest):
     sn: str | None = Field(default=None, min_length=1, max_length=96)
     entries: list[dict] = Field(default_factory=list, max_length=128)
@@ -401,12 +406,15 @@ class StationManager:
         return result
 
     def deploy_revision(self, query):
-        from .factory_deploy_revision import read_ssh
+        from .factory_deploy_revision import capture_ssh, read_ssh
 
         with self.state_lock:
             connection = self._authenticated_connection(query.robot_id, query.relay_url, require_robo=False)
             tunnel = connection.tunnel
-        revision = read_ssh(tunnel, query.robot_id)
+        if isinstance(query, DeploymentCaptureRequest):
+            revision = capture_ssh(tunnel, query.robot_id, query.sn, query.capture_id)
+        else:
+            revision = read_ssh(tunnel, query.robot_id)
         with self.state_lock:
             if self.connections.get(query.robot_id) is not connection or connection.tunnel is not tunnel:
                 raise ValueError("读取期间机器人连接已变化，请重试")
@@ -799,6 +807,15 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
             raise failure("deploy_revision", "E-DEPLOY-READ", 409, str(error), query.robot_id) from None
         except Exception:
             raise failure("deploy_revision", "E-DEPLOY-READ", 503, "读取部署版本失败，请检查机器人连接", query.robot_id) from None
+
+    @app.post("/api/v1/station/deploy-revision/captures", dependencies=[Depends(reader)])
+    def capture_deployment(query: DeploymentCaptureRequest):
+        try:
+            return manager.deploy_revision(query)
+        except ValueError as error:
+            raise failure("capture_deployment", "E-DEPLOY-SAVE", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("capture_deployment", "E-DEPLOY-SAVE", 503, "机器人保存回执未确认，请重连后核对", query.robot_id) from None
 
     @app.post("/api/v1/station/factory-ledger", dependencies=[Depends(reader)])
     def factory_ledger(query: FactoryLedgerRequest):

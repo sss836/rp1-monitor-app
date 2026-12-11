@@ -1328,7 +1328,15 @@ class FactoryPanel(QScrollArea):
             self.notice.setText("请打开样品 SN，并在设备设置连接对应机器人。")
             return
         ledger_sync.ensure(self.store)
-        cycle = ledger_sync.current_cycle(self.store, sn)[0]
+        cycle, status, _ = ledger_sync.current_cycle(self.store, sn)
+        if status == "CLOSED":
+            self.notice.setText("测试轮次已关闭，请重新同步台账。")
+            return
+        binding = self.store.sn_identity(sn)
+        if binding and binding != {"robot_id": robot, "source_kind": "ros2"}:
+            self.notice.setText("所选 SN 与已连接机器人不匹配，请核对后再同步。")
+            return
+        manufacturing = not self.store.free_test and self.store.sn_domain(sn)["system"] == "MFG"
         keys = ("robot_id", "relay_url", "generation", "station_url", "tunnel")
 
         def saved(value):
@@ -1337,8 +1345,18 @@ class FactoryPanel(QScrollArea):
                 raise ValueError("SN 或机器人连接已切换，请重新读取")
             revision.record(self.store, sn, robot, value, cycle)
             self.deploy_revision_label.setText("部署版本　" + revision.describe(value))
-            self.notice.setText(f"已保存 {sn} 本次读取的部署版本。")
-        self._job(lambda: revision.request_read(context), saved, progress="正在读取机器人部署版本…",
+            if not manufacturing:
+                self.notice.setText(f"已保存 {sn} 本次读取的部署版本。")
+            elif value["source"] in ("git", "scp_manifest"):
+                self.notice.setText(f"已保存 {sn} 的部署版本到机器人版本库和本机台账。")
+            else:
+                self.notice.setText(f"{sn} 本次读数待复核，已保存在本机。机器人保留上次核实的版本。")
+        def read():
+            if manufacturing:
+                return revision.request_capture(context, sn)
+            return revision.request_read(context)
+
+        self._job(read, saved, progress="正在同步机器人部署版本…",
                   on_error=lambda exc: self.notice.setText(f"读取部署版本失败：{exc}"))
 
     def test_light(self):

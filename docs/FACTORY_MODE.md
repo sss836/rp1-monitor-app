@@ -137,3 +137,17 @@ SYS-004 实际结果随整机 SN 的 CSV 提交，包含参数版本、实测值
     python3 /opt/rp1-monitor-app/source/src/rp1_monitor/deploy_revision.py ~/roboparty_deploy
 
 生成的 RP1-DEPLOY-REVISION.json 位于源码目录顶层。传输时保留隐藏的跟踪文件、符号链接及执行位。机器人端会逐个核对清单中的 Git 跟踪文件（包括已初始化的子模块）。该校验范围为跟踪的源码。顶层 build、install、log 构建产物不参与额外文件检查。其他额外源码会导致核验失败。若仓库有符号链接，可先用 tar 打包，再用 scp 传包并在机器人上解包，以保留链接和执行位。缺清单或校验不符的读数会如实进入本次报告。操作员可以在修正部署后再次读取。
+
+量产工位每次点击「同步部署版本」会在机器人本机再次核对机器人编号、已登记 SN 和当前源码。核实成功后，机器人先将完整提交号、来源、SN、机器人编号和带时区时间追加到 SSH 登录用户的 `~/.local/share/rp1-factory-results/deploy-versions.sqlite`，上位机收到回执后保存本地测试记录。更新源码、重新启动机器人或更换上位机，均不会主动登记或改写历史。缺少源码、清单不匹配或工作区有修改时，上位机显示本次待复核读数，机器人保留上次核实的登记。
+
+交付前完成最后一次同步，再按原流程提交出厂报告。出厂报告首页保留本次提交的部署号。若售后也使用量产上位机显式同步过，可用出厂报告中的提交号和 SN 核对机器人库里的历史。旧版本软件没有这份专用数据库；历史出厂版本以当时报告为依据，系统没有根据今天的源码回填历史。
+
+可在机器人本机以工位 SSH 使用的 Linux 账号只读查询（若已安装 sqlite3）：
+
+    sqlite3 -readonly -header -column ~/.local/share/rp1-factory-results/deploy-versions.sqlite 'SELECT sn, commit_id, source, recorded_at FROM deploy_versions ORDER BY seq DESC LIMIT 1;'
+
+去掉 `LIMIT 1` 可查看全部历史。只有 Python 3 的机器人也可以查询：
+
+    python3 -c 'import sqlite3,pathlib; p=pathlib.Path.home()/".local/share/rp1-factory-results/deploy-versions.sqlite"; db=sqlite3.connect(p.as_uri()+"?mode=ro",uri=True); print(db.execute("SELECT sn,commit_id,recorded_at FROM deploy_versions ORDER BY seq DESC LIMIT 1").fetchone())'
+
+整盘重刷需要随持久数据备份和恢复此数据库。上位机和后台原有按 SN 同步及正式报告流程继续适用。

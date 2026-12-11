@@ -14,6 +14,7 @@ import re
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -787,6 +788,49 @@ def _ledger_events(directory, robot_id, sn):
     return {event["event_id"]: event for event in (_ledger_event(e, sn) for e in archive["events"])}
 
 
+def _capture_deployment(home, root, request):
+    """Persist verified observations on this robot, independently of the deployed checkout."""
+    from .deploy_revision import inspect
+
+    sn = _validate_sample_sn(request.get("sn"))
+    robot = request["robot_id"]
+    capture_id = str(uuid.UUID(request["capture_id"]))
+    directory = _results_directory(home)
+    header = _ledger_header(directory, robot)
+    bindings = {value for value in (_sample_identity(home, root, robot), (header or {}).get("sn")) if value}
+    if bindings != {sn}:
+        raise ValueError("请核对机器人已登记的样品 SN 与当前上位机所选 SN 一致")
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = _plain_parents(directory / "deploy-versions.sqlite", home)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1):
+            raise ValueError("机器人部署版本库的归属或权限异常")
+    finally:
+        os.close(fd)
+    with contextlib.closing(sqlite3.connect(path)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS deploy_versions(
+            seq INTEGER PRIMARY KEY, capture_id TEXT NOT NULL UNIQUE,
+            sn TEXT NOT NULL, robot_id TEXT NOT NULL, commit_id TEXT NOT NULL,
+            source TEXT NOT NULL, recorded_at TEXT NOT NULL)""")
+        saved = db.execute("SELECT sn,robot_id,commit_id,source FROM deploy_versions WHERE capture_id=?",
+                           (capture_id,)).fetchone()
+        if saved:
+            if saved[:2] != (sn, robot):
+                raise ValueError("部署版本回执与 SN 或机器人不一致")
+            value = {"commit_id": saved[2], "source": saved[3]}
+        else:
+            value = inspect(home / "roboparty_deploy")
+            if value["source"] in ("git", "scp_manifest"):
+                db.execute("""INSERT INTO deploy_versions(capture_id,sn,robot_id,commit_id,source,recorded_at)
+                    VALUES(?,?,?,?,?,?)""", (capture_id, sn, robot, value["commit_id"], value["source"],
+                                             datetime.now().astimezone().isoformat(timespec="microseconds")))
+    return {**value, "saved_on_robot": value["source"] in ("git", "scp_manifest"),
+            "capture_id": capture_id, "sn": sn, "robot_id": robot}
+
+
 def _factory_ledger(home, root, request):
     """Read, bind, append or note a submission in the schema 2 archive under the management lock."""
     robot_id = request["robot_id"]
@@ -891,7 +935,7 @@ def _operate(request, *, _home=None):
     root = _plain_parents(home / MANAGED, home)
     action = request.get("action")
     if action not in {"status", "install", "update", "start", "stop", "uninstall", "set_sample_sn", "factory-latest",
-                      "factory-ledger"}:
+                      "factory-ledger", "capture-deployment"}:
         raise ValueError("不支持的采集端操作")
     selected = request.get("robot_id")
     if selected is not None and (not isinstance(selected, str)
@@ -926,6 +970,8 @@ def _operate(request, *, _home=None):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise ValueError("另一个采集端管理操作正在进行，请稍后刷新状态") from exc
+        if action == "capture-deployment":
+            return _capture_deployment(home, root, request)
         if action == "factory-latest":
             return _factory_latest(home, root, request)
         if action == "factory-ledger":
@@ -998,7 +1044,7 @@ def _operate(request, *, _home=None):
 
 def main(request, *, _home=None):
     report = _operate(request, _home=_home)
-    if request.get("action") in {"factory-latest", "factory-ledger"}:
+    if request.get("action") in {"factory-latest", "factory-ledger", "capture-deployment"}:
         return report
     home = (Path(_home) if _home is not None else Path.home()).resolve(strict=True)
     identity = report.get("robot_id") or request.get("robot_id")

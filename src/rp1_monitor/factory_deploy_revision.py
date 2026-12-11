@@ -2,6 +2,7 @@
 import json
 import shlex
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 
@@ -68,6 +69,39 @@ def request_read(context):
     if result.get("robot_id") != context["robot_id"]:
         raise ValueError("部署版本回执与所选机器人不一致")
     return validate(result)
+
+
+def capture_ssh(tunnel, robot, sn, capture_id):
+    from .collector_manager import CollectorManager
+
+    identity = FactoryClient(tunnel.url, timeout=5).probe()
+    if (identity.get("robot_id"), identity.get("source_kind")) != (robot, "ros2"):
+        raise ValueError("机器人身份已变化，请重新连接")
+    return CollectorManager.request_over_ssh(tunnel.transport, {
+        "action": "capture-deployment", "robot_id": robot, "sn": sn, "capture_id": capture_id,
+    })
+
+
+def request_capture(context, sn):
+    capture_id = str(uuid4())
+    robot = context["robot_id"]
+    if context.get("tunnel"):
+        result = capture_ssh(context["tunnel"], robot, sn, capture_id)
+    else:
+        with httpx.Client(timeout=165, trust_env=False, follow_redirects=False) as client:
+            response = client.post(_local_url(context["station_url"]) + "/api/v1/station/deploy-revision/captures",
+                                   headers=station_headers(context), json={"robot_id": robot, "sn": sn,
+                                   "capture_id": capture_id, "relay_url": context["relay_url"]})
+        if response.status_code == 404:
+            raise ValueError("当前工位后台尚不支持机器人版本库，请使用新版工位后台")
+        result = response.json()
+        if response.status_code != 200:
+            raise ValueError(result.get("detail") or "工位后台未确认机器人版本记录")
+    value = validate(result)
+    if ((result.get("robot_id"), result.get("sn"), result.get("capture_id")) != (robot, sn, capture_id)
+            or result.get("saved_on_robot") is not (value["source"] in ("git", "scp_manifest"))):
+        raise ValueError("部署版本回执与本次登记不匹配，请核对机器人后重新同步")
+    return value
 
 
 def current(store, sn):

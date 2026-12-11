@@ -85,7 +85,7 @@ def test_native_button_binds_read_to_selected_sn(tmp_path, monkeypatch):
     panel.sn = "SN-A"
     button = next(b for b in panel.findChildren(QPushButton) if b.text() == "同步部署版本")
     reply = {"commit_id": "b" * 40, "source": "git"}
-    monkeypatch.setattr(revision, "request_read", lambda _: reply)
+    monkeypatch.setattr(revision, "request_capture", lambda _, sn: reply)
     pending = []
     monkeypatch.setattr(panel, "_job", lambda fn, done, **kwargs: pending.append((fn(), done)))
     button.click()
@@ -122,3 +122,99 @@ def test_manifest_includes_initialized_submodule(tmp_path):
     assert deploy.inspect(copied) == {"source": "scp_manifest", "commit_id": commit}
     (copied / "src/motors/version.txt").unlink()
     assert deploy.inspect(copied) == {"source": "mismatch", "commit_id": None}
+
+
+def test_robot_deploy_history_survives_updates_and_matches_each_read(tmp_path):
+    import sqlite3
+    from uuid import uuid4
+
+    from rp1_monitor import collector_runtime as runtime
+
+    robot = "R1"
+    sn = "RP1-24-01"
+    managed = tmp_path / runtime.MANAGED
+    rel = "a" * 32
+    (managed / "releases" / rel).mkdir(parents=True)
+    runtime._write(managed / runtime.MARKER, {"product": runtime.PRODUCT, "schema": 1, "robot_id": robot})
+    runtime._write(managed / "installation.json", {"release": rel, "version": "1", "robot_id": robot, "sample_sn": sn})
+    src = tmp_path / "roboparty_deploy"
+    src.mkdir()
+    git(src, "init", "-q")
+    def commit(text):
+        (src / "control").write_text(text)
+        git(src, "add", "control")
+        git(src, "-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", text)
+        return git(src, "rev-parse", "HEAD")
+    def capture(request_id=None, sample=sn):
+        return runtime.main({"action": "capture-deployment", "sn": sample, "robot_id": robot,
+                             "capture_id": request_id or str(uuid4())}, _home=tmp_path)
+    sha_a = commit("A")
+    request_id = str(uuid4())
+    first = capture(request_id)
+    assert first["saved_on_robot"] and first["commit_id"] == sha_a
+    sha_b = commit("B")
+    db_path = tmp_path / ".local/share/rp1-factory-results/deploy-versions.sqlite"
+    def versions():
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT commit_id,source FROM deploy_versions ORDER BY seq").fetchall()
+    assert versions() == [(sha_a, "git")]
+    assert capture(request_id) == first
+    with pytest.raises(ValueError, match="SN"):
+        capture(sample="ANOTHER")
+    (src / "control").write_text("uncommitted")
+    assert not capture()["saved_on_robot"] and versions() == [(sha_a, "git")]
+    git(src, "restore", "control")
+    capture()
+    deploy.write_manifest(src)
+    shutil.rmtree(src / ".git")
+    assert capture()["source"] == "scp_manifest"
+    (src / "control").write_text("different")
+    assert not capture()["saved_on_robot"]
+    shutil.rmtree(src)
+    assert not capture()["saved_on_robot"]
+    assert versions() == [(sha_a, "git"), (sha_b, "git"), (sha_b, "scp_manifest")]
+    assert db_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_transport_contains_standalone_inspector_and_stdin_only(tmp_path):
+    from rp1_monitor.collector_manager import _runtime_command
+    import os
+    import shlex
+    from uuid import uuid4
+
+    # Exercise the actual packaged SSH command with a clean HOME and no installed project.
+    result = subprocess.run(shlex.split(_runtime_command(deployment=True)), cwd=tmp_path,
+                            env={"PATH": os.defpath, "HOME": str(tmp_path)}, capture_output=True, check=True,
+                            input=json.dumps({"action": "capture-deployment", "robot_id": "R1", "sn": "S1",
+                                              "capture_id": str(uuid4())}).encode())
+    answer = json.loads(result.stdout)
+    assert answer["ok"] is False and "SN" in answer["error"]
+
+
+def test_station_capture_returns_only_the_corresponding_robot_receipt(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from rp1_monitor.station import create_station_app
+    from rp1_monitor.deploy_policy import station_headers
+
+    directory = tmp_path / "station"
+    app = create_station_app(directory)
+    api = TestClient(app, base_url="http://127.0.0.1:18980")
+    context = {"station_url": "http://127.0.0.1:18980", "robot_id": "R1",
+               "station_token_file": directory / "viewer-token.txt", "relay_url": "http://127.0.0.1:9305"}
+    value = {"source": "git", "commit_id": "a"*40}
+    wrong = False
+    def server(query):
+        return {**value, "sn": "ANOTHER" if wrong else query.sn, "robot_id": query.robot_id,
+                "capture_id": query.capture_id, "saved_on_robot": True}
+    monkeypatch.setattr(app.state.station, "deploy_revision", server)
+    monkeypatch.setattr(revision.httpx, "Client", lambda **kwargs: api)
+    assert revision.request_capture(context, "S1") == value
+    wrong = True
+    with pytest.raises(ValueError, match="本次登记"):
+        revision.request_capture(context, "S1")
+    headers = station_headers(context)
+    result = api.post("/api/v1/station/deploy-revision/captures",
+                      headers={"Authorization": headers["Authorization"]},
+                      json={"sn": "S1", "robot_id": "R1", "relay_url": context["relay_url"],
+                            "capture_id": "88888888-6666-4444-8888-000000000000"})
+    assert result.status_code == 403
