@@ -20,9 +20,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .desktop_postzero import _binding, _label
 from .joint_angle_monitor import ANKLE_SKEW_NS
 from .joint_display import joint_profile, limit_text
-from .desktop_postzero import _binding, _label
 from .postzero_transport import PostzeroCaptureError
 
 
@@ -234,7 +234,10 @@ class JointAngleMonitor(QWidget):
             return
         kind = event.get("type")
         if kind == "metadata":
+            from .calibration_mapping import rp_observation_mapping
             names = event["joint_names"]
+            self.rp_mapping = (rp_observation_mapping(event["rp_profile"], event["configuration_sha256"])
+                               if "rp_profile" in event else None)
             self.table.setRowCount(len(names))
             for index, name in enumerate(names):
                 self.table.setItem(index, 0, QTableWidgetItem(name))
@@ -259,7 +262,7 @@ class JointAngleMonitor(QWidget):
         # An early sample must remain readable until the following normal sweep.
         freshness = self.frame_freshness(sweep)
         frame_time = self._frame["frame_monotonic_ns"]
-        mapping, _ = joint_profile(self.table.rowCount())
+        mapping = getattr(self,"rp_mapping",None) or joint_profile(self.table.rowCount())[0]
         ankles, shaft_count = _ankle_feedback(self._frame, mapping, elapsed, freshness)
         fresh = 0
         for index, (angle, stamp) in enumerate(zip(self._frame["positions_deg"], self._frame["rx_monotonic_ns"])):
@@ -277,7 +280,7 @@ class JointAngleMonitor(QWidget):
                 item = self.table.item(index, column)
                 if item is not None and item.text() != text:
                     item.setText(text)
-        self.status.setText(f"有效关节角 {fresh}/{self.table.rowCount()} · "
+        self.status.setText(("自研 RP · " if mapping.get("rp_profile") else "") + f"有效关节角 {fresh}/{self.table.rowCount()} · "
                             f"踝部电机有效反馈 {shaft_count}/4 · 最近一轮 {sweep:.1f} 秒")
 
     @staticmethod

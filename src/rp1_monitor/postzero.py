@@ -10,7 +10,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
-from .postzero_reader import LEGACY_ZERO as CONFIGURATION_SHA256, supported_zero
+from . import rp24
+from .postzero_reader import LEGACY_ZERO, supported_zero
+
+CONFIGURATION_SHA256 = LEGACY_ZERO
 
 SCHEMA = "rp1.postzero.v1"
 MAX_LINE_BYTES = 64 * 1024
@@ -19,7 +22,7 @@ EVENT_KEYS = {
     "metadata": {"type", "schema", "session_id", "dof", "source_kind", "position_basis",
                  "timestamp_basis", "firmware109_verified", "protocol_evidence", "started_monotonic_ns",
                  "motors", "configuration_sha256", "affinity", "mode",
-                 "position_scale_rad", "position_scale_verified"},
+                 "position_scale_rad", "position_scale_verified", "rp_profile"},
     "sample": {"type", "session_id", "index", "round", "status", "angle_deg", "received_at",
                "query_sent_monotonic_ns", "rx_monotonic_ns", "raw_hex", "fault", "kernel_rx_timestamp",
                "interface", "motor_id", "model", "enabled", "emitted_monotonic_ns"},
@@ -85,6 +88,10 @@ def validate_metadata(event, dof=None, session_id=None, capture_mode=None):
     mode = event.get("mode", "query")
     expected_source = {"query": "lro_position_query", "passive": "lro_type1_passive"}.get(mode)
     expected_evidence = "local_deploy_type1_firmware109_layout" if mode == "passive" else "local_v1.02_and_upstream_query"
+    rp = "rp_profile" in event
+    if rp:
+        expected_source = {"query": "rp_position_query", "passive": "rp_current_passive"}.get(mode)
+        expected_evidence = rp24.EVIDENCE
     if (event["type"] != "metadata" or event.get("schema") != SCHEMA
             or not expected_source or event.get("source_kind") != expected_source
             or event.get("position_basis") != "motor_output_raw_deg"
@@ -94,7 +101,7 @@ def validate_metadata(event, dof=None, session_id=None, capture_mode=None):
         raise ValueError("复查来源或原始电机角度基准无效")
     if capture_mode is not None and mode != capture_mode:
         raise ValueError("反馈读取方式与本次选择不匹配")
-    if mode == "passive":
+    if mode == "passive" and not rp:
         if (type(event.get("position_scale_rad")) not in (int, float)
                 or event["position_scale_rad"] != 12.5 or event.get("position_scale_verified") is not False):
             raise ValueError("被动反馈位置量程证据无效")
@@ -105,7 +112,12 @@ def validate_metadata(event, dof=None, session_id=None, capture_mode=None):
         raise ValueError("复查机型不匹配")
     if session_id is not None and event["session_id"] != session_id:
         raise ValueError("复查会话不匹配")
-    if not supported_zero(event["dof"], event.get("configuration_sha256")):
+    if rp:
+        profile = event["rp_profile"]
+        if (event["dof"] != 24 or rp24.digest(profile) != event.get("configuration_sha256")
+                or event.get("motors") != rp24.entries(profile)):
+            raise ValueError("自研 RP 机型、总线或配置摘要不一致")
+    elif not supported_zero(event["dof"], event.get("configuration_sha256")):
         raise ValueError("复查配置哈希无效")
     _integer(event.get("started_monotonic_ns"), 1, 2**63 - 1)
     affinity = event.get("affinity")
@@ -137,17 +149,24 @@ def validate_metadata(event, dof=None, session_id=None, capture_mode=None):
         if identity in identities:
             raise ValueError("复查物理电机身份重复")
         identities.add(identity)
-        if identity != expected[index]:
+        if not rp and identity != expected[index]:
             raise ValueError("复查物理电机清单与已审查配置不匹配")
     return event
 
 
-def _sample_diagnostics(event, *, passive=False):
+def _sample_diagnostics(event, *, passive=False, rp=False):
     if event["status"] == "fresh":
         return []
     if event["status"] == "timeout":
         return [("no_response", "等待窗口内未收到可用应答")]
     raw = bytes.fromhex(event.get("raw_hex") or "")
+    if rp:
+        try:
+            fault = rp24.decode(raw)["fault"]
+        except ValueError:
+            return [("unexpected_frame", "自研 RP 反馈帧无效")]
+        return ([("abnormal_status", f"RP 故障码 0x{fault:04X}")] if fault else
+                [("invalid_feedback", "RP 反馈时间或来源无效")])
     result = []
     position_frame = (len(raw) in (8, 12) and raw[0] >> 5 == 1) if passive else (
         len(raw) == 6 and raw[0] >> 5 == 5 and raw[1] == 1)
@@ -263,9 +282,12 @@ class PostzeroSession:
         for key in ("interface", "motor_id", "model"):
             if key in event and event[key] != self.metadata["motors"][index][key]:
                 raise ValueError("复查样本物理电机身份不匹配")
+        rp = "rp_profile" in self.metadata
+        if rp and event.get("enabled") is not None:
+            raise ValueError("RP 反馈不提供使能状态")
         for key in ("angle_deg", "fault"):
             if event.get(key) is not None:
-                _number(event[key]) if key == "angle_deg" else _integer(event[key], 0, 255)
+                _number(event[key]) if key == "angle_deg" else _integer(event[key], 0, 65535 if rp else 255)
         raw = event.get("raw_hex")
         if status == "timeout" and (event["kernel_rx_timestamp"] or raw not in (None, "") or any(
             event.get(key) is not None for key in ("angle_deg", "fault", "received_at", "rx_monotonic_ns")
@@ -281,7 +303,11 @@ class PostzeroSession:
                     or event.get("angle_deg") is None or event.get("fault") != 0 or not raw):
                 raise ValueError("fresh样本缺少合法内核接收时间、角度或无故障反馈")
             payload = bytes.fromhex(raw)
-            if self.capture_mode == "passive":
+            if rp:
+                observed = rp24.decode(payload)
+                if observed["fault"] or observed["angle_deg"] != event["angle_deg"]:
+                    raise ValueError("RP 原始帧和读数不一致")
+            elif self.capture_mode == "passive":
                 if (len(payload) not in (8, 12) or payload[0] >> 5 != 1
                         or payload[0] & 0x0F or type(event.get("enabled")) is not bool
                         or event["enabled"] != bool(payload[0] & 0x10)):
@@ -322,7 +348,7 @@ class PostzeroSession:
             age = max(0, (now - samples[-1][1]) / 1e6) if samples else None
             diagnostics = {}
             for sample, _ in samples:
-                for code, detail in _sample_diagnostics(sample, passive=self.capture_mode == "passive"):
+                for code, detail in _sample_diagnostics(sample, passive=self.capture_mode == "passive", rp="rp_profile" in self.metadata):
                     diagnostics[code, detail] = diagnostics.get((code, detail), 0) + 1
             diagnostics = [{"code": code, "count": count, "detail": detail}
                            for (code, detail), count in diagnostics.items()]
@@ -340,7 +366,12 @@ class PostzeroSession:
             if feedback_reason and reason != feedback_reason:
                 reason += "；" + feedback_reason
             passed = False if self.cancelled or self.issues else not reason if self.mechanical_reference and self.trusted_capture else None
-            rows.append({**copy.deepcopy(motor), "angle_deg": angle,
+            rp_fields = {}
+            if "rp_profile" in self.metadata:
+                rp_fields["model_name"] = rp24.MODELS[motor["model"]]
+                if samples and samples[-1][0]["status"] == "fresh":
+                    rp_fields.update(rp24.decode(bytes.fromhex(samples[-1][0]["raw_hex"])))
+            rows.append({**copy.deepcopy(motor), **rp_fields, "angle_deg": angle,
                          "reference_deg": 0.0 if self.mechanical_reference else None,
                          "deviation_deg": angle if self.mechanical_reference else None,
                          "sample_count": len(samples), "valid_sample_count": len(angles),
@@ -412,7 +443,12 @@ class LiveMotorAngles(PostzeroSession):
             status = sample.get("status", "waiting")
             if status == "fresh" and age > 3:
                 status = "stale"
-            rows.append({**motor, "angle_deg": sample.get("angle_deg") if status == "fresh" else None,
+            rp_fields = {}
+            if "rp_profile" in self.metadata:
+                rp_fields["model_name"] = rp24.MODELS[motor["model"]]
+                if status == "fresh":
+                    rp_fields.update(rp24.decode(bytes.fromhex(sample["raw_hex"])))
+            rows.append({**motor, **rp_fields, "angle_deg": sample.get("angle_deg") if status == "fresh" else None,
                          "age_s": age, "status": status, "sample": sample})
         return {"schema": "rp1.live_motor_angles.v1", "robot_id": self.robot_id, "dof": self.dof,
                 "session_id": self.session_id, "capture_mode": self.capture_mode, "metadata": self.metadata,

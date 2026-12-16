@@ -86,6 +86,8 @@ def _read_map(path, dof):
         ids, models = data["motor_id"], data["motor_model"]
     except (KeyError, TypeError, yaml.YAMLError) as error:
         raise ValueError("电机配置无法解析") from error
+    if drivers == "RP" or (isinstance(drivers, list) and "RP" in drivers):
+        raise ValueError("已识别自研 RP，禁止查询或刷写雷赛固件。请在电机轴角监控中查看 RP 状态。")
     if (not all(isinstance(items, list) for items in (counts, names, types, drivers, ids, models)) or
             any(len(items) != 4 for items in (counts, names, types, drivers)) or
             any(not isinstance(name, str) for name in names) or set(names) != BUS_NAMES or

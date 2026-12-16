@@ -1,6 +1,6 @@
-"""Bounded, standalone LRO position queries after an independently run zeroing.
+"""Bounded, standalone LRO position queries or RP status reads after an independently run zeroing.
 
-Importing this file does nothing. Only E0 01 queries are sent; no SDK, ROS,
+Importing this file does nothing. Only status requests are sent; no SDK, ROS,
 enable, disable, zeroing or control fallback is used, including during cleanup.
 The position protocol has no transaction ID. The local lock, process checks and
 kernel receive windows cannot eliminate external writers or correlate arbitrary
@@ -8,7 +8,6 @@ late responses. Raw output-shaft degrees are not a mechanical-limit validation.
 """
 
 import argparse
-from itertools import count
 import errno
 import fcntl
 import hashlib
@@ -21,8 +20,27 @@ import struct
 import sys
 import time
 from datetime import datetime, timezone
+from itertools import count
 from pathlib import Path
 from uuid import UUID
+
+if __package__:
+    from . import rp24
+else:
+    import rp24  # Injected by the native SSH helper, never imported from Deploy.
+
+
+def observation(dof, *, allow_crlf=False):
+    profile = rp24.load(ROOT, dof)
+    if profile is not None:
+        return rp24.entries(profile), rp24.digest(profile), profile
+    motors, digest = load_configuration(dof, allow_crlf=True) if allow_crlf else load_configuration(dof)
+    return motors, digest, None
+
+
+def reply_id(motor_id, rp):
+    return 0x410 + motor_id if rp else motor_id
+
 
 LEGACY_ZERO = {
     24: "81f9a92fa9cf0e91273fbb5817acea2566a298fe8ee06eb5ef6c0e1fd8c5a9a5",
@@ -72,16 +90,32 @@ def acquire_motor_lock(path):
     return descriptor
 
 
-def load_configuration(dof):
+def reviewed_text_digest(raw, expected, *, allow_crlf=False):
+    """Match pinned text; controls keep exact bytes, SYS-006 opts in to CRLF."""
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest in expected:
+        return digest
+    if allow_crlf and b"\r\n" in raw and b"\x00" not in raw:
+        lf = raw.replace(b"\r\n", b"\n")
+        if b"\r" not in lf:
+            digest = hashlib.sha256(lf).hexdigest()
+            if digest in expected:
+                return digest
+    return None
+
+
+def load_configuration(dof, *, allow_crlf=False):
     if type(dof) is not int or dof not in CONFIGURATIONS:
         raise ValueError("仅支持24或28电机配置")
+    if rp24.load(ROOT, dof) is not None:
+        raise ValueError("已识别自研 RP，禁止使用雷赛控制和力矩估算。请用编码器角度监控或自研标零。")
     filename, expected = CONFIGURATIONS[dof]
     path = Path(filename)
     if not path.is_file() or str(path.resolve()) != filename:
         raise ValueError("配置文件路径与审查版本不符")
     raw = path.read_bytes()
-    digest = hashlib.sha256(raw).hexdigest()
-    if digest not in (expected, RP134_ZERO[dof]):
+    digest = reviewed_text_digest(raw, (expected, RP134_ZERO[dof]), allow_crlf=allow_crlf)
+    if digest is None:
         raise ValueError("标零配置SHA256与审查版本不符")
     try:
         import yaml  # Runtime data parser only; no project or motor modules.
@@ -111,10 +145,10 @@ def load_configuration(dof):
             or any(type(offset) not in (int, float) or not math.isfinite(offset) for offset in offsets)):
         raise ValueError("电机编号、型号或软件偏移无效")
     motors, index = [], 0
-    for interface, count in zip(interfaces, counts):
-        if len(set(ids[index:index + count])) != count:
+    for interface, bus_size in zip(interfaces, counts):
+        if len(set(ids[index:index + bus_size])) != bus_size:
             raise ValueError("同一CAN总线上电机编号重复")
-        for _ in range(count):
+        for _ in range(bus_size):
             motors.append(dict(index=index, interface=interface, motor_id=ids[index],
                                model=models[index], software_offset_rad=offsets[index]))
             index += 1
@@ -182,7 +216,11 @@ def open_can(interface, motor_ids):
     return connection
 
 
-def position_query(motor_id):
+def position_query(motor_id, *, rp=False):
+    if rp:
+        if type(motor_id) is not int or not 1 <= motor_id <= 7:
+            raise ValueError("自研 RP 电机 ID 只能为 1–7")
+        return FRAME.pack(0x500 + motor_id, 1, CANFD_BRS, 0, 0, b"\x01")
     if type(motor_id) is not int or not 1 <= motor_id <= 8:
         raise ValueError("查询电机编号无效")
     return FRAME.pack(motor_id, 2, CANFD_BRS, 0, 0, b"\xe0\x01")
@@ -202,23 +240,33 @@ def kernel_timestamp(ancillary):
 
 
 def decode_response(packet, ancillary, flags, *, motor_id, sent_realtime_ns,
-                    sent_monotonic_ns, now_realtime_ns, now_monotonic_ns):
+                    sent_monotonic_ns, now_realtime_ns, now_monotonic_ns, rp=False, timeout_ns=QUERY_TIMEOUT_NS):
     result = dict(status="invalid", angle_deg=None, received_at=None, rx_monotonic_ns=None,
-                  raw_hex=packet.hex(), fault=None, kernel_rx_timestamp=False)
+                  raw_hex=packet[:64].hex(), fault=None, kernel_rx_timestamp=False)
     if len(packet) not in (CAN_MTU, CANFD_MTU):
         return result
     can_id, length = struct.unpack_from("=IB", packet)
     payload = packet[8:8 + min(length, 64)]
     result["raw_hex"] = payload.hex()
     if (flags & (socket.MSG_DONTROUTE | socket.MSG_TRUNC | socket.MSG_CTRUNC | socket.MSG_CONFIRM)
-            or can_id != motor_id or length != 6
-            or len(payload) != 6 or payload[0] >> 5 != 5 or payload[1] != 1):
+            or can_id != reply_id(motor_id, rp)):
         return result
-    result["fault"] = payload[0] & 0x1F  # Type5 documented status bits; no Type1 firmware assumption.
+    if rp:
+        if len(packet) != CANFD_MTU or not 1 <= motor_id <= 7 or length != len(payload):
+            return result
+        try:
+            observation = rp24.decode(payload)
+        except ValueError:
+            return result
+        result["fault"] = observation["fault"]
+    else:
+        if length != 6 or len(payload) != 6 or payload[0] >> 5 != 5 or payload[1] != 1:
+            return result
+        result["fault"] = payload[0] & 0x1F
     stamp = kernel_timestamp(ancillary)
     if (stamp is None or not sent_realtime_ns < stamp <= now_realtime_ns
-            or now_realtime_ns - stamp > QUERY_TIMEOUT_NS
-            or not 0 <= now_monotonic_ns - sent_monotonic_ns <= QUERY_TIMEOUT_NS):
+            or now_realtime_ns - stamp > timeout_ns
+            or not 0 <= now_monotonic_ns - sent_monotonic_ns <= timeout_ns):
         return result
     received_mono = now_monotonic_ns - (now_realtime_ns - stamp)
     if received_mono < sent_monotonic_ns:
@@ -229,7 +277,7 @@ def decode_response(packet, ancillary, flags, *, motor_id, sent_realtime_ns,
         + f".{nanoseconds:09d}Z",
         rx_monotonic_ns=received_mono, kernel_rx_timestamp=True,
     )
-    angle = struct.unpack(">f", payload[2:6])[0]
+    angle = observation["angle_deg"] if rp else struct.unpack(">f", payload[2:6])[0]
     if result["fault"] == 0 and math.isfinite(angle):
         result.update(status="fresh", angle_deg=angle)
     return result
@@ -290,7 +338,7 @@ class WriterGuard:
             self.checked_ns = time.monotonic_ns()
 
 
-def query_once(connection, motor_id, control, guard):
+def query_once(connection, motor_id, control, guard, *, rp=False):
     # Discard already queued frames, without sending a probe or retry.
     for _ in range(256):
         control.check()
@@ -302,7 +350,7 @@ def query_once(connection, motor_id, control, guard):
         raise ValueError("CAN接收队列持续繁忙，拒绝增加查询")
     guard.check()
     sent_mono, sent_real = time.monotonic_ns(), time.time_ns()
-    request = position_query(motor_id)
+    request = position_query(motor_id, rp=rp)
     if connection.send(request) != len(request):
         raise ValueError("位置查询未完整发送，不会重试")
     invalid = None
@@ -318,9 +366,13 @@ def query_once(connection, motor_id, control, guard):
         sample = decode_response(
             packet, ancillary, flags, motor_id=motor_id, sent_realtime_ns=sent_real,
             sent_monotonic_ns=sent_mono, now_realtime_ns=time.time_ns(),
-            now_monotonic_ns=time.monotonic_ns(),
+            now_monotonic_ns=time.monotonic_ns(), rp=rp,
         )
         if sample["status"] == "fresh":
+            sample["query_sent_monotonic_ns"] = sent_mono
+            return sample
+        if rp and sample.get("fault") and sample.get("kernel_rx_timestamp"):
+            # Do not erase a fresh fault with a later healthy packet in this query.
             sample["query_sent_monotonic_ns"] = sent_mono
             return sample
         invalid = sample
@@ -357,23 +409,24 @@ def run_session(dof, session_id, *, rounds=3, stdin=None, output=None, live=Fals
             lock = acquire_motor_lock(MOTOR_CONTROL_LOCK)
         except BlockingIOError:
             raise ValueError("其他上位机电机工具正在使用查询通道") from None
-        motors, digest = load_configuration(dof)
+        motors, digest, profile = observation(dof)
         guard = WriterGuard(control)
         guard.check(force=True)
         for interface in dict.fromkeys(motor["interface"] for motor in motors):
             control.check()
             connections[interface] = open_can(interface, [
-                motor["motor_id"] for motor in motors if motor["interface"] == interface
+                reply_id(motor["motor_id"], profile) for motor in motors if motor["interface"] == interface
             ])
         emit(output, dict(
             type="metadata", schema="rp1.postzero.v1", session_id=session_id, dof=dof,
             motors=motors, configuration_sha256=digest, position_basis="motor_output_raw_deg",
-            source_kind="lro_position_query", affinity=affinity,
+            source_kind="rp_position_query" if profile else "lro_position_query", affinity=affinity,
             timestamp_basis="kernel_so_timestampns", started_monotonic_ns=started_ns,
-            protocol_evidence="local_v1.02_and_upstream_query", firmware109_verified=False,
+            protocol_evidence=rp24.EVIDENCE if profile else "local_v1.02_and_upstream_query", firmware109_verified=False,
+            **({"rp_profile": profile} if profile else {}),
         ))
         for round_number in (count(1) if live else range(1, rounds + 1)):
-            if live and load_configuration(dof) != (motors, digest):
+            if observation(dof) != (motors, digest, profile):
                 raise ValueError("读取期间电机配置已改变")
             previous_interface = None
             for motor in motors:
@@ -382,7 +435,7 @@ def run_session(dof, session_id, *, rounds=3, stdin=None, output=None, live=Fals
                 previous_interface = interface
                 if live:
                     control.pause(0.035)
-                sample = query_once(connections[interface], motor["motor_id"], control, guard)
+                sample = query_once(connections[interface], motor["motor_id"], control, guard, **({"rp":True} if profile else {}))
                 if live:
                     sample["emitted_monotonic_ns"] = time.monotonic_ns()
                 emit(output, dict(type="sample", session_id=session_id, index=motor["index"],
@@ -410,7 +463,7 @@ def run_session(dof, session_id, *, rounds=3, stdin=None, output=None, live=Fals
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Bounded LRO E0 01 position queries only")
+    parser = argparse.ArgumentParser(description="Bounded LRO / RP position queries only")
     parser.add_argument("--dof", type=int, choices=(24, 28), required=True)
     parser.add_argument("--session-id", type=UUID, required=True)
     parser.add_argument("--rounds", type=int, choices=(1, 2, 3), default=3)

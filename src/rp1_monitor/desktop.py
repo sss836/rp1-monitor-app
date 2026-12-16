@@ -3,6 +3,7 @@
 import json
 import logging
 import socket
+import threading
 import time
 from collections import defaultdict, deque
 from datetime import datetime
@@ -137,6 +138,7 @@ class GridBackground(QWidget):
 
 class Reader(QThread):
     frame_received = Signal(dict)
+    _preview_pending = Signal()
     status = Signal(str)
 
     def __init__(self, url):
@@ -147,7 +149,34 @@ class Reader(QThread):
 
         self.error_throttle = ErrorThrottle()
         self.failure_incident = ""
+        self._preview_lock = threading.Lock()
+        self._preview_frame = None
+        self._preview_pending.connect(self._deliver_latest, Qt.ConnectionType.QueuedConnection)
         self.finished.connect(self._finished)
+
+    def _offer_preview(self, frame):
+        # Keep one wakeup on the UI loop, never coalesce recording or commands.
+        with self._preview_lock:
+            queued = self._preview_frame is not None
+            if queued:
+                old = self._preview_frame[0]
+                if (old.get("robot_id"), old.get("source_kind"), old.get("upload", {}).get("stage")) != (
+                    frame.get("robot_id"), frame.get("source_kind"), frame.get("upload", {}).get("stage")
+                ):
+                    self._preview_frame = ({}, time.monotonic())
+                    return
+            self._preview_frame = (frame, time.monotonic())
+        if not queued:
+            self._preview_pending.emit()
+
+    def _deliver_latest(self):
+        with self._preview_lock:
+            pending, self._preview_frame = self._preview_frame, None
+        if pending is None or self.isInterruptionRequested():
+            return
+        frame, received = pending
+        self.delivered_at = received
+        self.frame_received.emit(frame)
 
     def _finished(self):
         _RETIRED_READERS.discard(self)
@@ -169,7 +198,10 @@ class Reader(QThread):
                             raw = websocket.recv(timeout=0.5)
                         except TimeoutError:
                             continue
-                        self.frame_received.emit(json.loads(raw))
+                        frame = json.loads(raw)
+                        if not isinstance(frame, dict):
+                            raise ValueError("预览帧格式异常")
+                        self._offer_preview(frame)
             except Exception as exc:
                 if self.isInterruptionRequested():
                     break
@@ -493,6 +525,7 @@ class MonitorWindow(QMainWindow):
         self.joint_inspection_panel = JointInspectionPanel(self.calibration_connection)
         self.tabs.addTab(self.joint_inspection_panel, "角度与标定")
         self.tabs.currentChanged.connect(lambda index: self.curve_controls.setVisible(index == 1))
+        self.tabs.currentChanged.connect(lambda index: self.redraw() if index == 1 else None)
         self.curve_controls.hide()
         split.addWidget(self.tabs)
         split.setSizes([340, 1000])
@@ -1257,7 +1290,19 @@ class MonitorWindow(QMainWindow):
                         self.disconnect_source()
                         self.connection_label.setText("实时数据的机器人身份或来源与预检不一致，已断开；请核对地址后重连")
                         return
+                    received = getattr(reader, "delivered_at", time.monotonic())
+                    lag = max(0.0, time.monotonic() - received)
+                    if lag > 2:
+                        self.last_received = received
+                        self.check_stale()
+                        return
+                    if lag > 0.01:
+                        frame = {**frame, "ages_ms": {
+                            k: v + lag * 1000 if isinstance(v, (int, float)) else v
+                            for k, v in frame.get("ages_ms", {}).items()
+                        }}
                     self.on_frame(frame)
+                    self.last_received = received
 
             self.reader.frame_received.connect(receive)
             self.reader.status.connect(
@@ -1320,6 +1365,7 @@ class MonitorWindow(QMainWindow):
         self.upload_label.setText("中央上报：未连接，后台状态未知")
         self.upload_label.setStyleSheet("color:#576c88;")
         self.quality_label.setText("尚未连接；机器人数据新鲜度未知")
+        self.table.setRowCount(0)
         self.render_health(None)
         self.joint_inspection_panel.mark_disconnected()
         if hasattr(self, "operations_panel"):
@@ -1550,7 +1596,8 @@ class MonitorWindow(QMainWindow):
                                        names[joint] if joint < len(names) else None)
             cells = [label] + [
                 "—"
-                if frame["values"].get(f"joint.{joint}.{quantity}") is None
+                if not self.buffers[f"joint.{joint}.{quantity}"]
+                or not isfinite(self.buffers[f"joint.{joint}.{quantity}"][-1][1])
                 else f"{frame['values'][f'joint.{joint}.{quantity}']:.4f}"
                 for quantity in ("position", "velocity", "torque", "policy_target")
             ]
@@ -1588,7 +1635,8 @@ class MonitorWindow(QMainWindow):
         self.quality_label.setStyleSheet(
             "color:#ae283a;" if error else "color:#7d5206;" if warning else "color:#576c88;"
         )
-        self.redraw()
+        if self.plot.isVisible():
+            self.redraw()
 
     def redraw(self):
         selected = [
@@ -1624,6 +1672,13 @@ class MonitorWindow(QMainWindow):
             self.connection_label.setText("预览已过期 · 当前健康数据不可用")
             if not self.health_expired:
                 self.render_health(None, stale=True)
+                self.quality_label.setText("预览已过期 · 等待新鲜反馈，曲线末端为历史值")
+                self._buffer_resume = True
+                for row in range(self.table.rowCount()):
+                    for column in range(1, self.table.columnCount()):
+                        cell = self.table.item(row, column)
+                        if cell is not None:
+                            cell.setText("—")
                 self.joint_inspection_panel.mark_disconnected()
                 self.operations_panel.mark_disconnected()
                 factory = getattr(self, "factory_panel", None)

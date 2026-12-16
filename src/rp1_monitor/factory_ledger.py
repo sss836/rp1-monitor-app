@@ -48,7 +48,7 @@ MAX_SUMMARY_BYTES = 64 * 1024
 MAX_PARENTS = 32
 MAX_EVIDENCE = 64
 MAX_TEXT = 128
-CONCURRENT_MEASUREMENTS = "不同上位机并发测量且结论不同，按时间取最新，原记录均保留"
+CONCURRENT_MEASUREMENTS = "并发测量结论不一致，请核对原始记录并复测"
 CONCURRENT_MANUAL = "不同上位机给出相互未知的人工结论，须执行者裁决"
 
 
@@ -214,7 +214,7 @@ def project(events, cycle_id) -> dict:
         }
         live = [e for e in items if e["kind"] != "void" and e["event_id"] not in voided]
         superseded = {parent for e in live for parent in e["parents"]}
-        frontier = sorted((e for e in live if e["event_id"] not in superseded), key=hlc_key)
+        frontier = sorted((e for e in live if e["event_id"] not in superseded), key=lambda e: (hlc_key(e), e["event_id"]))
         state = {
             "row_key": row_key,
             "status": "未测试",
@@ -229,7 +229,7 @@ def project(events, cycle_id) -> dict:
         if frontier:
             verdicts = {e["verdict"] for e in frontier}
             head = frontier[-1]
-            if len(verdicts) == 1 or all(e["kind"] == "measurement" for e in frontier):
+            if len(verdicts) == 1:
                 state.update(
                     status="有效",
                     verdict=head["verdict"],
@@ -237,22 +237,32 @@ def project(events, cycle_id) -> dict:
                     kind=head["kind"],
                     hlc=list(head["hlc"]),
                     origin=head["origin"],
-                    warning="" if len(verdicts) == 1 else CONCURRENT_MEASUREMENTS,
                 )
             else:
-                state.update(status="冲突", warning=CONCURRENT_MANUAL)
+                automatic = all(e["kind"] == "measurement" for e in frontier)
+                state.update(status="冲突", warning=CONCURRENT_MEASUREMENTS if automatic else CONCURRENT_MANUAL)
         states[row_key] = state
     return states
 
 
 def head_ids(state):
-    if state["status"] == "冲突":
-        return list(state["frontier"])
-    return [state["head"]] if state["head"] else []
+    # A new decision supersedes every concurrent result the operator has seen,
+    # even when several of those heads happened to have the same verdict.
+    return list(state["frontier"])
 
 
 def basis_digest(events, cycle_id) -> str:
     return sha256_hex(canonical(sorted(e["event_id"] for e in events if e["cycle_id"] == cycle_id)))
+
+
+def identity_digest(identity):
+    """Guard only the immutable identifiers, never timestamps or user details."""
+    fields = ("robot_id", "archive_id", "hw_fingerprint", "os_instance_id")
+    return sha256_hex(canonical({key: (identity or {}).get(key) or None for key in fields}))
+
+
+def catalog_digest(model, catalog):
+    return sha256_hex(canonical([model, [[item["row_key"], item["applicable"]] for item in catalog]]))
 
 
 def applicable(case_code, model):
@@ -278,7 +288,7 @@ def readiness(catalog, states) -> dict:
     for item in catalog:
         state = states.get(item["row_key"])
         if state and state["status"] == "冲突":
-            hard.append({"row_key": item["row_key"], "name": item["name"], "reason": CONCURRENT_MANUAL})
+            hard.append({"row_key": item["row_key"], "name": item["name"], "reason": state["warning"]})
             continue
         if not item["applicable"]:
             continue
@@ -289,7 +299,7 @@ def readiness(catalog, states) -> dict:
     listed = {item["row_key"] for item in catalog}
     for row_key, state in sorted(states.items()):
         if row_key not in listed and state["status"] == "冲突":
-            hard.append({"row_key": row_key, "name": row_key, "reason": CONCURRENT_MANUAL})
+            hard.append({"row_key": row_key, "name": row_key, "reason": state["warning"]})
     return {"hard_blockers": hard, "pending": pending}
 
 
@@ -334,7 +344,7 @@ def check_final_submission(events, cycle_id, *, basis, catalog, acknowledged):
     states = project(events, cycle_id)
     ready = readiness(catalog, states)
     if ready["hard_blockers"]:
-        raise LedgerError("ledger_conflict", "存在不同上位机互相未知的人工结论，须先裁决")
+        raise LedgerError("ledger_conflict", "存在未解决的测量或人工结论冲突，请先核对")
     pending = {row["row_key"] for row in ready["pending"]}
     if pending != set(acknowledged):
         raise LedgerError("ledger_ack_mismatch", "确认的待测试项目与平台计算结果不一致，请重新确认")

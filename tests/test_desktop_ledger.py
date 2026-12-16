@@ -75,3 +75,31 @@ def test_panel_submits_only_after_the_executor_decides():
         assert [action for action, _ in calls] == ["ledger_sync"]
         calls.clear()
         answers.clear()
+
+
+def test_review_token_filter_and_delivery_are_explicit():
+    app()
+    calls = []
+    row = ledger([PENDING])["ledger"]
+    row.update(review_token="opaque", review_contract=1, missing_summaries=1, basis_digest="a" * 64,
+               last_receipt={"revision": 1, "report_state": "RENDERED", "notification": {"state": "FAILED"},
+                             "archive_id": None, "basis_digest": "b" * 64},
+               conflicts=[{"row_key": "SYS-001/RP003", "reason": "核对", "heads": [
+                   {"origin": "PC-01", "event_id": "test", "operator": "", "verdict": "不通过"}]}])
+
+    def request(action, payload, callback):
+        calls.append((action, payload))
+        if action == "ledger_sync":
+            callback({"ledger": row})
+
+    panel = LedgerPanel(request, lambda: "RP1-0001", ask=lambda _: (["SYS-007"], ""))
+    panel.finish()
+    assert calls[-1][1]["review_token"] == "opaque"
+    assert "PDF 可下载" in panel.delivery.text() and "飞书 发送失败" in panel.delivery.text()
+    assert "未关联质检归档" in panel.delivery.text() and "有新记录" in panel.delivery.text()
+    panel.needs_attention.setChecked(True)
+    assert panel.table.isRowHidden(0) and not panel.table.isRowHidden(1)
+    panel.table.setCurrentCell(3, 0)
+    assert "PC-01" in panel.details.toPlainText()
+    panel.clear_review()
+    assert panel.table.rowCount() == 0 and not panel.details.toPlainText() and not panel.delivery.text()

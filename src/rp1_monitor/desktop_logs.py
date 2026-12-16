@@ -12,7 +12,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QTimer
+from PySide6.QtCore import (
+    QAbstractTableModel,
+    QModelIndex,
+    QObject,
+    QRunnable,
+    Qt,
+    QThreadPool,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -87,22 +96,33 @@ class LogModel(QAbstractTableModel):
         self.rows = []
         self.visible = []
         self.filters = {}
+        self._text = {}
 
-    def append(self, rows):
+    def append(self, rows, *, refilter=True):
         if rows:
             self.rows = sorted(self.rows + rows, key=lambda r: r["ts"])[-self.capacity:]
-            self.filter(self.filters)
+            if len(self._text) > self.capacity:
+                self._text = {id(r): self._text[id(r)] for r in self.rows if id(r) in self._text}
+            if refilter:
+                self.filter(self.filters)
+
+    def _search(self, row):
+        key = id(row)
+        # Retain the matching object, so an evicted row's id cannot be reused.
+        if key not in self._text:
+            self._text[key] = (row, json.dumps(row, ensure_ascii=False).casefold())
+        return self._text[key][1]
 
     def filter(self, filters):
         self.beginResetModel()
         self.filters = dict(filters)
         level = getattr(logging, filters.get("level") or "DEBUG")
+        term = filters.get("q", "").casefold()
+        fields = [(k, filters[k].casefold()) for k in ("robot_id", "incident") if filters.get(k)]
         self.visible = [r for r in self.rows if getattr(logging, r["level"], 0) >= level
                         and (not filters.get("source") or source_for(r) == filters["source"])
-                        and all(str(filters.get(k, "")).casefold() in str(r.get(k, "")).casefold()
-                                for k in ("robot_id", "incident"))
-                        and (not filters.get("q") or filters["q"].casefold() in
-                             json.dumps(r, ensure_ascii=False).casefold())
+                        and (not fields or all(v in str(r.get(k, "")).casefold() for k, v in fields))
+                        and (not term or term in self._search(r))
                         and r["ts"] >= filters.get("after", "")]
         self.endResetModel()
 
@@ -174,6 +194,27 @@ class StationReader(Reader):
                 self.socket = None
 
 
+class _ExportResult(QObject):
+    finished = Signal(str)
+
+
+class _ExportJob(QRunnable):
+    def __init__(self, path, directories, snapshot):
+        super().__init__()
+        self.result = _ExportResult()
+        self.args = (path, directories, snapshot)
+
+    def run(self):
+        try:
+            export_bundle(*self.args)
+        except Exception:
+            incident = new_incident()
+            logging.getLogger("rp1.desktop").exception("desktop.export_logs_failed", extra={"incident": incident})
+            self.result.finished.emit(f"导出失败，请检查文件名和目录权限（诊断编号 {incident}）")
+        else:
+            self.result.finished.emit("诊断包已保存。")
+
+
 class DesktopLogs(QWidget):
     def __init__(self, window):
         super().__init__()
@@ -189,6 +230,11 @@ class DesktopLogs(QWidget):
         self.pause = QCheckBox("暂停滚动")
         row.addWidget(self.pause)
         export = QPushButton("导出诊断包")
+        self.export_button = export
+        self._export_job = None
+        self.filter_timer = QTimer(self)
+        self.filter_timer.setSingleShot(True)
+        self.filter_timer.timeout.connect(self.apply_filters)
         export.clicked.connect(self.export)
         row.addWidget(export)
         layout.addLayout(row)
@@ -204,7 +250,7 @@ class DesktopLogs(QWidget):
         for key, title in (("robot_id","机器人"), ("q","关键字"), ("incident","诊断编号")):
             widget = QLineEdit()
             widget.setPlaceholderText(title)
-            widget.textChanged.connect(self.apply_filters)
+            widget.textChanged.connect(lambda _text: self.filter_timer.start(150))
             self.filters[key] = widget
             bar.addWidget(widget)
         layout.addLayout(bar)
@@ -250,7 +296,7 @@ class DesktopLogs(QWidget):
             self.seq = rows[-1]["seq"]
         if self.reader:
             rows.extend(self.reader.take())
-        self.model.append(rows)
+        self.model.append(rows, refilter=not self.recent.isChecked())
         if self.recent.isChecked():
             self.apply_filters()
         cutoff = self.cutoff()
@@ -276,10 +322,14 @@ class DesktopLogs(QWidget):
                   "relay": {k: upload[k] for k in ("pending_windows","pending_bytes","review_windows")
                             if k in upload},
                   "platform_tasks": [t.get("status") for t in getattr(self.window,"_tasks", [])]}
-        try:
-            export_bundle(path, [directory / "logs", directory.parent / "logs"], status)
-            self.detail.setPlainText("诊断包已保存。")
-        except (OSError, ValueError):
-            incident = new_incident()
-            logging.getLogger("rp1.desktop").exception("desktop.export_logs_failed", extra={"incident": incident})
-            self.detail.setPlainText(f"导出失败，请选择新文件名并检查目录权限（诊断编号 {incident}）")
+        if self._export_job is None:
+            self.export_button.setEnabled(False)
+            self.detail.setPlainText("正在后台生成脱敏诊断包…")
+            self._export_job = _ExportJob(path, [directory / "logs", directory.parent / "logs"], status)
+            self._export_job.result.finished.connect(self._export_done, Qt.ConnectionType.QueuedConnection)
+            QThreadPool.globalInstance().start(self._export_job)
+
+    def _export_done(self, message):
+        self._export_job = None
+        self.export_button.setEnabled(True)
+        self.detail.setPlainText(message)

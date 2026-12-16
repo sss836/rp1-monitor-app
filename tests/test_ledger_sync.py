@@ -261,3 +261,157 @@ def test_sync_uploads_only_selected_sn_and_current_cycle(desks):
     assert all(path.startswith(ledger_sync.BASE + SN) for _, path in platform.calls)
     assert len(ledger_sync.local_events(a, "RP1-OTHER", where=" AND on_backend=0")) == 1
     assert len(ledger_sync.local_events(a, SN, SN + "#2", where=" AND on_backend=0")) == 1
+
+
+def test_review_basis_pins_even_a_change_to_another_nonpassing_verdict(desks):
+    a, b = desks
+    platform = Platform()
+    ledger_sync.record_entries(a, SN, [entry("SYS-009", "one", "不通过", kind="ros2")], origin="A", operator="")
+    shown = ledger_sync.sync_backend(a, platform, SN)
+    ledger_sync.sync_backend(b, platform, SN)
+    ledger_sync.record_entries(b, SN, [entry("SYS-009", "two", "中断", kind="ros2")], origin="B", operator="")
+    ledger_sync.sync_backend(b, platform, SN)
+    with pytest.raises(ledger_sync.LedgerSyncError) as caught:
+        ledger_sync.final_submit(a, platform, SN, acknowledged=[r["row_key"] for r in shown["readiness"]["pending"]],
+                                 expected=ledger_sync.review_basis(shown))
+    assert caught.value.code == "ledger_basis_stale" and not platform.submissions
+
+
+def test_concurrent_measurements_including_subitems_require_a_causal_retest(desks):
+    a, b = desks
+    platform = Platform()
+    for desk, choice in ((a, "不通过"), (b, "通过")):
+        ledger_sync.record_entries(desk, SN, [entry("SYS-009", choice, choice, kind="ros2"),
+                                              entry("SYS-001/RP003", choice + "x", choice, kind="ros2")],
+                                   origin=choice, operator="")
+        ledger_sync.sync_backend(desk, platform, SN)
+    state = ledger_sync.sync_backend(a, platform, SN)
+    assert [r["row_key"] for r in state["conflicts"]] == ["SYS-009", "SYS-001/RP003"]
+    assert {r["verdict"] for r in state["conflicts"][0]["heads"]} == {"不通过", "通过"}
+    assert {r["row_key"]: r for r in state["rows"]}["SYS-009"]["display"] == "待裁决"
+    with pytest.raises(ledger_sync.LedgerSyncError, match="冲突"):
+        ledger_sync.final_submit(a, platform, SN, acknowledged=[])
+    ledger_sync.record_entries(a, SN, [entry("SYS-009", "resolve", "通过", kind="ros2"),
+                                       entry("SYS-001/RP003", "resolve-x", "通过")], origin="A", operator="")
+    assert not ledger_sync.sync_backend(a, platform, SN)["conflicts"]
+
+
+def test_incomplete_ack_does_not_mark_sent_and_recovery_locks_domain(desks, monkeypatch):
+    a, _ = desks
+    platform = Platform()
+    original = platform.call
+    ledger_sync.record_entries(a, SN, [entry("SYS-001", "one", "通过")], origin="A", operator="")
+
+    def empty_post(method, path, **kwargs):
+        response = original(method, path, **kwargs)
+        return {} if method == "POST" else response
+
+    monkeypatch.setattr(platform, "call", empty_post)
+    with pytest.raises(ledger_sync.LedgerSyncError, match="回执"):
+        ledger_sync.sync_backend(a, platform, SN, owner="demo")
+    assert ledger_sync.status(a, SN)["unsent"] == 1
+    assert not a.sn_domain(SN)["locked"]
+    assert ledger_sync.sync_backend(a, platform, SN, owner="demo")["unsent"] == 0
+    assert len(platform.events) == 1 and a.sn_domain(SN)["locked"]
+    with pytest.raises(ValueError, match="锁定"):
+        a.set_sn_domain(SN, "RD", "demo")
+
+
+def test_reconcile_restored_platform_and_avoid_transferring_to_another_site(desks):
+    a, _ = desks
+    platform = Platform()
+    platform.base_url = "https://site.invalid"
+    ledger_sync.record_entries(a, SN, [entry("SYS-001", "one", "通过")], origin="A", operator="")
+    ledger_sync.sync_backend(a, platform, SN, owner="demo")
+    assert a.sn_domain(SN)["locked"] == 1
+    platform.events.clear()
+    assert ledger_sync.sync_backend(a, platform, SN)["unsent"] == 0
+    assert len(platform.events) == 1
+    platform.base_url = "https://other.invalid"
+    with pytest.raises(ledger_sync.LedgerSyncError, match="另一平台"):
+        ledger_sync.sync_backend(a, platform, SN)
+
+
+def test_only_bound_robot_can_push_events(tmp_path, monkeypatch, desks):
+    a, _ = desks
+    robot, platform = Robot(tmp_path / "robot", monkeypatch), Platform()
+    ledger_sync.sync_robot(a, CONTEXT, SN, [entry("SYS-001", "one", "通过")], origin="A", exchange=robot.exchange)
+    platform.identity = {"robot_id": "different", "archive_id": "conflict"}
+    with pytest.raises(ledger_sync.LedgerSyncError, match="身份"):
+        ledger_sync.sync_backend(a, platform, SN)
+    assert not platform.events and not any(method == "POST" for method, _ in platform.calls)
+
+
+def test_restore_summaries_and_fresh_model_on_replacement_station(tmp_path, desks, monkeypatch):
+    a, _ = desks
+    platform = Platform()
+    ledger_sync.record_entries(a, SN, [entry("SYS-001", "one", "通过")], origin="A", operator="")
+    ledger_sync.sync_backend(a, platform, SN)
+    old = platform.call
+    monkeypatch.setattr(platform, "call", lambda *args, **kw: {**old(*args, **kw), "model": "28轴"})
+    with closing(FactoryStore(tmp_path / "replacement")) as b:
+        state = ledger_sync.sync_backend(b, platform, SN)
+        assert state["model"] == "28轴" and b.model_dof(SN) == 28
+        assert state["missing_summaries"] == 1
+        assert ledger_sync.restore_summaries(b, platform, SN, state["cycle_id"]) == 1
+        assert ledger_sync.status(b, SN)["rows"][0]["actual_result"] == "记录"
+        assert ledger_sync.restore_summaries(b, platform, SN, state["cycle_id"]) == 0
+        assert state["basis_digest"] == ledger_sync.status(b, SN)["basis_digest"]
+
+
+def test_robot_receipt_never_moves_back_and_cycle_change_drops_old_pointer(tmp_path, monkeypatch, desks):
+    a, _ = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    initial = ledger_sync.sync_robot(a, CONTEXT, SN, origin="A", exchange=robot.exchange)
+    cycle_id = initial["cycle_id"]
+    receipt = {"cycle_id": cycle_id, "revision": 1, "report_id": "report-1", "overall": "通过"}
+    ledger_sync.remember_cycle(a, SN, cycle_id, "SUBMITTED", receipt=receipt)
+    ledger_sync.note_submission(CONTEXT, {**receipt, "report_id": "report-2", "revision": 2}, exchange=robot.exchange)
+    assert "noted_submission" not in ledger_sync.robot_step(a, CONTEXT, SN, [], exchange=robot.exchange)
+    for note in (receipt, {**receipt, "revision": 2}, {**receipt, "cycle_id": "OTHER#3"}):
+        with pytest.raises(ValueError):
+            robot.exchange(CONTEXT, {"op": "note_submission", "expected_archive_id": initial["archive_id"],
+                                     "submission": note})
+    assert robot.exchange(CONTEXT, {"op": "read"})["header"]["last_submission"]["report_id"] == "report-2"
+    ledger_sync.remember_cycle(a, SN, f"{SN}#2", "OPEN")
+    assert ledger_sync.last_receipt(a, SN) is None
+
+
+def test_identity_conflict_remains_read_only_across_disconnects(desks):
+    a, _ = desks
+    platform = Platform()
+    ledger_sync.record_entries(a, SN, [entry("SYS-001", "one", "通过")], origin="A", operator="")
+
+    def wrong_machine(context, body):
+        return {"header": {"sn": "another"}}
+
+    def disconnect(context, body):
+        raise TimeoutError()
+
+    for exchange in (wrong_machine, disconnect):
+        assert ledger_sync.robot_step(a, CONTEXT, SN, [], exchange=exchange)["state"] == "identity_conflict"
+        preview = ledger_sync.sync_backend(a, platform, SN)
+        assert preview["problems"] and preview["unsent"] == 1
+        with pytest.raises(ledger_sync.LedgerSyncError, match="铭牌"):
+            ledger_sync.final_submit(a, platform, SN, acknowledged=[])
+        assert all(method == "GET" for method, _ in platform.calls)
+
+
+@pytest.mark.parametrize("field", ["event_count", "basis_digest", "sn"])
+def test_malformed_inventory_never_marks_local_events_as_sent(desks, monkeypatch, field):
+    a, _ = desks
+    platform = Platform()
+    ledger_sync.record_entries(a, SN, [entry("SYS-001", "one", "通过")], origin="A", operator="")
+    original = platform.call
+
+    def omit(method, path, **kwargs):
+        result = original(method, path, **kwargs)
+        if method == "GET" and platform.events:
+            result.pop(field)
+        return result
+
+    monkeypatch.setattr(platform, "call", omit)
+    with pytest.raises(ledger_sync.LedgerSyncError, match="回执"):
+        ledger_sync.sync_backend(a, platform, SN)
+    assert ledger_sync.status(a, SN)["unsent"] == 1
+    assert len(platform.events) == 1

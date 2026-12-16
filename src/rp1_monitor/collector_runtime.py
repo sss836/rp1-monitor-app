@@ -900,6 +900,21 @@ def _factory_ledger(home, root, request):
         note = request.get("submission")
         if header is None or not isinstance(note, dict):
             raise ValueError("机器人尚未建立测试档案")
+        def receipt_order(value):
+            sample, _, cycle = str(value.get("cycle_id") or "").rpartition("#")
+            revision = str(value.get("revision") or "")
+            if (sample != sn or not re.fullmatch(r"[1-9][0-9]{0,3}", cycle)
+                    or not re.fullmatch(r"[1-9][0-9]{0,9}", revision)
+                    or not isinstance(value.get("report_id"), str) or not 1 <= len(value["report_id"]) <= 128):
+                raise ValueError("最近报告与本机 SN 或版本不一致")
+            return int(cycle), int(revision)
+
+        current = header.get("last_submission")
+        updated = receipt_order(note)
+        if current:
+            previous = receipt_order(current)
+            if updated < previous or (updated == previous and note["report_id"] != current["report_id"]):
+                raise ValueError("机器人已保存更新或不同的报告回执，请同步台账")
         header = dict(header, last_submission={key: str(note.get(key) or "")[:128] for key in (
             "cycle_id", "revision", "overall", "report_id", "submitted_at", "station_id")})
         _publish_private(directory, directory / "identity.json", _latest_bytes(header))
@@ -941,17 +956,25 @@ def _mtbf_private(path, kind):
     return info
 
 
-def _mtbf_load(path, robot_id, validate):
-    """(events, size of the complete prefix); a torn last line from power loss is ignored."""
+def _mtbf_snapshot(path):
     if not os.path.lexists(path):
-        return [], 0
+        return b""
     info = _mtbf_private(path, stat.S_ISREG)
     if info.st_nlink != 1 or info.st_size > _MTBF_BYTES:
         raise ValueError("MTBF运行日志文件链接数或大小无效")
     raw = path.read_bytes()
-    complete = raw.rfind(b"\n") + 1
+    return raw[:raw.rfind(b"\n") + 1]
+
+
+def _mtbf_load(path, robot_id, validate):
+    """Always validate every complete row before a write."""
+    raw = _mtbf_snapshot(path)
+    return _mtbf_decode(raw, robot_id, validate), len(raw)
+
+
+def _mtbf_decode(raw, robot_id, validate, first=1):
     events = []
-    for number, line in enumerate(raw[:complete].splitlines(), 1):
+    for number, line in enumerate(raw.splitlines(), first):
         if not line.strip():
             continue
         try:
@@ -961,7 +984,33 @@ def _mtbf_load(path, robot_id, validate):
         if event["robot_id"] != robot_id:
             raise ValueError("MTBF运行日志包含其他机器人的事件")
         events.append(event)
-    return events, complete
+    return events
+
+
+def _mtbf_read_page(raw, robot_id, validate, offset, limit, prefix):
+    """Skip JSON decoding only for a prefix already verified by this desktop.
+    SHA-256 is recomputed on this snapshot. No offset, ID or mtime alone is trusted.
+    A blank or noncanonical file follows the original full-validation path.
+    """
+    total = raw.count(b"\n")
+    canonical_rows = (not raw or raw.startswith(b"{")) and raw.count(b"\n{") == total - 1 and b"\r" not in raw
+    if not canonical_rows or offset > total:
+        rows = _mtbf_decode(raw, robot_id, validate)
+        return {"events": rows[offset:offset+limit], "total": len(rows)}
+    start = 0
+    for _ in range(offset):
+        start = raw.index(b"\n", start) + 1
+    match = bool(prefix and hashlib.sha256(memoryview(raw)[:start]).hexdigest() == prefix)
+    end, previous = start, start
+    for _ in range(min(limit, total - offset)):
+        previous, end = end, raw.index(b"\n", end) + 1
+    page = _mtbf_decode(raw[start:end], robot_id, validate, offset + 1)
+    if not match and offset:
+        # A changed prefix may still be valid after a reimage, or contain damage.
+        _mtbf_decode(raw[:start], robot_id, validate)
+    return {"events": page, "total": total, "prefix_changed": bool(prefix) and not match,
+            "prefix": hashlib.sha256(memoryview(raw)[:end]).hexdigest(),
+            "overlap_prefix": hashlib.sha256(memoryview(raw)[:previous]).hexdigest()}
 
 
 def _mtbf_journal(home, request):
@@ -998,6 +1047,12 @@ def _mtbf_journal(home, request):
     lock = directory / ".journal.lock"
     if lock.is_symlink():
         raise ValueError("MTBF运行日志锁路径不安全")
+    if op == "read":
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH)
+            snapshot = _mtbf_snapshot(path)
+        page = _mtbf_read_page(snapshot, robot_id, validate, offset, limit, request.get("prefix"))
+        return {**result, "exists": True, **page}
     with lock.open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         events, complete = _mtbf_load(path, robot_id, validate)

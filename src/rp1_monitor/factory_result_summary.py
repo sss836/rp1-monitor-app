@@ -238,6 +238,8 @@ def _zero_reference_summary(record):
     lines = [f"标零位复查 · {record['robot_id']} · {record['saved_at']}。",
              f"达标 {counts['passed']}/{len(rows)}，不达标 {counts['failed']}，跳过 {counts['skipped']}，未完成 {unfinished}。",
              f"原始编码器参考 0°，容差 ±{limits['raw_tolerance_deg']:g}°，要求 {limits['required_samples']} 次有效采样。"]
+    if report.get("source", {}).get("kind") == "rp24_encoder":
+        lines.append(f"自研 RP · 24 轴 · 电机配置摘要 {record['configuration_sha256'][:12]}。")
     if record.get("end_reason"):
         lines.append(f"停止原因 {record['end_reason']}。")
     lines.append("复查记录作为本项证据，原有行程检查和人工结论独立保存。")

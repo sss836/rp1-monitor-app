@@ -17,7 +17,7 @@ import struct
 import tempfile
 import threading
 import zlib
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -530,6 +530,11 @@ def _validate_database(path, manifest):
             raise ValueError("日志事件数与清单不一致")
 
 
+def _file_sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else hashlib.sha256(source.read()).hexdigest()
+
+
 class FactoryStore:
     """Own only files in a dedicated PC directory; never delete robot/source files."""
 
@@ -765,13 +770,13 @@ class FactoryStore:
                 if (summary.get("schema_version") != KEY_DATA_SCHEMA or summary.get("duration_seconds") != duration
                         or not isinstance(summary.get("metrics"), dict)):
                     raise ValueError("关键数据统计格式或记录时长不一致")
-                for key, stat in summary["metrics"].items():
-                    if (not isinstance(key, str) or not isinstance(stat, dict)
-                            or any(type(stat.get(k)) is not int or stat[k] < 0 for k in ("observations", "valid", "missing"))
-                            or stat["valid"] + stat["missing"] != stat["observations"]):
+                for key, metric_stat in summary["metrics"].items():
+                    if (not isinstance(key, str) or not isinstance(metric_stat, dict)
+                            or any(type(metric_stat.get(k)) is not int or metric_stat[k] < 0 for k in ("observations", "valid", "missing"))
+                            or metric_stat["valid"] + metric_stat["missing"] != metric_stat["observations"]):
                         raise ValueError("关键数据有效和缺失次数不一致")
                     for name in ("minimum", "maximum", "mean", "maximum_age_ms", "maximum_valid_gap_seconds"):
-                        value = stat.get(name)
+                        value = metric_stat.get(name)
                         if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
                             raise ValueError("关键数据统计含无效数值")
             return {**summary, "duration_seconds": duration,
@@ -1065,7 +1070,11 @@ class FactoryStore:
         dof, report = data.get("dof"), data.get("report")
         if type(dof) is not int or dof not in (24, 28) or not isinstance(report, dict):
             raise ValueError("标零位复查报告或机型无效")
-        reference = ZeroReferenceCheck(dof, data.get("configuration_sha256")).report()
+        source = report.get("source")
+        if not isinstance(source, dict):
+            raise ValueError("复查报告缺少来源")
+        reference = ZeroReferenceCheck(dof, data.get("configuration_sha256"),
+                                       rp_profile=source.get("rp_profile")).report()
         if (any(report.get(key) != reference[key] for key in ("schema_version", "mode", "dof", "limits", "source"))
                 or data.get("configuration_sha256") != reference["source"]["configuration_sha256"]):
             raise ValueError("标零位复查报告的配置、来源或参考不匹配")
@@ -1208,20 +1217,50 @@ class FactoryStore:
                 self.db.execute("INSERT INTO segments VALUES(?,?,?,?,?)", (identifier, sn, 5 if manifest["test_type"] == "stunt" else 4, _json(manifest), imported_at))
             return {**manifest, "imported_at": imported_at, "duplicate": False}
 
-    def add_attachment(self, sn, item, path):
-        sn, item, identifier = _sn(sn), _item(item), str(uuid4())
+    def attach_motor_receipt(self, sn, path, *, note="", status=None, completed=None, expected_sha256=None):
+        """A durable receipt can be linked again without repeating a device operation."""
+        sn = _sn(sn)
+        digest = _file_sha256(Path(path))
+        if expected_sha256 is not None and expected_sha256 != digest:
+            raise ValueError("维修回执在核对后有变化，已停止关联")
+        identifier = str(uuid5(NAMESPACE_URL, f"rp1-motor-receipt:{sn}:{digest}"))
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            existing = self.db.execute("SELECT sn,item FROM attachments WHERE attachment_id=?", (identifier,)).fetchone()
+            if existing:
+                if existing[0] != sn or existing[1] != 1:
+                    raise ValueError("回执归属不符")
+                return
+            previous = self.results(sn)[0]["latest"] or {}
+            prior = previous.get("notes", "")
+            composed = prior + ("\n" + note if note else "")
+            self.add_attachment(sn, 1, path, _receipt=identifier)
+            self.save_result(sn, 1, status if status is not None else previous.get("status", "incomplete"),
+                             composed if len(composed) <= 10000 else prior, previous.get("segment_ids", []),
+                             [*previous.get("attachment_ids", []), identifier],
+                             completed=completed if completed is not None else previous.get("completed", False),
+                             _receipt_note=note)
+
+    def add_attachment(self, sn, item, path, *, _receipt=None):
+        sn, item, identifier = _sn(sn), _item(item), _receipt or str(uuid4())
         with self.lock, tempfile.TemporaryDirectory(prefix=".attachment-", dir=self.attachments) as temporary:
             staging = Path(temporary) / "data"
             count, digest = _copy_file(path, staging)
+            if _receipt and str(uuid5(NAMESPACE_URL, f"rp1-motor-receipt:{sn}:{digest}")) != identifier:
+                raise ValueError("关联过程中维护回执已改变，请重新核对")
             target = self.attachments / identifier
-            os.rename(staging, target)
+            if _receipt and (target.is_symlink() or target.exists()):
+                if target.is_symlink() or _file_sha256(target) != digest:
+                    raise ValueError("已保存的维护回执与本次文件不一致")
+            else:
+                os.rename(staging, target)
             _sync_directory(self.attachments)
             payload = dict(attachment_id=identifier, sn=sn, item=item, name=Path(path).name, bytes=count, sha256=digest, created_at=_now())
-            with self.db:
+            with self.db if _receipt is None else nullcontext():
                 self.db.execute("INSERT INTO attachments VALUES(?,?,?,?)", (identifier, sn, item, _json(payload)))
             return payload
 
-    def save_result(self, sn, item, status, notes="", segment_ids=None, attachment_ids=None, completed=None):
+    def save_result(self, sn, item, status, notes="", segment_ids=None, attachment_ids=None, completed=None, *, _receipt_note=None):
         sn, item = _sn(sn), _item(item)
         if item == 5 and self.model_dof(sn) == 28:
             raise ValueError("28轴的特技测试不适用，无需填写通过或完成")
@@ -1258,7 +1297,9 @@ class FactoryStore:
                 payload["completion_note"] = "第4项已由人员确认测试完毕。"
                 if not self.item_duration_satisfied(sn, item):
                     payload["completion_note"] += "确认时本机站立记录未能证明达到7200秒，时长证据待复核。"
-            with self.db:
+            if _receipt_note:
+                payload["maintenance_note"] = _receipt_note
+            with self.db if _receipt_note is None else nullcontext():
                 self._remember_manual_origin(sn)
                 self.db.execute("INSERT INTO results VALUES(?,?,?,?,?)", (payload["result_id"], sn, item, payload["created_at"], _json(payload)))
             return payload
@@ -1565,9 +1606,15 @@ class FactoryStore:
                     answer[-1].update(status="not_applicable", completed=False)
             return answer
 
-    def roster(self):
+    def sample_ids(self):
+        """The SN picker must not reconstruct every historical test."""
         with self.lock:
             rows = self.db.execute("SELECT sample_id AS sn FROM robot_sample_binding UNION SELECT sn FROM segments UNION SELECT sn FROM results UNION SELECT sn FROM attachments UNION SELECT sn FROM board_snapshots UNION SELECT sn FROM calibration_checks UNION SELECT sn FROM light_observations UNION SELECT sn FROM sn_models UNION SELECT sn FROM functional_checks UNION SELECT sn FROM soc_observations UNION SELECT sn FROM estop_pairing_checks UNION SELECT sn FROM dexhand_checks ORDER BY sn").fetchall()
+            return [row["sn"] for row in rows]
+
+    def roster(self):
+        with self.lock:
+            rows = ({"sn": sn} for sn in self.sample_ids())
             return [dict(sn=row["sn"], segment_count=len(self.list_segments(row["sn"])), items=[dict(item=result["item"], status=result["status"], completed=result["completed"]) for result in self.results(row["sn"])]) for row in rows]
 
     def metrics(self, segment_id):

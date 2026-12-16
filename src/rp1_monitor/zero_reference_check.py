@@ -15,12 +15,18 @@ READING_FIELDS = ("logical_measured_deg", "logical_delta_deg", "raw_angles_deg",
 class ZeroReferenceCheck:
     """Require three post-confirmation sweeps in the selected mechanical pose."""
 
-    def __init__(self, dof, configuration_sha256=None):
+    def __init__(self, dof, configuration_sha256=None, *, rp_profile=None):
         self.dof = dof
         self.digest = CONFIGURATION_SHA256[dof] if configuration_sha256 is None else configuration_sha256
         # The bundled coordinate math is validated here. The SSH monitor checks
         # the running board's source and configuration before delivering frames.
-        self._binding = mapping._encoder_observation_binding(mapping.version_bound_mapping(dof, configuration_sha256=self.digest), policy_gains=False)
+        self.rp_profile = deepcopy(rp_profile)
+        if rp_profile is not None:
+            if dof != 24:
+                raise ValueError("RP 仅支持 24 轴")
+            self._binding = mapping.rp_observation_mapping(self.rp_profile, self.digest)
+        else:
+            self._binding = mapping._encoder_observation_binding(mapping.version_bound_mapping(dof, configuration_sha256=self.digest), policy_gains=False)
         self._binding["source_verified"] = True
         self.results = []
         for index, row in enumerate(self._binding["rows"]):
@@ -59,7 +65,8 @@ class ZeroReferenceCheck:
         return dict(schema_version=1, mode="encoder_zero_reference_recheck", dof=self.dof,
                     phase=current["status"] if current else "complete", current_index=self.current_index,
                     current=current, results=results, limits=dict(LIMITS), source={
-                        "kind": "version_bound_lro_encoder",
+                        **({"kind": "rp24_encoder", "rp_profile": deepcopy(self.rp_profile)}
+                           if self.rp_profile else {"kind": "version_bound_lro_encoder"}),
                         "reference_basis": "official_deploy_encoder_raw_zero",
                         "configuration_sha256": self.digest,
                         "timestamp_basis": "kernel_so_timestampns", "hardware_acceptance": False,

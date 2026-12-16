@@ -1,4 +1,4 @@
-"""Native read-only joint-angle stream from the disabled LRO encoders."""
+"""Native read-only joint-angle stream from the LRO and RP encoders."""
 
 import argparse
 import math
@@ -51,7 +51,7 @@ def _other_writer(executable, arguments, session_id):
                                  and "postzero_passive_capture" not in arg for arg in arguments)
 
 
-def _sweep(motors, connections, control, guard, next_query_ns):
+def _sweep(motors, connections, control, guard, next_query_ns, *, rp=False):
     samples = {}
     for motor in motors:
         control.check()
@@ -62,7 +62,7 @@ def _sweep(motors, connections, control, guard, next_query_ns):
         if delay_ns > 0:
             control.pause(delay_ns / 1_000_000_000)
         try:
-            sample = reader.query_once(connection, motor["motor_id"], control, guard)
+            sample = reader.query_once(connection, motor["motor_id"], control, guard, **({"rp": True} if rp else {}))
         except OSError:
             # A socket failure on one axis does not supply any angle evidence.
             next_query_ns = time.monotonic_ns() + QUERY_INTERVAL_NS
@@ -104,6 +104,14 @@ def _logical_positions(binding, samples, previous_ankles):
     return positions, received
 
 
+def _read_binding(dof):
+    motors, digest, profile = reader.observation(dof, allow_crlf=True)
+    if profile:
+        return motors, digest, mapping.rp_observation_mapping(profile, digest)
+    binding = mapping.encoder_observation_mapping(dof, motors, reader.ROOT, allow_crlf=True)
+    return motors, digest, binding
+
+
 def run_session(dof, session_id, *, stdin=None, output=None):
     session_id = str(UUID(str(session_id)))
     stdin, output = stdin or sys.stdin, output or sys.stdout
@@ -130,28 +138,27 @@ def run_session(dof, session_id, *, stdin=None, output=None):
             guard = reader.WriterGuard(control, extra_conflict=lambda executable, args: _other_writer(
                 executable, args, session_id))
             guard.check(force=True)
-            motors, digest = reader.load_configuration(dof)
-            binding = mapping.encoder_observation_mapping(dof, motors, reader.ROOT)
+            motors, digest, binding = _read_binding(dof)
+            profile = binding.get("rp_profile")
             connections = {}
             for interface in dict.fromkeys(motor["interface"] for motor in motors):
                 control.check()
                 try:
                     connections[interface] = resources.enter_context(reader.open_can(interface, [
-                        motor["motor_id"] for motor in motors if motor["interface"] == interface
+                        reader.reply_id(motor["motor_id"], profile) for motor in motors if motor["interface"] == interface
                     ]))
                 except OSError:
                     continue
             if not connections:
                 raise ValueError("无法打开任何已核对的CAN总线")
-            emit("metadata", dof=dof, joint_names=binding["joint_names"], configuration_sha256=digest)
+            emit("metadata", dof=dof, joint_names=binding["joint_names"], configuration_sha256=digest,
+                 **({"rp_profile": profile} if profile else {}))
             sweep_number, previous_ankles, next_query_ns = 0, {}, 0
             while time.monotonic_ns() < deadline:
                 sweep_started = time.monotonic_ns()
-                if reader.load_configuration(dof) != (motors, digest) or (
-                    mapping.encoder_observation_mapping(dof, motors, reader.ROOT) != binding
-                ):
+                if _read_binding(dof) != (motors, digest, binding):
                     raise ValueError("采样期间机器人配置或角度映射已改变，请重新连接核对")
-                samples, next_query_ns = _sweep(motors, connections, control, guard, next_query_ns)
+                samples, next_query_ns = _sweep(motors, connections, control, guard, next_query_ns, rp=bool(profile))
                 positions, received = _logical_positions(binding, samples, previous_ankles)
                 control.check()
                 finished = time.monotonic_ns()

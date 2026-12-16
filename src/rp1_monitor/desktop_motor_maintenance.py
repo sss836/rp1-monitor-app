@@ -4,15 +4,26 @@ from uuid import uuid4
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QFormLayout, QHBoxLayout, QHeaderView, QLineEdit, QPlainTextEdit,
-    QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QCheckBox,
+    QFormLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 from . import motor_firmware
-from .desktop_motor_parameters import MotorParameterDialog, ParameterWorker, text
+from .desktop_motor_parameters import MotorParameterDialog, ParameterWorker, ReceiptRepair, text
 
 
 class MotorMaintenancePanel(QWidget):
+    rp_observation_requested = Signal()
     report_requested = Signal(str, str)
     busy_changed = Signal(bool)
 
@@ -26,6 +37,16 @@ class MotorMaintenancePanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         self.identity = text("请在整机测试中选择 SN，并连接对应机器人。")
         layout.addWidget(self.identity)
+        self.protocol_note = text("固件和参数写入仅适用于雷赛。自研 RP 请到「角度监控 → 电机输出轴角」查看型号、温度、电流与故障。")
+        self.protocol_note.hide()
+        protocol_row = QHBoxLayout()
+        protocol_row.addWidget(self.protocol_note, 1)
+        self.rp_observe = QPushButton("查看 RP 电机反馈")
+        self.rp_observe.setToolTip("切换到原始轴角监控。由操作员手动开始，不触发固件或参数操作。")
+        self.rp_observe.clicked.connect(self.rp_observation_requested.emit)
+        self.rp_observe.hide()
+        protocol_row.addWidget(self.rp_observe)
+        layout.addLayout(protocol_row)
         self.password = QLineEdit()
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         self.password.setPlaceholderText("本次维护使用，离开页面后清除")
@@ -63,6 +84,8 @@ class MotorMaintenancePanel(QWidget):
                 self.show_section(self.section)
         self.identity.setText(error or (f"SN {sn} · {context['robot_id']} · {dof} 轴 · {context['target']}"
                                        if binding else "请在整机测试中选择 SN，并连接对应机器人。"))
+        self.protocol_note.setVisible(bool(binding) and dof == 24)
+        self.rp_observe.setVisible(bool(binding) and dof == 24)
         self.tabs.setVisible(bool(binding))
         self.password.setEnabled(bool(binding))
 
@@ -88,6 +111,7 @@ class MotorMaintenancePanel(QWidget):
 
     def set_busy(self, busy):
         self.busy = busy
+        self.rp_observe.setEnabled(not busy)
         for index in range(self.tabs.count()):
             self.tabs.setTabEnabled(index, not busy or index == self.tabs.currentIndex())
         self.password.setEnabled(not busy)
@@ -128,6 +152,8 @@ class MotorFirmwarePanel(QWidget):
         layout.addLayout(controls)
         self.status = text("先核对电机清单，再选择要刷写的电机。已是目标版本的电机也可重刷。")
         layout.addWidget(self.status)
+        self.repair = ReceiptRepair(self)
+        layout.addWidget(self.repair)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["选择 / 电机 / 型号", "当前或更新前版本", "更新后版本", "结果"])
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -230,7 +256,8 @@ class MotorFirmwarePanel(QWidget):
             try:
                 self.save_report(self.sn, request, dict(state="requested", before=self.plan))
             except Exception as error:
-                self.status.setText(f"刷写前记录未保存：{error}")
+                self.repair.show_error(error)
+                self.status.setText(f"未执行刷写。{error}")
                 return
         self.plan = None
         self.request = request
@@ -268,6 +295,9 @@ class MotorFirmwarePanel(QWidget):
                 self.save_report(self.sn, self.request, result)
                 self.report_available = True
         except Exception as error:
+            self.repair.show_error(error)
+            self.report_available = False
+            self.plan = None
             detail += f" 归档失败：{error}"
         self.status.setText(detail)
 
@@ -291,9 +321,15 @@ class MotorFirmwarePanel(QWidget):
                 if version.get("source") == "numeric":
                     cell.setToolTip("电机数字版本回执")
                 self.table.setItem(index, column, cell)
+            reason = row.get("detail") or row.get("error")
+            if reason and row.get("status") not in {"verified", "read"}:
+                status += " · " + str(reason)
+            elif row.get("status") == "not_attempted":
+                status += " · 回执未提供原因"
             cell = QTableWidgetItem(status)
             cell.setToolTip(row.get("detail") or "")
             self.table.setItem(index, 3, cell)
+        self.table.resizeRowsToContents()
         self.table.blockSignals(False)
 
     def finished_worker(self):

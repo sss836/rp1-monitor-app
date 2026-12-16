@@ -102,9 +102,11 @@ def test_progress_by_action_against_plan_v1_1_and_sample_plan():
     rows = {item["action"]: item for item in progress["actions"]}
     assert [item["label"] for item in progress["actions"]] == ["走路", "跑步", "站立", "跳舞", "特技"]
     assert rows["WALK_UNLOADED"]["hours"] == 1.5 and rows["WALK_UNLOADED"]["plan_hours"] == 162
-    assert rows["DANCE"]["completion"] == pytest.approx(0.5 / 33) and rows["STUNT_ACTION"]["hours"] == 0
-    assert progress["hours_total"] == 2.0 and progress["plan_hours"] == 480
-    assert progress["completion"] == pytest.approx(2 / 480)
+    # The same physical sample ran overlapping segments. Keep both but credit the interval once.
+    assert progress["overlap_hours"] == 0.5 and progress["recorded_hours"] == 2.0
+    assert rows["DANCE"]["completion"] == 0 and rows["STUNT_ACTION"]["hours"] == 0
+    assert progress["hours_total"] == 1.5 and progress["plan_hours"] == 480
+    assert progress["completion"] == pytest.approx(1.5 / 480)
     custom = core.progress(walk, plan_task_hours={"WALK_UNLOADED": 3}, plan_hours=10)
     assert custom["actions"][0]["completion"] == 0.5 and custom["actions"][1]["plan_hours"] is None
     assert custom["plan_hours"] == 10.0

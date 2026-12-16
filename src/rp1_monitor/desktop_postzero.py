@@ -298,7 +298,7 @@ class PostzeroDialog(QDialog):
             "不使能、不写零、不发送运动指令，不保存代码或启停服务；其他电机工具运行时拒绝查询。"
         )
         self.criteria.setText(
-            "按现有deploy的Type1位置量程显示每台电机三轮采样的最后有效角度；本模式只作观测，不判定标零通过。"
+            "自动匹配雷赛 Type1 或自研 RP，显示最后有效角度；本模式只作观测，不判定标零通过。"
             "电机尚未返回数据时显示缺失，不会补成0°。"
             if passive else
             "机械参考0° · 容差±3° · 每台3次反馈且波动不超过0.5°。"
@@ -306,7 +306,7 @@ class PostzeroDialog(QDialog):
         )
         if self.embedded:
             self.impact.setText(
-                "只监听已有电机反馈，不发送查询、使能或运动指令。请按原有流程使能电机。" if passive else
+                "只监听已有电机反馈，不发送查询、使能或运动指令。自研 RP 反馈无使能位，显示未知。" if passive else
                 "循环发送低频位置查询。保持电机供电，先退出现有运控和其他电机工具。"
             )
             self.start.setText("开始实时监听" if passive else "开始实时查询")
@@ -448,7 +448,8 @@ class PostzeroDialog(QDialog):
             passed = row.get("pose_recheck_passed")
             outcome = "在容差内" if passed is True else row.get("reason") or "等待反馈"
             values = (
-                f"{row['index']:02d} · {row.get('interface', '—')} / {row.get('motor_id', '—')}",
+                f"{row['index']:02d} · {row.get('interface', '—')} / {row.get('motor_id', '—')}" +
+                (" · "+row["model_name"] if "model_name" in row else ""),
                 number("angle_deg"), number("reference_deg"), number("deviation_deg"),
                 str(row.get("valid_sample_count", 0)), outcome,
                 "未知" if row.get("enabled") is None else "已使能" if row["enabled"] else "未使能",
@@ -486,6 +487,14 @@ class PostzeroDialog(QDialog):
     def render_live(self):
         report = self._snapshot or self.session.report()
         rows = report["rows"]
+        rp = bool(rows and "model_name" in rows[0])
+        if rp != (self.table.columnCount() == 10):
+            self.table.setColumnCount(10 if rp else 6)
+            headings = ["关节名称 · 总线 / ID", "原始轴角 / °", "关节机械设计限位（URDF）/ °",
+                        "反馈年龄 / s", "数据状态", "使能状态"]
+            if rp:
+                headings.extend(["电机 / °C", "MOS / °C", "电流 / A", "速度 / rad/s"])
+            self.table.setHorizontalHeaderLabels(headings)
         self.table.setRowCount(len(rows))
         fresh = 0
         for index, row in enumerate(rows):
@@ -495,10 +504,17 @@ class PostzeroDialog(QDialog):
             states = {"fresh": "实时", "stale": "过期", "waiting": "等待反馈",
                       "invalid": "反馈无效", "timeout": "无应答", "stopped": "已停止"}
             enabled = row["sample"].get("enabled") if status == "fresh" else None
+            if "model_name" in row:
+                title += " · " + row["model_name"]
+                if status == "invalid" and row["sample"].get("fault") and row["sample"].get("kernel_rx_timestamp"):
+                    states["invalid"] = f"RP 故障 0x{row['sample']['fault']:04X}"
             values = (f"{title} · {row['interface']} / {row['motor_id']}",
                       f"{row['angle_deg']:+.2f}" if status == "fresh" else "—", limits,
                       f"{row['age_s']:.1f}" if row["age_s"] is not None and status != "stopped" else "—",
                       states[status], "未知" if enabled is None else "已使能" if enabled else "未使能")
+            if rp:
+                values += ((f"{row['motor_c']:.2f}",f"{row['mos_c']:.2f}",f"{row['current_a']:+.2f}",
+                            f"{row['speed_rad_s']:+.4f}") if status=="fresh" else ("—",)*4)
             for column, value in enumerate(values):
                 item = self.table.item(index, column)
                 if item is None:
@@ -506,7 +522,11 @@ class PostzeroDialog(QDialog):
                     self.table.setItem(index, column, item)
                 if item.text() != value:
                     item.setText(value)
-        self.status.setText(self._failure or f"实时反馈 {fresh} / {self.session.dof} 台")
+                if "model_name" in row:
+                    item.setToolTip((f"电机 {row['motor_c']:.2f} °C · MOS {row['mos_c']:.2f} °C\n"
+                                     f"速度 {row['speed_rad_s']:+.4f} rad/s · 电流 {row['current_a']:+.2f} A")
+                                    if status == "fresh" else states[status])
+        self.status.setText(self._failure or (("自研 RP · " if rp else "") + f"实时反馈 {fresh} / {self.session.dof} 台"))
 
     def hideEvent(self, event):
         if self.embedded and self.worker and self.worker.isRunning():

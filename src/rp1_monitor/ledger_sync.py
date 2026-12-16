@@ -21,7 +21,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -129,8 +129,13 @@ def remember_cycle(store, sn, cycle_id, state, opened_at=None, receipt=None):
         store.db.execute(
             """INSERT INTO ledger_cycles(sample,cycle_id,state,opened_at,checked_at,last_receipt) VALUES(?,?,?,?,?,?)
             ON CONFLICT(sample) DO UPDATE SET cycle_id=excluded.cycle_id,state=excluded.state,
-            opened_at=coalesce(excluded.opened_at,ledger_cycles.opened_at),checked_at=excluded.checked_at,
-            last_receipt=coalesce(excluded.last_receipt,ledger_cycles.last_receipt)""",
+            opened_at=CASE WHEN ledger_cycles.cycle_id=excluded.cycle_id
+                THEN coalesce(excluded.opened_at,ledger_cycles.opened_at) ELSE excluded.opened_at END,
+            checked_at=excluded.checked_at,
+            last_receipt=CASE WHEN ledger_cycles.cycle_id<>excluded.cycle_id THEN excluded.last_receipt
+                WHEN excluded.last_receipt IS NULL THEN ledger_cycles.last_receipt
+                WHEN json_extract(ledger_cycles.last_receipt,'$.revision')>json_extract(excluded.last_receipt,'$.revision')
+                THEN ledger_cycles.last_receipt ELSE excluded.last_receipt END""",
             (sn, cycle_id, state, opened_at, _now(), json.dumps(receipt, ensure_ascii=False) if receipt else None))
 
 
@@ -267,7 +272,7 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
     result = exchange(context, {"op": "read", "cycle_id": cycle_id})
     header = result.get("header")
     if header and header.get("sn") != sn:
-        raise ValueError(f"机器人测试档案登记的 SN 为 {header.get('sn')}，与当前样品 {sn} 不同，请按铭牌核对")
+        raise LedgerSyncError("ledger_identity_stale", f"机器人测试档案登记的 SN 为 {header.get('sn')}，与当前样品 {sn} 不同，请按铭牌核对")
     newer = max((core.parse_cycle(c)[1] for c in result.get("cycles", ()) if c.startswith(sn + "#")), default=0)
     if newer > core.parse_cycle(cycle_id)[1]:
         # Another desktop already tests a reopened cycle; learn its opening time from the platform first.
@@ -297,7 +302,9 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
                 and _in_cycle(entry, opened_at)]
     save_events(store, imported)
     on_robot = set(result["event_ids"])
-    missing = [e for e in local_events(store, sn, cycle_id) if e["event_id"] not in on_robot]
+    bare = {e["event_id"] for e in result["events"] if e.get("summary") is None and e.get("summary_sha256")}
+    missing = [e for e in local_events(store, sn, cycle_id) if e["event_id"] not in on_robot
+               or (e["event_id"] in bare and e["summary"] is not None)]
     for start in range(0, len(missing), BATCH):
         batch = missing[start:start + BATCH]
         answer = exchange(context, {"op": "append", "sn": sn, "cycle_id": cycle_id,
@@ -318,6 +325,7 @@ def bind_robot(store, context, sn, *, origin, reset=False, exchange=station_ledg
     result = exchange(context, {"op": "bind", "sn": sn, "reset": reset or header is None,
                                 "expected_archive_id": header["archive_id"] if header else None, "bound_by": origin})
     _remember_archive(store, context["robot_id"], sn, result)
+    remember_status(store, sn, "robot", {"state": "bound", "archive_id": result["header"]["archive_id"]})
     return result
 
 
@@ -363,13 +371,20 @@ def robot_step(store, context, sn, entries, *, exchange=station_ledger):
         state = sync_robot(store, context, sn, entries, origin=origin_of(store), exchange=exchange)
         receipt = last_receipt(store, sn)
         if (state["state"] in {"synced", "created"} and receipt
-                and (state.get("last_submission") or {}).get("report_id") != receipt["report_id"]):
-            # Any desktop that connects later sees the last final submission without the platform.
-            note_submission(context, receipt, exchange=exchange)
-            state["noted_submission"] = receipt["revision"]
+                and receipt.get("cycle_id") == state["cycle_id"]
+                and _newer_receipt(receipt, state.get("last_submission"))):
+            if note_submission(context, receipt, exchange=exchange):
+                state["noted_submission"] = receipt["revision"]
     except Exception as error:  # noqa: BLE001 - reported to the executor, schema 1 sync stays usable
         state = {"state": "error", "message": str(error)[:300]}
+        if getattr(error, "code", None) == "ledger_identity_stale":
+            state["state"] = "identity_conflict"
     try:
+        if state["state"] == "error":
+            # A missing link does not resolve a previously observed identity conflict.
+            previous = last_status(store, sn).get("robot", {}).get("state")
+            if previous in {"identity_conflict", "needs_identity"}:
+                state["state"] = previous
         remember_status(store, sn, "robot", state)
     except Exception:  # noqa: BLE001
         pass
@@ -387,92 +402,301 @@ def status(store, sn):
     with store.lock:
         unsent = store.db.execute("SELECT count(*) FROM ledger_events WHERE sample=? AND cycle_id=? AND on_backend=0",
                                   (sn, cycle_id)).fetchone()[0]
+    by_id = {e["event_id"]: e for e in events}
+    # Show conflicting subitems even when they are not stand-alone report rows.
+    conflicts = []
+    for block in core.readiness(items, states)["hard_blockers"]:
+        heads = [by_id[key] for key in states[block["row_key"]]["frontier"]]
+        conflicts.append({**block, "heads": [
+            {key: e[key] for key in ("event_id", "origin", "operator", "verdict", "hlc")} for e in heads]})
+    for line in lines:
+        head = by_id.get(line.get("head")) or {}
+        summary = head.get("summary") or {}
+        entry = summary.get("entry")
+        row = entry.get("row") if isinstance(entry, dict) else summary.get("row")
+        row = row if isinstance(row, dict) else {}
+        line.update(has_summary=bool(summary), source_station=head.get("origin"),
+                    summary_hash=head.get("summary_sha256"), actual_result=str(row.get("actual_result") or "")[:4000])
     return {"sn": sn, "cycle_id": cycle_id, "cycle_state": state, "model": model_of(store, sn),
+            "last_receipt": last_receipt(store, sn), "conflicts": conflicts,
+            "missing_summaries": sum(e["summary"] is None and bool(e["summary_sha256"]) for e in events),
             "event_count": len(events), "basis_digest": core.basis_digest(events, cycle_id), "unsent": unsent,
             "readiness": core.readiness(items, states), "rows": lines, "overall_if_submitted": overall,
             "warnings": [s for s in states.values() if s["warning"]], "last_sync": last_status(store, sn),
             "robot_archive": robot_archive(store, sn)}
 
 
+def _invalid():
+    return LedgerSyncError("ledger_reply_invalid", "平台回执与本次同步不一致，请保留本机记录并重新同步。")
+
+
+def _newer_receipt(candidate, previous):
+    """Refuse foreign, older and ambiguous pointers; never overwrite same-version conflicts."""
+    if not previous:
+        return True
+    try:
+        sn, n = core.parse_cycle(candidate["cycle_id"])
+        other, before = core.parse_cycle(previous["cycle_id"])
+        if sn != other:
+            raise _invalid()
+        left = n, int(candidate["revision"])
+        right = before, int(previous["revision"])
+        if left == right and candidate["report_id"] != previous["report_id"]:
+            raise LedgerSyncError("ledger_report_conflict", "同一轮次和版本的报告编号不同，请核对平台回执")
+        return left > right
+    except (KeyError, TypeError, ValueError) as error:
+        if isinstance(error, LedgerSyncError):
+            raise
+        raise _invalid() from error
+
+
 def _pull(store, client, sn):
     remote = client.call("GET", BASE + quote(sn, safe="") + "?summaries=false")
+    if (not isinstance(remote, dict) or remote.get("sn") != sn
+            or not isinstance(remote.get("cycle"), dict) or not isinstance(remote.get("events"), list)):
+        raise _invalid()
     cycle = remote["cycle"]
-    # Only a reopened cycle (n > 1) excludes results observed before it was opened.
-    remember_cycle(store, sn, cycle["cycle_id"], cycle["state"], cycle.get("opened_at") if cycle.get("n", 1) > 1 else None)
-    save_events(store, [e for e in remote["events"] if e["sn"] == sn], on_backend=True)
+    cycle_id, n = cycle.get("cycle_id"), cycle.get("n")
+    if (type(n) is not int or not 1 <= n <= 9999 or cycle_id != core.cycle_id_for(sn, n)
+            or cycle.get("state") not in {"NEW", "OPEN", "SUBMITTED", "CLOSED"}):
+        raise _invalid()
+    events = core.merge(remote["events"])
+    if (len(events) != len(remote["events"])
+            or any(e["sn"] != sn or e["cycle_id"] != cycle_id for e in events.values())
+            or type(remote.get("event_count")) is not int or remote["event_count"] != len(events)
+            or remote.get("basis_digest")
+            != core.basis_digest(events.values(), cycle_id)):
+        raise _invalid()
+    known_cycle = current_cycle(store, sn)[0]
+    if core.parse_cycle(known_cycle)[1] > n:
+        raise LedgerSyncError("ledger_cycle_stale", "平台轮次早于本机记录，请核对平台地址及备份恢复情况。")
+    previous = last_receipt(store, sn)
+    reports = remote.get("submissions", [])
+    if not isinstance(reports, list):
+        raise _invalid()
+    latest = None
+    for row in reports:
+        if (not isinstance(row, dict) or row.get("cycle_id", cycle_id) != cycle_id or not row.get("report_id")
+                or type(row.get("revision")) is not int or row["revision"] < 1):
+            raise _invalid()
+        candidate = {**row, "cycle_id": cycle_id}
+        if _newer_receipt(candidate, latest):
+            latest = candidate
+    if latest:
+        _newer_receipt(latest, previous)  # rejects same-version disagreement
+    remember_cycle(store, sn, cycle_id, cycle["state"], cycle.get("opened_at") if n > 1 else None, latest)
+    save_events(store, events.values(), on_backend=True)
+    # Reconcile against the actual inventory, including a platform restored from an earlier backup.
+    absent = [e["event_id"] for e in local_events(store, sn, cycle_id) if e["event_id"] not in events]
+    with store.lock, store.db:
+        store.db.executemany("UPDATE ledger_events SET on_backend=0 WHERE event_id=?", [(i,) for i in absent])
+    model = remote.get("model")
+    if model in ("24轴", "28轴"):
+        with store.lock:
+            explicit = store.db.execute("SELECT dof FROM sn_models WHERE sn=?", (sn,)).fetchone()
+            if explicit is None:
+                try:
+                    store.set_model_dof(sn, int(model[:2]))
+                except ValueError as error:
+                    raise LedgerSyncError("ledger_model_mismatch", "平台机型与本机已有标定记录不一致，请核对 SN。") from error
+            if model != model_of(store, sn):
+                raise LedgerSyncError("ledger_model_mismatch", f"平台为 {model}，本机为 {model_of(store, sn)}，请核对机型。")
     return remote
 
 
-def sync_backend(store, client, sn, *, station_id=None):
-    """Pull the platform's events for the current cycle, push ours, align robot identity."""
+def restore_summaries(store, client, sn, cycle_id):
+    """Explicitly restore verified summaries, never manufacture CSV, attachments or measured values."""
+    if current_cycle(store, sn)[0] != cycle_id:
+        raise LedgerSyncError("ledger_basis_stale", "测试轮次已变，请先同步台账。")
+    wanted = [e["event_id"] for e in local_events(store, sn, cycle_id)
+              if e["summary"] is None and e["summary_sha256"]]
+    n = core.parse_cycle(cycle_id)[1]
+    restored = 0
+    for offset in range(0, len(wanted), 16):
+        batch = wanted[offset:offset + 16]
+        query = urlencode({"cycle": n, "summaries": "true", "summary_ids": batch}, doseq=True)
+        reply = client.call("GET", BASE + quote(sn, safe="") + "?" + query)
+        if reply.get("cycle_id") != cycle_id or not isinstance(reply.get("events"), list):
+            raise LedgerSyncError("ledger_summary_unavailable", "平台未提供本轮摘要下载，请先核对平台版本。")
+        items = list(core.merge(reply["events"]).values())
+        if any(e["sn"] != sn or e["cycle_id"] != cycle_id or e["event_id"] not in batch for e in items):
+            raise _invalid()
+        save_events(store, items, on_backend=True)
+        restored += sum(e["summary"] is not None for e in items)
+    return restored
+
+
+def _bind_before_upload(store, client, sn, known, station_id):
+    archive = robot_archive(store, sn)
+    if not archive or not archive.get("archive_id"):
+        return known
+    for field in ("robot_id", "hw_fingerprint"):
+        if known.get(field) and archive.get(field) and known[field] != archive[field]:
+            raise LedgerSyncError("ledger_identity_stale", "机器人编号或主控身份与平台登记不一致，已暂停上传，请核对铭牌。")
+    if known.get("hw_fingerprint") and not archive.get("hw_fingerprint"):
+        raise LedgerSyncError("ledger_identity_stale", "未读取到已登记的主控身份，请重新连接并核对。")
+    if core.identity_digest(known) == core.identity_digest(archive):
+        return known
+    answer = client.call("POST", BASE + quote(sn, safe="") + "/identity", payload={
+        **archive, "expected_archive_id": known.get("archive_id"),
+        **({"station_id": station_id} if station_id else {})})
+    if not isinstance(answer, dict) or core.identity_digest(answer) != core.identity_digest(archive):
+        raise _invalid()
+    return answer
+
+
+def _batches(events):
+    batch, size = [], 0
+    for event in events:
+        length = len(json.dumps(event, ensure_ascii=False).encode()) + 2
+        if batch and (len(batch) == BATCH or size + length > 4 * 1024**2 - 2048):
+            yield batch
+            batch, size = [], 0
+        batch.append(event)
+        size += length
+    if batch:
+        yield batch
+
+
+def review_basis(state):
+    return {k: state[k] for k in ("sn", "cycle_id", "event_count", "basis_digest", "model",
+                                   "catalog_digest", "identity_digest", "review_contract")}
+
+
+def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True):
+    """Pull the selected SN, verify identity, then require positive confirmation for every batch."""
     ensure(store)
+    destination = getattr(client, "base_url", "")
+    if destination:
+        with store.lock:
+            site = store.db.execute("SELECT value FROM ledger_meta WHERE key=?", ("site:" + sn,)).fetchone()
+        if site and site[0] != destination:
+            raise LedgerSyncError("ledger_site_changed", "该 SN 已同步到另一平台，请核对原连接地址，未转发本机记录。")
+    awaiting = {e["event_id"] for e in local_events(store, sn, where=" AND on_backend=0 AND created_here=1")}
     remote = _pull(store, client, sn)
+    if owner and any(e["event_id"] in awaiting for e in remote["events"]):
+        # A prior POST may have been accepted while its receipt was lost.
+        store.lock_sn_domain(sn, "MFG", owner)
     cycle_id, state = remote["cycle"]["cycle_id"], remote["cycle"]["state"]
     problems = []
-    if state != "CLOSED":
-        pending = local_events(store, sn, cycle_id, where=" AND on_backend=0")
-        answer = None
-        for start in range(0, len(pending), BATCH):
-            batch = pending[start:start + BATCH]
-            digest = hashlib.sha256("".join(sorted(e["event_id"] for e in batch)).encode()).hexdigest()
-            answer = client.call("POST", BASE + quote(sn, safe="") + "/events",
-                                 payload={"events": batch, **({"station_id": station_id} if station_id else {})},
-                                 key="ledger-events-" + digest[:48])
-            mark(store, [e["event_id"] for e in batch], "on_backend")
-        local = local_events(store, sn, cycle_id)
-        if answer and answer.get("basis_digest") != core.basis_digest(local, cycle_id):
-            # Another desktop uploaded in between; take its events too so the basis matches.
-            remote = _pull(store, client, sn)
-    else:
-        problems.append("该 SN 最近一轮测试已关闭；返修复测须由测试管理员在平台开启新轮次")
-    archive = robot_archive(store, sn)
     known = remote.get("identity") or {}
-    if archive and archive.get("archive_id") and (
-            known.get("archive_id") != archive["archive_id"] or known.get("robot_id") != archive["robot_id"]
-            or (archive.get("os_instance_id") and known.get("os_instance_id") != archive["os_instance_id"])):
-        try:
-            client.call("POST", BASE + quote(sn, safe="") + "/identity", payload={
-                **archive, "expected_archive_id": known.get("archive_id"),
-                **({"station_id": station_id} if station_id else {})})
-        except Exception as error:  # noqa: BLE001 - surfaced to the executor, records still sync
-            problems.append("机器人身份需人工确认：" + str(getattr(error, "message", error)))
-    return status(store, sn) | {"cycle_state": state, "problems": problems, "submissions": remote.get("submissions", [])}
+    if not isinstance(known, dict) or known.get("sn", sn) != sn:
+        raise _invalid()
+    if destination:
+        with store.lock, store.db:
+            store.db.execute("INSERT OR IGNORE INTO ledger_meta VALUES(?,?)", ("site:" + sn, destination))
+    if state == "CLOSED":
+        problems.append("该 SN 最近一轮测试已关闭，返修复测须由测试管理员在平台开启新轮次")
+    elif last_status(store, sn).get("robot", {}).get("state") in {"identity_conflict", "needs_identity"}:
+        problems.append("机器人档案缺失或 SN 冲突。仅拉取台账，请核对铭牌并重新绑定后补传。")
+    elif not upload:
+        problems.append("当前版本只读取台账，升级后可补传本机记录。")
+    else:
+        known = _bind_before_upload(store, client, sn, known, station_id)
+        pending = local_events(store, sn, cycle_id, where=" AND on_backend=0")
+        if any(e["summary"] is None and e["summary_sha256"] for e in pending):
+            raise LedgerSyncError("ledger_summary_unavailable", "平台缺少本机曾同步的事件，请在原工位恢复完整摘要后重试。")
+        for batch in _batches(pending):
+            ids = {e["event_id"] for e in batch}
+            digest = hashlib.sha256("".join(sorted(ids)).encode()).hexdigest()
+            body = {"events": batch, **({"station_id": station_id} if station_id else {})}
+            if remote.get("review_contract") == 1:
+                body["identity_digest"] = core.identity_digest(known)
+            answer = client.call("POST", BASE + quote(sn, safe="") + "/events",
+                                 payload=body, key="ledger-events-" + digest[:48])
+            if (not isinstance(answer, dict) or answer.get("cycle_id") != cycle_id
+                    or any(type(answer.get(k)) is not int or answer[k] < 0
+                           for k in ("accepted", "duplicates", "event_count"))
+                    or answer["accepted"] + answer["duplicates"] != len(ids)
+                    or answer["event_count"] < len(ids) or not isinstance(answer.get("basis_digest"), str)
+                    or not core.HEX64.fullmatch(answer["basis_digest"])):
+                raise _invalid()
+            # Read back the exact ids. A digest can also cover a concurrent station's events.
+            remote = _pull(store, client, sn)
+            if remote["cycle"]["cycle_id"] != cycle_id or not ids.issubset(e["event_id"] for e in remote["events"]):
+                raise _invalid()
+            if owner:
+                store.lock_sn_domain(sn, "MFG", owner)
+            if core.identity_digest(remote.get("identity")) != core.identity_digest(known):
+                raise LedgerSyncError("ledger_identity_stale", "同步时机器人档案已变化，请核对当前机器人后重试。")
+            if remote["cycle"]["state"] == "CLOSED":
+                problems.append("测试轮次已关闭，请先核对该轮记录。")
+                break
+    state = remote["cycle"]["state"]
+    items = catalog(store, sn)
+    return status(store, sn) | {"cycle_state": state, "problems": problems, "submissions": remote.get("submissions", []),
+                                 "review_contract": remote.get("review_contract", 0),
+                                 "identity_digest": core.identity_digest(known),
+                                 "catalog_digest": core.catalog_digest(model_of(store, sn), items)}
 
 
-def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, result_archive_id=None):
-    """Executor said all testing is done and uploaded. Sync, then ask the platform to freeze it."""
-    current = sync_backend(store, client, sn, station_id=station_id)
+def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, result_archive_id=None,
+                 result_sha256=None, expected=None, owner=None):
+    """Freeze only the exact version shown to the person, including model, catalog and identity."""
+    current = sync_backend(store, client, sn, station_id=station_id, owner=owner)
     if current["cycle_state"] == "CLOSED":
         raise LedgerSyncError("ledger_cycle_closed", current["problems"][0])
+    if current["problems"]:
+        raise LedgerSyncError("ledger_identity_stale", current["problems"][0])
     if current["unsent"]:
         raise LedgerSyncError("ledger_unsent", f"仍有 {current['unsent']} 条记录未上传平台，请联网后重试")
+    if expected is not None and review_basis(current) != expected:
+        raise LedgerSyncError("ledger_basis_stale", "确认期间测试记录、机型或机器人身份发生变化，请同步后重新确认。")
     if current["readiness"]["hard_blockers"]:
         names = "、".join(x["row_key"] for x in current["readiness"]["hard_blockers"])
-        raise LedgerSyncError("ledger_conflict", f"{names} 存在不同上位机互相未知的人工结论，请在本机重新确认该项结果后再提交")
+        raise LedgerSyncError("ledger_conflict", f"{names} 存在并发结论冲突，请核对后复测或重新确认。")
     pending = {row["row_key"] for row in current["readiness"]["pending"]}
     if pending != set(acknowledged):
         raise LedgerSyncError("ledger_ack_mismatch", "待测试项目已变化，请重新确认")
     body = {"basis_digest": current["basis_digest"], "event_count": current["event_count"],
             "acknowledged_rows": sorted(acknowledged), "ack_note": note}
+    if current["review_contract"] == 1:
+        body.update({k: current[k] for k in ("catalog_digest", "identity_digest")})
     if station_id:
         body["station_id"] = station_id
-    if result_archive_id:  # optional link to an uploaded result CSV archive of the same SN
+    if result_archive_id:
         body["archive_id"] = result_archive_id
+        if current["review_contract"] == 1:
+            body["archive_sha256"] = result_sha256
     _, n = core.parse_cycle(current["cycle_id"])
     key = hashlib.sha256(json.dumps([sn, current["cycle_id"], body], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     receipt = client.call("POST", f"{BASE}{quote(sn, safe='')}/cycles/{n}/final-submissions",
                           payload=body, key="ledger-final-" + key[:48])
+    if (not isinstance(receipt, dict) or receipt.get("cycle_id") != current["cycle_id"]
+            or not receipt.get("report_id") or type(receipt.get("revision")) is not int or receipt["revision"] < 1
+            or receipt.get("basis_digest") != current["basis_digest"]
+            or (result_archive_id and receipt.get("archive_id") != result_archive_id)):
+        raise _invalid()
+    _newer_receipt(receipt, last_receipt(store, sn))
     remember_cycle(store, sn, current["cycle_id"], "SUBMITTED", receipt=receipt)
+    if owner:
+        store.lock_sn_domain(sn, "MFG", owner)
     return receipt
 
 
 def note_submission(context, receipt, *, exchange=station_ledger):
-    """Best effort: let any desktop that connects see the last submission without the platform."""
     current = exchange(context, {"op": "read"})
     header = current.get("header")
-    if not header:
+    if not header or header["sn"] != core.parse_cycle(receipt["cycle_id"])[0]:
+        return None
+    if not _newer_receipt(receipt, header.get("last_submission")):
         return None
     return exchange(context, {"op": "note_submission", "expected_archive_id": header["archive_id"], "submission": {
         "cycle_id": receipt["cycle_id"], "revision": receipt["revision"], "overall": receipt["overall"],
         "report_id": receipt["report_id"], "submitted_at": receipt.get("submitted_at"),
         "station_id": receipt.get("station_id")}})
+
+
+def local_archives(store, sn, owner, destination):
+    """Candidates only. No implicit link between two different submissions sharing an SN."""
+    from .upload_ledger import UploadLedger, private_db
+
+    if not (store.directory / "upload-ledger.sqlite").is_file():
+        return []
+    ledger = UploadLedger(store.directory)
+    with private_db(ledger.path) as db:
+        return [dict(row) for row in db.execute(
+            """SELECT archive_id,csv_sha256,source_id,status,submitted_at,trace_sha256,
+                      evidence_sha256,task_key,last_error FROM upload_ledger
+               WHERE sn=? AND account_id=? AND platform_url=? AND system='MFG' AND status!='superseded'
+               ORDER BY submitted_at DESC,id DESC LIMIT 50""", (sn, owner, destination))]

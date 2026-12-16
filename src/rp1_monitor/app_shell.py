@@ -15,7 +15,6 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QFormLayout,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -34,6 +33,7 @@ from PySide6.QtWidgets import (
 from shiboken6 import isValid
 
 from .desktop import STYLE, GridBackground, MonitorWindow
+from .desktop_presentation import SURFACE_STYLE
 from .health_view import build_health
 from .motor_map import MotorMapConfig, attach_motor_map, build_motor_map
 from .process_monitor import build_process_view
@@ -63,6 +63,7 @@ QLabel#callout { background:#ffffff; border:1px solid #c2d7f6; border-radius:8px
 QProgressBar { background:#edf3ff; border:1px solid #d0e0fa; border-radius:5px; height:12px; }
 QProgressBar::chunk { background:#3370ee; border-radius:4px; }
 """
+    + SURFACE_STYLE
 )
 
 MOTOR_MAINTENANCE_PAGE = 10
@@ -81,9 +82,9 @@ ICON_PATHS = {
 }
 
 
-def icon(name):
+def icon(name, normal="#b3c5df"):
     result = QIcon()
-    for checked, color in ((False, "#b3c5df"), (True, "#ffffff")):
+    for checked, color in ((False, normal), (True, "#ffffff")):
         svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{ICON_PATHS[name]}</svg>'
         pixmap = QPixmap(48, 48)
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -109,7 +110,15 @@ def panel(title):
     layout.setContentsMargins(14, 10, 14, 10)
     layout.setSpacing(7)
     if title:
-        layout.addWidget(label(title, "sectionTitle"))
+        line = QHBoxLayout()
+        line.setSpacing(7)
+        glyph = {"动力电池":"battery", "计算主机":"cpu", "温度监测":"temperature", "电机与通信":"trend"}.get(title, "trend" if title.startswith("温度趋势") else None)
+        if glyph:
+            marker = QLabel()
+            marker.setPixmap(icon(glyph, normal="#2866db").pixmap(19, 19))
+            line.addWidget(marker)
+        line.addWidget(label(title, "sectionTitle"), 1)
+        layout.addLayout(line)
     return widget, layout
 
 
@@ -219,25 +228,29 @@ class AppMonitorWindow(MonitorWindow):
         root.setProperty("plainBackground", True)
         layout = QHBoxLayout(root)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(14)
+        layout.setSpacing(0)
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(176)
+        self.nav_panel = sidebar
+        sidebar.setFixedWidth(184)
         side = QVBoxLayout(sidebar)
         side.setContentsMargins(9, 13, 9, 10)
-        side.setSpacing(5)
+        side.setSpacing(4)
         brand = QLabel()
         logo = QPixmap(str(Path(__file__).parent / "web" / "brand" / "logo.png"))
         if not logo.isNull():
-            mark = logo.scaled(112, 38, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            mark = logo.scaled(93, 33, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
             painter = QPainter(mark)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
             painter.fillRect(mark.rect(), QColor("#ffffff"))
             painter.end()
             brand.setPixmap(mark)
         brand.setAccessibleName("ROBO PARTY")
-        side.addWidget(brand, alignment=Qt.AlignmentFlag.AlignHCenter)
-        side.addWidget(label("RP1 整机测试工作台", "navBrand"))
+        identity = QHBoxLayout()
+        identity.setContentsMargins(8, 3, 8, 12)
+        identity.addWidget(brand)
+        identity.addWidget(label("RP1", "navBrand"))
+        side.addLayout(identity)
         self.nav = QButtonGroup(self)
         self.nav.setExclusive(True)
         # Keep IDs stable for factory tools, startup and cross-page links.
@@ -254,11 +267,11 @@ class AppMonitorWindow(MonitorWindow):
             button.setIcon(icon(glyphs[index]))
             button.setIconSize(QSize(18, 18))
             button.setCheckable(True)
-            button.setMinimumHeight(33)
+            button.setMinimumHeight(36)
             self.nav.addButton(button, index)
             return button
 
-        for group, indices in (("监控", (0, 1, 2)), ("记录", (7,)), ("排查", (3, 5, 11)), ("测试与维护", (9, 6, 8, MOTOR_MAINTENANCE_PAGE))):
+        for group, indices in (("本地工作台", (0, 1, 2, 7)), ("测试与维护", (9, 6, 8, MOTOR_MAINTENANCE_PAGE)), ("故障排查", (3, 5, 11))):
             nav_layout.addWidget(label(group, "navGroup"))
             for index in indices:
                 nav_layout.addWidget(nav_button(index))
@@ -271,6 +284,7 @@ class AppMonitorWindow(MonitorWindow):
         side.addWidget(nav_button(4))
         layout.addWidget(sidebar)
         body = QVBoxLayout()
+        body.setContentsMargins(16, 8, 16, 6)
         body.setSpacing(8)
         device_context = QFrame()
         device_context.setObjectName("deviceContext")
@@ -280,17 +294,23 @@ class AppMonitorWindow(MonitorWindow):
         context_row.addWidget(self.device_id)
         context_row.addWidget(self.source_label)
         context_row.addWidget(self.health_overall, 1)
-        record_state = label("记录待核对", "cardCaption")
+        record_state = label("记录待核对", "recordChip")
         record_state.setToolTip("最近一次后台记录状态，以记录页选择的机器人为准。")
         context_row.addWidget(record_state)
         switch = QPushButton("管理连接")
         switch.setObjectName("secondary")
         switch.clicked.connect(self.open_settings)
         context_row.addWidget(switch)
+        self.top_context = device_context
         self.device_actions = context_row
         body.addWidget(device_context)
         self.app_title = label("整机概览", "pageTitle")
-        body.addWidget(self.app_title)
+        title_row = QHBoxLayout()
+        title_row.addWidget(self.app_title, 1)
+        self.capture_scope = label("尚无预览数据", "captureScope")
+        self.capture_scope.setToolTip("当前窗口只显示所选机器人的数据。记录页可选择其他机器。")
+        title_row.addWidget(self.capture_scope)
+        body.addLayout(title_row)
         self.factory_return_bar = QFrame()
         self.factory_return_bar.setObjectName("healthBanner")
         return_layout = QVBoxLayout(self.factory_return_bar)
@@ -352,6 +372,7 @@ class AppMonitorWindow(MonitorWindow):
         self.pages.addWidget(self.logs_panel)
         self._motor_maintenance_binding = None
         self.motor_maintenance_panel.report_requested.connect(self.open_motor_maintenance_report)
+        self.motor_maintenance_panel.rp_observation_requested.connect(self.open_rp_observation)
         self.motor_maintenance_panel.busy_changed.connect(self.refresh_motor_maintenance)
         if hasattr(self.factory_panel, "tool_requested"):
             self.factory_panel.tool_requested.connect(self.open_factory_tool)
@@ -397,87 +418,92 @@ class AppMonitorWindow(MonitorWindow):
         main = QVBoxLayout(page)
         main.setContentsMargins(0, 0, 3, 0)
         main.setSpacing(9)
-        hero, hero_layout = panel("")
-        hero.setObjectName("robotOverview")
-        hero.setMinimumWidth(215)
-        hero.setMaximumWidth(320)
-        self.hero_id = label("RP1", "heroId")
-        hero_layout.addWidget(self.hero_id)
-        hero_layout.addWidget(label("机器人概览"))
-        self.robot_overview = RobotOverview()
-        self.robot_overview.setMaximumHeight(198)
-        self.robot_overview.region_clicked.connect(self.open_temperature_region)
-        hero_layout.addWidget(self.robot_overview, 1)
-        self.motor_map_status = label("温度分布待接入", "cardCaption")
-        hero_layout.addWidget(self.motor_map_status)
-        scale = QFrame()
-        scale.setFixedHeight(8)
-        scale.setStyleSheet(
-            "border:1px solid #dbb3b5; border-radius:4px; background:qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #fff5f0,stop:0.333 #ffcfb8,stop:0.667 #ef6b6e,stop:1 #8e1235);"
-        )
-        hero_layout.addWidget(scale)
-        self.motor_map_legend = label(
-            "浅色 → 深红：温度升高\n灰色：未知 · 数值单位 °C", "cardCaption"
-        )
-        hero_layout.addWidget(self.motor_map_legend)
-        hero_layout.addWidget(label("机型示意 · 非实时姿态", "cardCaption"))
-        right = QVBoxLayout()
-        right.setSpacing(9)
-        cards = QGridLayout()
-        cards.setSpacing(9)
-        battery, battery_layout = panel("动力电池")
-        battery_layout.addWidget(self.battery_soc)
+        from .station_overview import Feedback, JointOverview
+
+        top, top_layout = panel("")
+        top_layout.setContentsMargins(12, 9, 12, 9)
+        stats = QHBoxLayout()
+        stats.setSpacing(10)
+        top_layout.addLayout(stats)
+        self.fail_count = label("—", "healthValue")
+        self.temperature_value = label("—", "healthValue")
+        self.battery_summary = label("", "cardCaption")
         self.battery_bar = QProgressBar()
         self.battery_bar.setRange(0, 1000)
         self.battery_bar.setTextVisible(False)
-        self.battery_bar.setFixedHeight(13)
-        battery_layout.addWidget(self.battery_bar)
-        self.battery_summary = label()
-        battery_layout.addWidget(self.battery_summary)
-        battery_layout.addWidget(self.health_status["battery"])
-        temperature, temperature_layout = panel("温度监测")
-        self.temperature_value = label("—", "healthValue")
-        temperature_layout.addWidget(self.temperature_value)
-        temperature_layout.addWidget(label("最高电机温度 · 按已接入数据"))
-        all_temps = QPushButton("查看全部温度 →")
-        all_temps.setObjectName("textLink")
-        all_temps.setMinimumHeight(36)
-        all_temps.clicked.connect(lambda: self.open_components(0))
-        temperature_layout.addWidget(all_temps)
-        host, host_layout = panel("计算主机")
-        host_layout.addWidget(self.host_temperature)
-        self.host_summary = label()
-        host_layout.addWidget(self.host_summary)
+        self.battery_bar.setFixedHeight(8)
+        self.battery_bar.setMaximumWidth(76)
+        self.motor_summary = label("", "cardCaption")
+        self.host_summary = label("", "cardCaption")
         self.process_summary = label("核心进程 · 等待观测", "cardCaption")
-        host_layout.addWidget(self.process_summary)
         self.host_core_summary = label("每核使用率 · 采集端尚未提供", "cardCaption")
-        host_layout.addWidget(self.health_status["host"])
-        motors, motor_layout = panel("电机与通信")
-        motor_layout.addWidget(self.motor_coverage)
-        motor_layout.addWidget(label("温度与故障反馈覆盖"))
-        self.motor_summary = label()
-        motor_layout.addWidget(self.motor_summary)
-        motor_layout.addWidget(self.health_status["motors"])
-        for column, widget in enumerate((battery, host, temperature, motors)):
-            cards.setColumnStretch(column, 1)
-            cards.addWidget(widget, 0, column)
-        main.addLayout(cards)
-        banner, banner_layout = panel("")
-        banner_layout.setContentsMargins(14, 10, 14, 10)
-        self.health_detail.setStyleSheet("color:#7d5206; font-size:12px;")
-        banner_row = QHBoxLayout()
-        banner_row.addWidget(self.health_detail, 1)
+        self.hotspot = label("等待观测", "cardCaption")
+        for i, (name, glyph, value, extra) in enumerate((
+            ("故障上报", "bell", self.fail_count, self.motor_summary),
+            ("关节反馈", "trend", self.motor_coverage, self.health_status["motors"]),
+            ("电机最高温", "temperature", self.temperature_value, self.hotspot),
+            ("主机最高温", "cpu", self.host_temperature, self.host_summary),
+            ("动力电池", "battery", self.battery_soc, self.battery_summary),
+        )):
+            if i:
+                separator = QFrame()
+                separator.setFixedWidth(1)
+                separator.setStyleSheet("background:#e2e8f1;")
+                stats.addWidget(separator)
+            col = QVBoxLayout()
+            col.setContentsMargins(6, 1, 4, 1)
+            col.setSpacing(3)
+            heading = QHBoxLayout()
+            mark = QLabel()
+            mark.setPixmap(icon(glyph, "#627691").pixmap(17,17))
+            heading.addWidget(mark)
+            heading.addWidget(label(name, "readingTitle"), 1)
+            col.addLayout(heading)
+            values = QHBoxLayout()
+            value.setObjectName("healthValue")
+            value.setMinimumHeight(34)
+            values.addWidget(value)
+            if i == 4:
+                values.addWidget(self.battery_bar)
+            col.addLayout(values)
+            col.addWidget(extra)
+            stats.addLayout(col, 1)
+        main.addWidget(top)
+        notice = QHBoxLayout()
+        notice.setContentsMargins(5, 0, 3, 0)
+        self.health_detail.setStyleSheet("color:#755311;font-size:13px;")
+        notice.addWidget(self.health_detail, 1)
         details = QPushButton("查看详情 →")
         details.setObjectName("textLink")
         details.clicked.connect(lambda: self.navigate(3))
-        banner_row.addWidget(details)
-        banner_layout.addLayout(banner_row)
-        right.addWidget(banner)
+        notice.addWidget(details)
+        main.addLayout(notice)
+        lower = QHBoxLayout()
+        lower.setSpacing(12)
+        grid, grid_layout = panel("")
+        grid_header = QHBoxLayout()
+        grid_header.addWidget(label("关节电机温度  °C", "sectionTitle"),1)
+        all_temps = QPushButton("查看全部温度 →")
+        all_temps.setObjectName("textLink")
+        all_temps.clicked.connect(lambda: self.open_components(0))
+        grid_header.addWidget(all_temps)
+        grid_layout.addLayout(grid_header)
+        self.overview_tiles = JointOverview()
+        self.overview_tiles.clicked_joint.connect(self.open_joint_temperature)
+        grid_layout.addWidget(self.overview_tiles, 1)
+        self.details_grid = label("灰色为缺失数据，点击关节查看温度", "cardCaption")
+        grid_layout.addWidget(self.details_grid)
+        lower.addWidget(grid, 10)
+        self.hero_id = label("RP1", "heroId")
+        self.robot_overview = RobotOverview()
+        self.robot_overview.region_clicked.connect(self.open_temperature_region)
+        self.motor_map_status = label("", "cardCaption")
+        self.motor_map_legend = label("", "cardCaption")
         trend, trend_layout = panel("温度趋势 · 最近60秒")
         trend_layout.setContentsMargins(14, 10, 14, 10)
-        self.health_plot = pg.PlotWidget()
+        self.health_plot = pg.PlotWidget(background="white")
         self.health_plot.setMinimumHeight(164)
-        self.health_plot.setMaximumHeight(210)
+        self.health_plot.setMaximumHeight(495)
         self.health_plot.showGrid(x=True, y=True, alpha=0.12)
         self.health_plot.setLabel("left", "°C")
         self.health_plot.setMouseEnabled(x=False, y=False)
@@ -485,18 +511,22 @@ class AppMonitorWindow(MonitorWindow):
         self.health_plot.addLegend(offset=(8, 0))
         self.temp_curves = [
             self.health_plot.plot(name=name, pen=pg.mkPen(color, width=1.7), connect="finite")
-            for name, color in (("主机最高热区", "#2b59e8"), ("最高电机温度", "#ac5a00"))
+            for name, color in (("主机最高热区", "#069e92"), ("最高电机温度", "#315ee6"))
         ]
         self.temp_buffers = [deque(maxlen=600), deque(maxlen=600)]
         self._temperature_curves_dirty = False
-        trend_layout.addWidget(self.health_plot)
-        right.addWidget(trend)
-        right.addStretch()
-        lower = QHBoxLayout()
-        lower.addWidget(hero, 2)
-        lower.addLayout(right, 5)
-        main.addLayout(lower)
-        main.addStretch()
+        self.trend_empty = label("等待温度采样\n连接机器人后，将显示主机和电机的最近 60 秒数据。", "trendEmpty")
+        self.trend_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.trend_empty.setMinimumHeight(164)
+        trend_layout.addWidget(self.trend_empty, 1)
+        self.health_plot.hide()
+        trend_layout.addWidget(self.health_plot, 1)
+        lower.addWidget(trend, 11)
+        main.addLayout(lower, 5)
+        self.feedback = Feedback()
+        self.feedback.clicked_joint.connect(self.open_joint_temperature)
+        self.feedback.details.clicked.connect(lambda: self.open_components(1))
+        main.addWidget(self.feedback, 4)
         scroll.setWidget(page)
         return scroll
 
@@ -509,9 +539,12 @@ class AppMonitorWindow(MonitorWindow):
         battery, left = panel("电池与供电")
         left.addWidget(self.battery_metrics)
         left.addWidget(self.battery_age)
+        left.addWidget(self.health_status["battery"])
         summaries.addWidget(battery, 1)
         host_summary, host_summary_layout = panel("主机与进程")
         host_summary_layout.addWidget(self.host_usage)
+        host_summary_layout.addWidget(self.process_summary)
+        host_summary_layout.addWidget(self.health_status["host"])
         host_summary_layout.addWidget(self.host_core_summary)
         host_summary_layout.addStretch()
         summaries.addWidget(host_summary, 1)
@@ -550,12 +583,18 @@ class AppMonitorWindow(MonitorWindow):
         self.motor_table.setMaximumHeight(16777215)
         temperature_layout.addWidget(self.motor_table, 1)
         temperature_layout.addWidget(self.motor_note)
+        mapping, mapping_body = panel("已配置部位温度")
+        mapping_body.addWidget(self.hero_id)
+        mapping_body.addWidget(self.robot_overview, 1)
+        mapping_body.addWidget(self.motor_map_status)
+        mapping_body.addWidget(self.motor_map_legend)
         self.component_tabs.addTab(temperatures, "电机温度与故障")
         feedback, feedback_layout = panel("")
         feedback_layout.addWidget(self.table, 1)
         feedback_layout.addWidget(self.quality_label)
         self.component_tabs.addTab(feedback, "关节反馈")
         self.component_tabs.addTab(host_scroll, "主机热区与进程")
+        self.component_tabs.addTab(mapping, "温度映射")
         return page
 
     def open_components(self, index):
@@ -669,6 +708,8 @@ class AppMonitorWindow(MonitorWindow):
         if self.pages.currentIndex() == MOTOR_MAINTENANCE_PAGE and index != MOTOR_MAINTENANCE_PAGE:
             self.clear_motor_maintenance_session()
         self.pages.setCurrentIndex(index)
+        if index == 2:
+            self.redraw()
         self.nav.button(index).setChecked(True)
         self.app_title.setText(self.nav.button(index).text())
         if index == MOTOR_MAINTENANCE_PAGE:
@@ -712,6 +753,26 @@ class AppMonitorWindow(MonitorWindow):
             factory.save_motor_firmware_report(bound_sn, request, result, board_test_profile=profile)
 
         panel.configure(context, sn, dof, save_parameters, save_firmware_report=save_firmware, session_key=session_key)
+
+    def open_rp_observation(self):
+        self.refresh_motor_maintenance()
+        page = self.motor_maintenance_panel
+        if page.busy or not page.binding or page.binding[2] != 24:
+            return
+        page.clear_credentials()
+        self.navigate(8)
+        panel = self.joint_inspection_panel
+        panel.maintenance_toggle.setChecked(False)
+        panel.open_postzero()
+        dialog = panel.postzero_dialog
+        if dialog is not None and not (dialog.worker and dialog.worker.isRunning()):
+            if dialog.dof.isEnabled():
+                dialog.dof.setCurrentIndex(dialog.dof.findData(24))
+            if dialog.dof.currentData() != 24:
+                panel.feedback.setText("当前机器人监测配置与 24 轴样品不一致，请先核对。")
+                return
+            dialog.mode.setCurrentIndex(dialog.mode.findData("passive"))
+        panel.feedback.setText("只读监控按 Deploy 实际配置识别型号。没有周期反馈时，可在运控退出后使用独立查询。")
 
     def open_motor_maintenance_report(self, sn, section):
         factory = self.factory_panel
@@ -993,7 +1054,13 @@ class AppMonitorWindow(MonitorWindow):
             self.render_temperature_curves()
 
     def render_temperature_curves(self):
-        if not self._temperature_curves_dirty or not self.health_plot.isVisible():
+        if not self._temperature_curves_dirty:
+            return
+        available = any(any(np.isfinite(y) for _, y in reversed(values)) for values in self.temp_buffers)
+        if self.health_plot.isHidden() == available:
+            self.health_plot.setVisible(available)
+            self.trend_empty.setVisible(not available)
+        if not self.health_plot.isVisible() and available:
             return
         for buffer, curve in zip(self.temp_buffers, self.temp_curves):
             if buffer:
@@ -1149,8 +1216,13 @@ class AppMonitorWindow(MonitorWindow):
         self.battery_bar.setVisible(battery["soc"] is not None)
         self.battery_bar.setValue(round((battery["soc"] or 0) * 10))
         _set_text(self.battery_summary,
-            f"{number(battery['voltage'], ' V')}   ·   {number(battery['current'], ' A')}\n电池温度  {number(battery['temperature'], '°C')}"
+            f"{number(battery['voltage'], ' V')}   ·   {number(battery['current'], ' A')}  ·  {number(battery['temperature'], '°C')}"
         )
+        if hasattr(self, "capture_scope"):
+            scope = "当前预览  /  " + self.device_id.text() if frame else "尚无预览数据"
+            if stale and frame:
+                scope += "  ·  数据已过期"
+            _set_text(self.capture_scope, scope)
         _set_text(self.temperature_value, number(motors["max_temperature"], "°C"))
         _set_text(self.host_summary,
             f"CPU {number(host['cpu_usage'], '%')}   ·   内存 {number(host['memory_usage'], '%')}"
@@ -1211,6 +1283,21 @@ class AppMonitorWindow(MonitorWindow):
         elif thermal_map["dof"] and motors["state"] == "incomplete":
             self.health_status["motors"].setText(motors["label"])
             _set_style(self.health_status["motors"], "color:#7d5206;")
+        joints = {item["joint"]: item for item in motors["items"]}
+        active_rows = [(entry["joint"], joints.get(entry["joint"], {}), entry)
+                       for entry in thermal_map["rows"]] if frame and not stale else []
+        self.overview_tiles.update_values(active_rows)
+        self.feedback.update_values(active_rows, payload if frame and not stale else {})
+        faults = motors["faults"]
+        known = any(item["fault_code"] is not None for item in joints.values())
+        _set_text(self.fail_count, str(len(faults)) if known or faults else "—")
+        _set_style(self.fail_count, "color:#c0393c;" if faults else "")
+        _set_text(self.motor_summary, (
+            f"{faults[0]['joint']} · 原始故障码 {faults[0]['code']:g}"
+            if faults else ("已接入反馈未报故障" if known else "故障码未知")))
+        hottest = max((item for item in motors["items"] if item["temperature"] is not None),
+                      key=lambda item:item["temperature"], default=None)
+        _set_text(self.hotspot, f"J{hottest['joint']:02} · MOS {number(hottest['mos_temperature'], ' °C')}" if hottest else "等待有效温度")
         self.robot_overview.set_heat_map(thermal_map)
         _set_text(self.motor_map_status,
             thermal_map["summary"]
@@ -1308,8 +1395,12 @@ class AppMonitorWindow(MonitorWindow):
                 self.temp_buffers,
                 (host["max_temperature"], motors["max_temperature"]),
             ):
-                if buffer and timestamp <= buffer[-1][0]:
+                if buffer and timestamp == buffer[-1][0]:
+                    continue
+                if buffer and timestamp < buffer[-1][0]:
                     buffer.clear()
+                while buffer and buffer[0][0] < timestamp - 60:
+                    buffer.popleft()
                 if buffer and timestamp - buffer[-1][0] > 0.3:
                     buffer.append((buffer[-1][0] + 0.001, np.nan))
                 buffer.append((timestamp, np.nan if value is None else value))

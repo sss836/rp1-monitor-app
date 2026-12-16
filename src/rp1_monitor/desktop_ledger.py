@@ -9,6 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -26,6 +28,7 @@ from PySide6.QtWidgets import (
 STATES = {"NEW": "尚未上传", "OPEN": "测试中", "SUBMITTED": "已最终提交", "CLOSED": "已关闭"}
 ROBOT_STATES = {
     "synced": "已与机器人档案合并", "created": "已在机器人建立测试档案", "needs_identity": "机器人档案缺失，需确认 SN",
+    "identity_conflict": "机器人档案 SN 冲突，请核对铭牌", "bound": "已核对机器人档案",
     "cycle_behind": "机器人上有更新的测试轮次", "unsupported_sn": "SN 不支持测试台账", "error": "机器人档案暂不可用",
 }
 
@@ -38,6 +41,40 @@ def _label(value, name="cardHint"):
     return widget
 
 
+REPORTS = {"PENDING": "排队中", "QUEUED": "排队中", "RENDERED": "可下载", "FAILED": "生成失败"}
+DELIVERIES = {"WAITING_REPORT": "等待报告", "QUEUED": "待发送", "SENDING": "发送中",
+              "SENT": "已发送", "FAILED": "发送失败", "UNCONFIGURED": "未配置"}
+EVIDENCE = {"RECEIVING": "接收中", "VALIDATING": "校验中", "READY": "已核验", "FAILED": "校验失败"}
+ARCHIVES = {"APPROVED": "已批准", "PENDING": "待审核", "REJECTED": "已驳回", "SUPERSEDED": "已被取代"}
+
+
+def archive_label(item):
+    status = {"evidence_uploading": "证据待补传", "evidence_ready": "证据已核验",
+              "failed": "提交失败", "uploading": "提交中", "queued": "已排队"}.get(item["status"])
+    state = status or ("证据待核对" if item.get("trace_sha256") else "无追溯清单")
+    return f"{item['source_id']}  ·  {item['submitted_at'][:19]}  ·  CSV {item['csv_sha256'][:12]}  ·  {state}"
+
+
+def delivery_text(receipt, basis=None):
+    if not receipt:
+        return "本轮未提交  ·  尚无报告"
+    changed = basis and receipt.get("basis_digest") and receipt["basis_digest"] != basis
+    title = "上次提交后有新记录" if changed else "最近提交"
+    report = REPORTS.get(receipt.get("report_state"), "待查询")
+    sent = DELIVERIES.get((receipt.get("notification") or {}).get("state"), "待查询")
+    text = f"{title} r{receipt.get('revision', '?')}  ·  PDF {report}  ·  飞书 {sent}"
+    if "archive_id" in receipt:
+        if receipt.get("archive_id"):
+            status = ARCHIVES.get(receipt.get("archive_status"), "待查询")
+            detail = EVIDENCE.get(receipt.get("evidence_state"), "未确认")
+            if receipt.get("bundle_bytes"):
+                detail += f" {receipt.get('received_bytes', 0)}/{receipt['bundle_bytes']} 字节"
+            text += f"  ·  质检 {status}  ·  证据 {detail}"
+        else:
+            text += "  ·  未关联质检归档"
+    return text
+
+
 class LedgerReminderDialog(QDialog):
     """Remind the executor of every pending item; generating anyway needs each item ticked."""
 
@@ -48,14 +85,34 @@ class LedgerReminderDialog(QDialog):
         self.setMinimumWidth(560)
         pending = ledger["readiness"]["pending"]
         layout = QVBoxLayout(self)
+        self.selected_archive = QComboBox()
+        self.selected_archive.addItem("不关联结果归档", None)
+        if ledger.get("review_contract") == 1:
+            for item in ledger.get("archives", []):
+                if item.get("archive_id") and item["status"] in {
+                        "pending_review", "approved", "rejected", "evidence_uploading", "evidence_ready"}:
+                    self.selected_archive.addItem(archive_label(item), item)
+        layout.addWidget(_label(f"{ledger['cycle_id']}  ·  {ledger.get('model') or '机型未登记'}  ·  "
+                                f"{ledger['event_count']} 条记录  ·  {(ledger.get('basis_digest') or '')[:12]}"))
+        if self.selected_archive.count() > 1:
+            layout.addWidget(_label("可选关联本账号已提交的 CSV。请按工位、时间和哈希核对，不能仅按 SN 关联。"))
+            layout.addWidget(self.selected_archive)
         self.checks = {}
         if pending:
             layout.addWidget(_label(f"SN {ledger['sn']} 还有 {len(pending)} 个适用项目未通过或未测试：", "cardTitle"))
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setMinimumHeight(112)
+            scroll.setMaximumHeight(280)
+            options = QWidget()
+            choices = QVBoxLayout(options)
+            scroll.setWidget(options)
+            layout.addWidget(scroll, 1)
             for item in pending:
                 check = QCheckBox(f"{item['row_key']} {item['name']}（本机结论：{item['verdict']}）")
                 check.toggled.connect(self._update)
                 self.checks[item["row_key"]] = check
-                layout.addWidget(check)
+                choices.addWidget(check)
             layout.addWidget(_label("报告会分别列出未测试、需复测和待复核项目。"
                                     "逐项核对后勾选。不适用项目仍单独标明。"))
         else:
@@ -96,10 +153,12 @@ class LedgerPanel(QWidget):
         self._current_sn = current_sn
         self._ask = ask or (lambda ledger: self._ask_dialog(ledger))
         self.ledger = None
+        self._archive = None
+        self._rows = []
+        self._available = True
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(_label("机器人、各上位机和平台的测试记录按“全部保留、按时间与依据合并”同步；"
-                                "只有点击“全部测试完成并上传”后平台才生成报告并发布飞书。"))
+        layout.addWidget(_label("只同步所选 SN 的当前轮次。最终确认后生成报告。其他工位未上传的记录不会出现在这里。"))
         row = QHBoxLayout()
         self.sn = QLineEdit()
         self.sn.setAccessibleName("台账整机SN")
@@ -115,16 +174,44 @@ class LedgerPanel(QWidget):
         layout.addLayout(row)
         self.status = _label("尚未同步")
         layout.addWidget(self.status)
+        self.delivery = _label("")
+        self.delivery.hide()
+        layout.addWidget(self.delivery)
+        tools = QHBoxLayout()
+        self.needs_attention = QCheckBox("只看待处理")
+        self.needs_attention.toggled.connect(self._filter)
+        self.restore = QPushButton("取回摘要")
+        self.restore.clicked.connect(self._restore)
+        self.restore.hide()
+        self.evidence = QPushButton("核对证据")
+        self.evidence.clicked.connect(self._evidence)
+        self.evidence.hide()
+        tools.addWidget(self.needs_attention)
+        tools.addStretch(1)
+        tools.addWidget(self.restore)
+        tools.addWidget(self.evidence)
+        layout.addLayout(tools)
         self.table = QTableWidget(0, 4)
         self.table.setAccessibleName("整机测试台账")
         self.table.setHorizontalHeaderLabels(("项目", "本机合并结论", "报告显示", "说明"))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.currentCellChanged.connect(self._detail)
+        self.sn.textEdited.connect(lambda: self.clear_review(keep_sn=True))
         layout.addWidget(self.table, 1)
+        self.details = QPlainTextEdit()
+        self.details.setAccessibleName("选中项目的测量依据")
+        self.details.setReadOnly(True)
+        self.details.setMaximumHeight(96)
+        self.details.setPlaceholderText("选择项目查看测量摘要、来源工位及冲突依据。")
+        layout.addWidget(self.details)
 
     def set_available(self, enabled):
-        for widget in (self.sn, self.sync_button, self.final_button):
+        self._available = enabled
+        for widget in (self.sn, self.sync_button, self.final_button, self.restore, self.evidence):
             widget.setEnabled(enabled)
 
     def selected_sn(self):
@@ -150,6 +237,12 @@ class LedgerPanel(QWidget):
     def _review(self, value):
         self.show_ledger(value)
         ledger = self.ledger
+        if ledger.get("upload_allowed") is False:
+            self.status.setText("当前版本只允许读取台账，请先完成软件更新，再补传本机记录。")
+            return
+        if ledger.get("problems"):
+            self.status.setText("，".join(ledger["problems"]))
+            return
         if ledger["unsent"]:
             self.status.setText(f"仍有 {ledger['unsent']} 条记录未上传平台，请联网后重试。")
             return
@@ -158,28 +251,145 @@ class LedgerPanel(QWidget):
             return
         if ledger["readiness"]["hard_blockers"]:
             names = "、".join(item["row_key"] for item in ledger["readiness"]["hard_blockers"])
-            self.status.setText(f"{names} 有不同上位机互相未知的人工结论。请在本机重新确认该项结果，同步后再提交。")
+            self.status.setText(f"{names} 存在并发结论冲突。请选择该行核对来源，再复测或重新确认。")
             return
+        self._archive = None
         decision = self._ask(ledger)
         if decision is None:
             self.status.setText("已返回，未生成报告。")
             return
         acknowledged, note = decision
-        self._request("ledger_final_submit", {"sn": ledger["sn"], "acknowledged_rows": acknowledged, "note": note},
-                      self._submitted)
+        if self.ledger is not ledger or self.selected_sn() != ledger["sn"]:
+            self.status.setText("样品或账号已变化，请重新同步。")
+            return
+        payload = {"sn": ledger["sn"], "acknowledged_rows": acknowledged, "note": note}
+        if ledger.get("review_token"):
+            payload["review_token"] = ledger["review_token"]
+        if self._archive:
+            payload.update({k: self._archive[k] for k in ("archive_id", "csv_sha256")})
+        self._request("ledger_final_submit", payload, self._submitted)
 
     def _ask_dialog(self, ledger):
         dialog = LedgerReminderDialog(ledger, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
+        self._archive = dialog.selected_archive.currentData()
         return dialog.acknowledged(), dialog.note_text()
 
     def _submitted(self, value):
         receipt = value.get("receipt") or {}
         if value.get("ledger"):
             self.show_ledger(value)
-        self.status.setText(f"已最终提交第 {receipt.get('revision', '?')} 版：整机结论“{receipt.get('overall', '')}”。"
-                            "平台正在生成报告并发布飞书，可在大屏或平台查看发送结果。")
+        self.status.setText(f"已受理第 {receipt.get('revision', '?')} 版 · 整机结论 {receipt.get('overall', '')}。"
+                            "同步台账可查询平台进度。")
+        self.delivery.setText(delivery_text(receipt))
+        self.delivery.show()
+
+    def clear_review(self, *, keep_sn=False):
+        self.ledger = None
+        self._archive = None
+        self._rows = []
+        self.table.setRowCount(0)
+        self.details.clear()
+        self.status.setText("尚未同步")
+        self.delivery.clear()
+        self.delivery.hide()
+        self.restore.hide()
+        self.evidence.hide()
+        if not keep_sn:
+            self.sn.clear()
+
+    def _restore(self):
+        snapshot = self.ledger
+        if not snapshot or not self._available:
+            return
+
+        def refreshed(value):
+            if self.ledger is not snapshot:
+                return
+            self.show_ledger({"ledger": {**snapshot, **value["ledger"]}})
+            self.status.setText(f"已核对并取回 {value['restored']} 条摘要。原始 CSV 和证据包需单独核对。")
+
+        self._request("ledger_restore", {"sn": snapshot["sn"], "review_token": snapshot["review_token"]}, refreshed)
+
+    def _evidence(self):
+        snapshot = self.ledger
+        if not snapshot or not self._available:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("本账号的结果归档和证据")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(_label(f"{snapshot['sn']}  ·  仅列本机当前账号最近 50 条有效任务。相同 SN 不代表已关联此报告。"))
+        select = QComboBox()
+        for item in snapshot["archives"]:
+            select.addItem(archive_label(item), item)
+        layout.addWidget(select)
+        detail = _label("")
+        detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        layout.addWidget(detail)
+        buttons = QDialogButtonBox()
+        retry = buttons.addButton("补传所选证据", QDialogButtonBox.ButtonRole.AcceptRole)
+        close = buttons.addButton("关闭", QDialogButtonBox.ButtonRole.RejectRole)
+        close.setDefault(True)
+        retry.setAutoDefault(False)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def selected():
+            item = select.currentData() or {}
+            retry.setEnabled(bool(item.get("archive_id") and item.get("status") == "evidence_uploading"
+                                  and snapshot.get("upload_allowed", True)))
+            detail.setText(f"归档编号  {item.get('archive_id') or '尚无回执'}\n"
+                           f"CSV  {item.get('csv_sha256') or '—'}\n证据包  {item.get('evidence_sha256') or '—'}\n"
+                           f"最近错误  {item.get('last_error') or '无'}")
+
+        select.currentIndexChanged.connect(selected)
+        selected()
+        if (dialog.exec() != QDialog.DialogCode.Accepted or not retry.isEnabled()
+                or self.ledger is not snapshot or not self._available):
+            return
+        item = select.currentData()
+        payload = {"sn": snapshot["sn"], "archive_id": item["archive_id"], "csv_sha256": item["csv_sha256"]}
+
+        def finished(result):
+            if self.ledger is snapshot:
+                self.status.setText(result.get("message") or "证据包已核验。请同步台账，刷新归档状态。")
+
+        self._request("retry_evidence", payload, finished)
+
+    def _filter(self):
+        attention = self.needs_attention.isChecked()
+        for index, row in enumerate(self._rows):
+            hidden = attention and row["display"] in ("通过", "通过（不适用）") and not row.get("conflict")
+            self.table.setRowHidden(index, hidden)
+        visible = next((index for index in range(len(self._rows)) if not self.table.isRowHidden(index)), -1)
+        if visible >= 0:
+            self.table.setCurrentCell(visible, 0)
+            self._detail(visible)
+        else:
+            self.details.setPlainText("没有符合当前筛选条件的项目。")
+
+    def _detail(self, index, *_):
+        if index < 0 or index >= len(self._rows):
+            self.details.clear()
+            return
+        line = self._rows[index]
+        detail = [f"{line['row_key']}  ·  {line['name']}"]
+        if line.get("conflict"):
+            detail.extend(f"{e['origin']}  ·  {e['operator'] or '自动测量'}  ·  {e['verdict']}  ·  {e['event_id'][:16]}"
+                          for e in line["conflict"]["heads"])
+        elif line.get("head"):
+            detail.append(f"来源 {line.get('source_station') or '—'}  ·  事件 {line['head'][:16]}")
+            if line.get("actual_result"):
+                detail.append(line["actual_result"])
+            elif line.get("summary_hash") and not line.get("has_summary"):
+                detail.append("仅有结论和哈希，可取回已保存的测量摘要。")
+            else:
+                detail.append("当前记录没有可显示的实测文本。")
+        else:
+            detail.append("本轮无适用的测量记录。")
+        self.details.setPlainText("\n".join(detail))
 
     def show_ledger(self, value):
         ledger = value.get("ledger") or {}
@@ -187,22 +397,44 @@ class LedgerPanel(QWidget):
             return
         self.ledger = ledger
         robot = (ledger.get("last_sync") or {}).get("robot") or {}
-        parts = [f"轮次 {ledger['cycle_id']} · {STATES.get(ledger['cycle_state'], ledger['cycle_state'])}",
-                 f"{ledger['event_count']} 条记录", f"未上传 {ledger['unsent']} 条",
-                 f"若现在提交：{ledger['overall_if_submitted']}"]
+        parts = [ledger["cycle_id"], ledger.get("model") or "机型待核对",
+                 STATES.get(ledger["cycle_state"], ledger["cycle_state"]),
+                 f"{ledger['event_count']} 条记录", f"未上传 {ledger['unsent']} 条"]
+        if ledger.get("missing_summaries"):
+            parts.append(f"缺 {ledger['missing_summaries']} 条摘要")
         if robot:
-            parts.append("机器人：" + ROBOT_STATES.get(robot.get("state"), robot.get("state", "")))
+            parts.append(ROBOT_STATES.get(robot.get("state"), robot.get("state", "")))
         problems = list(ledger.get("problems") or ())
         if robot.get("message"):
             problems.append(robot["message"])
-        self.status.setText(" · ".join(parts) + ("\n" + "\n".join(problems) if problems else ""))
+        self.status.setText("  ·  ".join(parts) + ("\n" + "\n".join(problems) if problems else ""))
+        message = delivery_text(ledger.get("last_receipt"), ledger.get("basis_digest"))
+        missing = sum(1 for row in ledger.get("archives", []) if row["status"] == "evidence_uploading")
+        if missing:
+            message += f"  ·  本账号 {missing} 份证据待补传"
+        self.delivery.setText(message)
+        self.delivery.show()
+        self.restore.setVisible(bool(ledger.get("missing_summaries") and ledger.get("review_contract") == 1
+                                     and ledger.get("review_token")))
+        self.evidence.setVisible(bool(ledger.get("archives")))
         warnings = {item["row_key"]: item["warning"] for item in ledger.get("warnings", ())}
-        blockers = {item["row_key"] for item in ledger["readiness"]["hard_blockers"]}
-        self.table.setRowCount(len(ledger["rows"]))
-        for index, line in enumerate(ledger["rows"]):
-            note = "须裁决" if line["row_key"] in blockers else warnings.get(line["row_key"], "")
+        conflicts = {item["row_key"]: item for item in ledger.get("conflicts", [])}
+        self._rows = [dict(r) for r in ledger["rows"]]
+        listed = {r["row_key"] for r in self._rows}
+        self._rows.extend({"row_key": key, "name": "子项核对", "original": "冲突", "display": "待裁决", "applicable": True}
+                          for key in conflicts if key not in listed)
+        self.table.setRowCount(len(self._rows))
+        for index, line in enumerate(self._rows):
+            conflict = conflicts.get(line["row_key"])
+            line["conflict"] = conflict
+            note = conflict["reason"] if conflict else warnings.get(line["row_key"], "")
             if not line["applicable"]:
                 note = note or "该机型不适用"
+            if line.get("summary_hash") and not line.get("has_summary"):
+                note = note or "摘要待取回"
             for column, content in enumerate((f"{line['row_key']} {line['name']}", line["original"],
                                               line["display"], note)):
-                self.table.setItem(index, column, QTableWidgetItem(content))
+                cell = QTableWidgetItem(content)
+                cell.setToolTip(content)
+                self.table.setItem(index, column, cell)
+        self._filter()

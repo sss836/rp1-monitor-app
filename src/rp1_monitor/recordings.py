@@ -461,15 +461,39 @@ class Recorder:
         ).fetchone()[0]
         self.next_sample = time.monotonic()
         self.last_capture = None
+        from .recording_health import RecordingHealth
+        self.health = RecordingHealth()
+        self._writing_id = None
+
+    def needs_work(self):
+        with self.lock:
+            return bool(self.active or self.pending_bytes or
+                        self.db.execute("SELECT 1 FROM ending LIMIT 1").fetchone())
 
     def start_thread(self):
-        for name, target in (
-            ("pc-record-sampler", self.loop),
-            ("pc-record-uploader", self.upload_loop),
-        ):
-            worker = threading.Thread(target=target, name=name, daemon=True)
-            self.threads.append(worker)
-            worker.start()
+        with self.lock:
+            if self.stop_event.is_set():
+                return
+            for name, target in (
+                ("pc-record-sampler", self.loop),
+                ("pc-record-uploader", self.upload_loop),
+            ):
+                if any(t.name == name and t.is_alive() for t in self.threads):
+                    continue
+                worker = threading.Thread(target=target, name=name, daemon=True)
+                self.threads.append(worker)
+                worker.start()
+
+    def _retire_idle(self):
+        # Fleet.start restarts retired workers under the same lock. Standalone
+        # recorders still support starting a thread before the first recording.
+        if not getattr(self, "retire_idle", False):
+            return False
+        with self.lock:
+            if self.needs_work():
+                return False
+            self.threads.remove(threading.current_thread())
+            return True
 
     def state(self):
         with self.lock:
@@ -491,6 +515,7 @@ class Recorder:
                 pending_stops=endings,
                 pending_bytes=self.pending_bytes,
                 last_capture_at=self.last_capture,
+                recording_health=self.health.snapshot(),
                 error="；".join(e for e in (self.capture_error, self.upload_error) if e),
                 storage="postgresql" if pg else "sqlite",
                 enabled=self.enabled,
@@ -563,17 +588,18 @@ class Recorder:
         with self.lock:
             if not self.active or not self.enabled:
                 return
-            if (
-                shutil.disk_usage(self.path.parent).free < 512 * 1024**2
-                or self.pending_bytes >= 256 * 1024**2
-            ):
-                raise OSError("电脑待传缓存空间不足；保留已有数据并暂停采样")
-            query = RecordingRequest.model_validate(self.active["query"])
-            frame = self.source()
-            if frame and frame.get("source_kind") != self.active["session"]["source_kind"]:
-                frame = None
-            now = now or datetime.now(timezone.utc)
-            payload = json.dumps(selected_payload(frame, query, now), allow_nan=False)
+            current = self.active
+        if shutil.disk_usage(self.path.parent).free < 512 * 1024**2:
+            raise OSError("电脑待传缓存空间不足；保留已有数据并暂停采样")
+        query = RecordingRequest.model_validate(current["query"])
+        frame = self.source()
+        if frame and frame.get("source_kind") != current["session"]["source_kind"]:
+            frame = None
+        now = now or datetime.now(timezone.utc)
+        payload = json.dumps(selected_payload(frame, query, now), allow_nan=False)
+        with self.lock:
+            if self.active is not current or self.stop_event.is_set():
+                return
             sequence = self.active["sequence"] + 1
             changed = {**self.active, "sequence": sequence}
             if self.pending_bytes + len(payload.encode()) > 256 * 1024**2:
@@ -587,6 +613,7 @@ class Recorder:
             self.pending_bytes += len(payload.encode())
             self.active = changed
             self.last_capture = now.isoformat()
+        self.health.succeeded("capture")
 
     def drain(self, limit=100):
         with self.lock:
@@ -595,6 +622,7 @@ class Recorder:
                 (limit,),
             ).fetchall()
         for identifier, sequence, stamp, payload in rows:
+            self._writing_id = identifier
             self.history.append(
                 identifier, sequence, datetime.fromisoformat(stamp), json.loads(payload)
             )
@@ -609,14 +637,20 @@ class Recorder:
                 "SELECT recording_id,ended_at FROM ending WHERE NOT EXISTS (SELECT 1 FROM pending WHERE pending.recording_id=ending.recording_id)"
             ).fetchall()
         for identifier, stamp in ending:
+            self._writing_id = identifier
             self.history.stop(identifier, datetime.fromisoformat(stamp))
             with self.lock, self.db:
                 self.db.execute("DELETE FROM ending WHERE recording_id=?", (identifier,))
+        if rows or ending:
+            self.health.succeeded("store")
+        self._writing_id = None
 
     def loop(self):
         while not self.stop_event.wait(0.02):
             try:
                 if time.monotonic() >= self.next_sample:
+                    if self._retire_idle():
+                        return
                     self.capture()
                     with self.lock:
                         period = 1 / self.active["query"]["frequency_hz"] if self.active else 1
@@ -624,23 +658,30 @@ class Recorder:
                     if self.next_sample < time.monotonic():
                         self.next_sample = time.monotonic() + period
                     self.capture_error = ""
-            except Exception:
-                self.capture_error = "采样暂停或未完成，请检查接收链路与电脑磁盘；已有缓存保留"
+            except Exception as exc:
+                active = self.active or {}
+                incident, count = self.health.failed("capture", active.get("session", {}).get("id"), exc)
+                self.capture_error = f"采样未完成，连续 {count} 次，保留已有缓存。请检查接收链路和磁盘（诊断编号 {incident}）"
                 self.next_sample = time.monotonic() + 1
 
     def upload_loop(self):
         while not self.stop_event.wait(0.5):
             try:
+                if self._retire_idle():
+                    return
                 if self.schema_ready:
                     self.drain()
                     self.upload_error = ""
-            except Exception:
-                self.upload_error = "PostgreSQL入库未确认，待传缓存保留并重试"
+            except Exception as exc:
+                incident, count = self.health.failed("store", self._writing_id, exc)
+                self.upload_error = f"PostgreSQL入库未确认，连续 {count} 次，保留缓存并重试（诊断编号 {incident}）"
                 self.stop_event.wait(2.5)
 
     def close(self):
         self.stop_event.set()
-        for worker in self.threads:
+        with self.lock:
+            workers = tuple(self.threads)
+        for worker in workers:
             worker.join(timeout=20)
         if any(worker.is_alive() for worker in self.threads):
             return

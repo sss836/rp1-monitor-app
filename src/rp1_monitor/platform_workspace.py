@@ -37,7 +37,8 @@ from .recording_export import (
 
 CONTEXT_KEYS = {"campaign_id", "cycle_id", "segment_id", "asset_id", "configuration_id", "test_case_version_id", "station_id"}
 VERIFY_KEYS = {"tester", "station_id", "verdict", "notes", "declared_started_at", "declared_ended_at", "declared_active_seconds", "declared_completed_cycles", "declared_exception_count", "discrepancy_reason"}
-MTBF_ACTIONS = {"mtbf_view", "mtbf_sync", "mtbf_start", "mtbf_end"}
+MTBF_ACTIONS = {"mtbf_flush", "mtbf_view", "mtbf_sync", "mtbf_start", "mtbf_end", "mtbf_mark", "mtbf_save",
+                "mtbf_details", "mtbf_resend", "mtbf_clear_start", "mtbf_history"}
 CHUNK_BYTES = 4 * 1024**2
 MAX_PENDING_BYTES = 64 * 1024**3
 
@@ -84,6 +85,7 @@ class NativePlatformService:
         # window), never from the per-user settings.json. Unconfigured use keeps the MFG default.
         self.workstation_type = "MFG"
         self._last_client_generation = 0
+        self._ledger_review = None
         self._lock = threading.Lock()
         self._event = None
         self._closed = False
@@ -273,7 +275,7 @@ class NativePlatformService:
             def progress(done, total):
                 self.update_progress = done, total
             return asdict(client.stage(release, progress, self._event))
-        if action in {"research_submit", "factory_submit", "retry", "retry_evidence"} and (
+        if action in {"research_submit", "factory_submit", "retry", "retry_evidence", "ledger_final_submit"} and (
                 self.upload_refused or (self.update_check and not self.update_check.upload_allowed)):
             error = NativePlatformError("upload_version_too_old", 426)
             if self.update_check and self.update_check.min_supported_version:
@@ -300,7 +302,7 @@ class NativePlatformService:
             return {name: self.client.call("GET", f"/api/v1/setup/{name}") for name in ("catalog", "campaigns", "options")}
         if action == "contexts":
             return {"items": self.client.call("GET", f"/api/v1/setup/campaigns/{uid(p['campaign_id'])}/contexts")}
-        if action in {"ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup"}:
+        if action in {"ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup", "ledger_restore"}:
             return self._ledger(action, p)
         if action == "factory_results":
             return self._listing("/api/v1/factory/robot-result-archives", p, {"source_id", "robot_id", "serial_number", "status", "before", "limit"})
@@ -330,8 +332,15 @@ class NativePlatformService:
                 raise NativePlatformError("factory_mfg_only")
             with closing(self._records_store()) as store, domain_guard(store, p["sn"]):
                 ledger = UploadLedger(store.directory)
-                latest, _ = ledger.latest()
-                row = latest.get(p["sn"])
+                if p.get("archive_id"):
+                    from .ledger_sync import local_archives
+
+                    choices = local_archives(store, p["sn"], self._require("can_submit_factory"), self.client.base_url)
+                    row = next((r for r in choices if r["archive_id"] == p["archive_id"]
+                                and r["csv_sha256"] == p.get("csv_sha256")), None)
+                else:
+                    latest, _ = ledger.latest()
+                    row = latest.get(p["sn"])
                 if not row:
                     raise NativePlatformError("task_owner_or_destination_mismatch")
                 return submit_evidence(self, store, ledger, row["task_key"], resume=True)
@@ -391,30 +400,62 @@ class NativePlatformService:
         if action == "ledger_lookup":
             query = {k: p[k] for k in ("hw_fingerprint", "robot_id") if p.get(k)}
             return self.client.call("GET", "/api/v1/factory/robot-ledgers/lookup?" + urlencode(query))
-        with closing(self._records_store()) as store:
+        from .local_records import domain_guard
+
+        with closing(self._records_store()) as store, domain_guard(store, store.validate_sn(p["sn"])):
             sn = store.validate_sn(p["sn"])
             if store.sn_domain(sn)["system"] != "MFG":
                 raise NativePlatformError("sn_domain_mismatch")
+            owner = self._require("can_submit_factory")
+            binding = (owner, self.client.base_url, self.session()["generation"], sn)
             try:
+                ledger_sync.ensure(store)
                 if action == "ledger_status":
                     return {"ledger": ledger_sync.status(store, sn)}
-                self._require("can_submit_factory")
-                ledger_sync.ensure(store)
+                if action == "ledger_restore":
+                    review = self._ledger_review
+                    if not review or review["binding"] != binding or review["token"] != p.get("review_token"):
+                        raise NativePlatformError("ledger_basis_stale")
+                    restored = ledger_sync.restore_summaries(store, self.client, sn, review["basis"]["cycle_id"])
+                    return {"restored": restored, "ledger": ledger_sync.status(store, sn)}
                 ledger_sync.record_local(store, sn)
                 if action == "ledger_sync":
+                    self._ledger_review = None
+                    allowed = not self.upload_refused and (not self.update_check or self.update_check.upload_allowed)
                     try:
-                        state = ledger_sync.sync_backend(store, self.client, sn)
-                    except BridgeError as exc:
+                        state = ledger_sync.sync_backend(store, self.client, sn, owner=owner, upload=allowed)
+                    except (BridgeError, ledger_sync.LedgerSyncError) as exc:
                         ledger_sync.remember_status(store, sn, "platform", {"state": "error", "code": exc.code})
                         raise
-                    ledger_sync.remember_status(store, sn, "platform", {"state": "synced", "problems": state["problems"]})
-                    return {"ledger": ledger_sync.status(store, sn) | {"problems": state["problems"],
-                                                                        "submissions": state["submissions"]}}
-                receipt = ledger_sync.final_submit(store, self.client, sn, acknowledged=list(p.get("acknowledged_rows") or ()),
-                                                   note=str(p.get("note") or "")[:1000])
+                    status = {"state": "synced" if allowed and not state["problems"] else "read_only",
+                              "problems": state["problems"]}
+                    ledger_sync.remember_status(store, sn, "platform", status)
+                    state["last_sync"] = ledger_sync.last_status(store, sn)
+                    state["upload_allowed"] = bool(allowed)
+                    state["archives"] = ledger_sync.local_archives(store, sn, owner, self.client.base_url)
+                    state["review_token"] = uuid4().hex
+                    self._ledger_review = {"binding": binding, "basis": ledger_sync.review_basis(state),
+                                           "token": state["review_token"], "archives": state["archives"]}
+                    return {"ledger": state}
+                review = self._ledger_review
+                if (not review or review["binding"] != binding
+                        or review["token"] != p.get("review_token", review["token"])):
+                    raise NativePlatformError("ledger_basis_stale")
+                archive = None
+                if p.get("archive_id"):
+                    candidates = ledger_sync.local_archives(store, sn, owner, self.client.base_url)
+                    archive = next((r for r in candidates if r["archive_id"] == p["archive_id"]
+                                    and r["csv_sha256"] == p.get("csv_sha256") and r in review["archives"]), None)
+                    if not archive or review["basis"]["review_contract"] != 1:
+                        raise NativePlatformError("ledger_archive_mismatch")
+                receipt = ledger_sync.final_submit(
+                    store, self.client, sn, acknowledged=list(p.get("acknowledged_rows") or ()),
+                    note=str(p.get("note") or "")[:1000], owner=owner, expected=review["basis"],
+                    result_archive_id=archive and archive["archive_id"], result_sha256=archive and archive["csv_sha256"])
+                self._ledger_review = None
                 logging.getLogger("rp1.platform").info("platform.ledger_final_submit")
-                return {"receipt": receipt, "ledger": ledger_sync.status(store, sn)}
-            except ledger_sync.LedgerSyncError as exc:
+                return {"receipt": receipt, "ledger": ledger_sync.status(store, sn) | {"archives": review["archives"]}}
+            except (ledger_sync.LedgerSyncError, ledger_sync.core.LedgerError) as exc:
                 error = NativePlatformError(exc.code)
                 error.message = exc.message
                 raise error from None
@@ -425,48 +466,170 @@ class NativePlatformService:
         Start and end act on the robot's run recording only, never on a policy or motor. Records
         are unverified operating time; formal MTBF still needs a verified, approved archive.
         """
-        from . import ledger_sync, mtbf_sync
+        from . import ledger_sync, mtbf_auto, mtbf_identity, mtbf_sync
+        from .logging_setup import new_incident
 
         session = self.session()
         user = session.get("user") or {}
-        online = bool(self.client is not None and session["authenticated"] and not user.get("must_change_password")
-                      and session.get("system") != "MFG")
-        plan_code = str(p.get("plan_code") or "").strip()[:64]
+        online = bool(not p.get("local_only") and self.client is not None and session["authenticated"]
+                      and session.get("system") == "RD" and self.client.system == "RD"
+                      and getattr(self.client, "workstation_type", self.client.system) == "RD"
+                      and user.get("id") and not user.get("must_change_password")
+                      and user.get("role") != "FACTORY_REVIEWER")
+        plan_code = str(p.get("plan_code") or "").strip()
         result = {}
+        automatic = p.get("automatic") is True and action in {"mtbf_start", "mtbf_end", "mtbf_view", "mtbf_sync"}
+        flush = action == "mtbf_flush"
+        if flush:
+            if not online:
+                raise NativePlatformError("forbidden", 403)
+            self._require("can_submit_research")
+        site = str(getattr(self.client, "base_url", "") if online else p.get("auto_site") or "").rstrip("/")
+        account = (str(getattr(self.client, "base_url", "")) + "/" + str(user.get("id", ""))) if online else ""
         try:
+            if not mtbf_sync.core._text(plan_code, 64):
+                raise mtbf_sync.MtbfSyncError("mtbf_run_invalid", "计划编号最多 64 个字符，请核对")
             context = mtbf_sync.robot_context(p.get("robot"))
-            if action in {"mtbf_start", "mtbf_end"} and context is None:
+            if action == "mtbf_resend":
+                if context or not online or not session.get("can_submit_research"):
+                    raise NativePlatformError("forbidden", 403)
+                self._require("can_submit_research")
+                if not plan_code or not p.get("sn") or not mtbf_sync.core.ROBOT_ID.fullmatch(str(p.get("robot_id") or "")):
+                    raise mtbf_sync.MtbfSyncError("mtbf_identity_required", "请选择机器人、样品编号及已绑定的实机 SN")
+            if action in {"mtbf_start", "mtbf_end", "mtbf_mark", "mtbf_save", "mtbf_history"} and context is None:
                 raise mtbf_sync.MtbfSyncError("mtbf_robot_required", "请先在设备连接中接入真实机器人，再开始或结束运行段")
             with closing(self._records_store()) as store:
                 mtbf_sync.ensure(store)
-                if action == "mtbf_start":
-                    plan = mtbf_sync._plan(store, plan_code) or {}
-                    operator = str(p.get("operator") or "").strip() or user.get("display_name") or user.get("username") or ""
+                if flush and not mtbf_auto.count(store, site, account):
+                    return {"auto_pending": 0}
+                identity = None
+                fixed_code = ""
+                if automatic and context:
+                    if action == "mtbf_view":
+                        # A history page change is local-only; this cannot authorize a start.
+                        identity = {"sn": p.get("sn") or "", "robot_id": context["robot_id"],
+                                    "source": "view", "reason": "", "conflict": False}
+                    else:
+                        identity = mtbf_identity.resolve_robot_identity(context)
+                    if action in {"mtbf_start", "mtbf_end"}:
+                        if (not identity["sn"] or identity["conflict"] or identity["sn"] != p.get("sn")
+                                or identity["robot_id"] != context["robot_id"]):
+                            raise mtbf_sync.MtbfSyncError("mtbf_sn_mismatch",
+                                identity["reason"] or "实机 SN 已变更，请等待重新识别后再操作")
+                        if action == "mtbf_end":
+                            # The active segment's identity must survive a plan change.
+                            # end() checks the exact SN, plan, robot and UUID against a new list.
+                            fixed_code = plan_code
+                        else:
+                            plan_code = mtbf_auto.resolve(identity,
+                                mtbf_sync.cached_plans(store, account=account))["plan_code"]
+                            fixed_code = plan_code
+                if action == "mtbf_history":
+                    return {"history": mtbf_sync.station_runs(context, {"op":"history", "offset": p.get("offset", 0)})}
+                if action == "mtbf_details":
+                    return {"details": mtbf_sync.details(store, p.get("segment_id"), plan_code,
+                                                          (context or {}).get("robot_id"))}
+                if action == "mtbf_clear_start":
+                    if not context or not p.get("segment_id"):
+                        raise mtbf_sync.MtbfSyncError("mtbf_robot_required", "请连接原机器人并重新核对")
+                    listing = mtbf_sync.station_runs(context, {"op": "list"})
+                    if listing.get("active_segment_id") or any(
+                            item["segment_id"] == p["segment_id"] for item in listing["segments"]):
+                        raise mtbf_sync.MtbfSyncError("mtbf_target_changed", "设备已有运行记录，请立即同步核对")
+                    with store.lock, store.db:
+                        store.db.execute("DELETE FROM mtbf_start_intent WHERE robot_id=? "
+                                         "AND json_extract(payload,'$.segment_id')=?",
+                                         (context["robot_id"], p["segment_id"]))
+                if action == "mtbf_save":
+                    copied = mtbf_sync.station_runs(context, {"op": "save", "copy_kind": p.get("copy_kind"),
+                        "segment_id": p.get("segment_id"), "sha256": p.get("sha256"), "length": p.get("length")})
+                    mtbf_sync.remember_copy(store, context["robot_id"], p, copied)
+                    return {"copy": copied}
+                if action == "mtbf_mark":
+                    result["incident"] = mtbf_sync.station_runs(context, {"op": "mark"})
+                elif action == "mtbf_start":
+                    plan = mtbf_sync._plan(store, plan_code, account=account) or {}
+                    operator = str(p.get("operator") or "").strip()
+                    if online and not operator:
+                        operator = user.get("display_name") or user.get("username") or ""
+                    serial = str(p.get("sn") or "").strip()
+                    if serial and plan.get("serial_number") and serial != plan["serial_number"]:
+                        raise mtbf_sync.MtbfSyncError("mtbf_sn_mismatch", "填写的 SN 与计划样品不一致")
                     result["run"] = mtbf_sync.start(
                         context, plan_code=plan_code, action=p.get("action"), scene=str(p.get("scene") or ""),
-                        sn=str(plan.get("serial_number") or ""), operator=str(operator),
-                        station=ledger_sync.origin_of(store))
+                        sn=str(plan.get("serial_number") or serial), operator=str(operator),
+                        station=ledger_sync.origin_of(store), store=store,
+                        auto_site=site if automatic else "", auto_account=account)
                 elif action == "mtbf_end":
-                    result["run"] = mtbf_sync.end(context, p.get("segment_id"), p.get("reason") or "normal")
+                    expected = (identity["sn"] if automatic else
+                                (mtbf_sync._plan(store, plan_code, account=account) or {}).get("serial_number") or p.get("sn"))
+                    if expected and p.get("sn") is not None and p.get("sn") != expected:
+                        raise mtbf_sync.MtbfSyncError("mtbf_sn_mismatch", "结束目标与计划样品不一致，请先同步核对")
+                    result["run"] = mtbf_sync.end(context, p.get("segment_id"), p.get("reason") or "normal",
+                                                   plan_code=plan_code, sn=expected)
                 listing = None
-                if context is not None and action != "mtbf_view":
-                    result["robot"], listing = mtbf_sync.robot_step(store, context)
-                if online and action != "mtbf_view":
+                if context is not None and action != "mtbf_view" and not flush:
+                    # Auto discovery reads the journal before considering any restore.
+                    result["robot"], listing = mtbf_sync.robot_step(store, context, restore_sn="" if automatic else None)
+                    if identity and listing:
+                        if identity["sn"] and listing.get("active_segment_id"):
+                            try:
+                                mtbf_identity._check_active(listing, context["robot_id"], identity["sn"])
+                            except ValueError as error:
+                                incident = new_incident()
+                                logging.getLogger("rp1.platform").warning("mtbf.active_identity_conflict",
+                                    exc_info=True, extra={"incident": incident, "robot_id": context["robot_id"]})
+                                identity = {**identity, "sn": "", "conflict": True,
+                                            "reason": f"{error}（诊断编号 {incident}）"}
+                            else:
+                                fixed_code = next(row["plan_code"] for row in listing["segments"]
+                                                  if row["segment_id"] == listing["active_segment_id"])
+                    elif identity and not listing:
+                        identity = {**identity, "sn": "", "reason": "当前运行段读取失败，将自动重试"}
+                if online and action in {"mtbf_sync", "mtbf_start", "mtbf_end", "mtbf_resend", "mtbf_flush"}:
                     cancelled(self._event)
                     try:
                         state = mtbf_sync.sync_backend(
-                            store, self.client, robot_ids=[context["robot_id"]] if context else [],
+                            store, self.client, robot_ids=([context["robot_id"]] if context else
+                                                          [p["robot_id"]] if action == "mtbf_resend" else []),
+                            detached_sn=p["sn"] if action == "mtbf_resend" else None,
                             plan_codes=[plan_code] if plan_code else [],
-                            upload=bool(session.get("can_submit_research")))
-                    except BridgeError as exc:
-                        state = {"state": "error", "code": exc.code, "message": getattr(exc, "message", exc.code)}
-                    except mtbf_sync.MtbfSyncError as exc:
-                        state = {"state": "error", "code": exc.code, "message": exc.message}
-                    mtbf_sync.remember_status(store, "platform", "platform", state)
+                            upload=bool(session.get("can_submit_research")), selected_only=True,
+                            detached_segments=p.get("segments") if action == "mtbf_resend" else None,
+                            account=account, auto_site=site if automatic or flush else None,
+                            auto_sn=(identity or {}).get("sn", ""))
+                        if not automatic and not flush and context and state.get("pulled") and listing is not None:
+                            cancelled(self._event)
+                            result["robot"], listing = mtbf_sync.robot_step(store, context)
+                    except (BridgeError, mtbf_sync.MtbfSyncError) as exc:
+                        incident = getattr(exc, "incident", None) or new_incident()
+                        logging.getLogger("rp1.platform").warning("mtbf.platform_sync_failed", exc_info=True,
+                            extra={"incident": incident, "code": exc.code})
+                        message = getattr(exc, "message", exc.code)
+                        state = {"state": "error", "code": exc.code, "message": f"{message}（诊断编号 {incident}）"}
+                    mtbf_sync.remember_status(store, mtbf_sync.platform_scope(account), "platform", state)
                     result["platform"] = state
+                pending = mtbf_auto.count(store, site, account)
+                if flush:
+                    return {**result, "auto_pending": pending}
+                if identity:
+                    identity = mtbf_auto.resolve(identity, mtbf_sync.cached_plans(store, account=account),
+                                                 active_code=fixed_code)
+                    plan_code = identity["plan_code"]
+                    if identity["sn"] and listing:
+                        with store.lock:
+                            restore = store.db.execute(
+                                "SELECT 1 FROM mtbf_events WHERE robot_id=? AND on_robot=0 "
+                                "AND json_extract(payload,'$.sn')=? LIMIT 1",
+                                (context["robot_id"], identity["sn"])).fetchone()
+                        if restore:
+                            cancelled(self._event)
+                            result["robot"], listing = mtbf_sync.robot_step(store, context, restore_sn=identity["sn"])
                 view = mtbf_sync.view(store, robot_id=context["robot_id"] if context else None,
-                                      plan_code=plan_code or None, listing=listing)
-                return {**result, "mtbf": view | {"online": online,
+                                      plan_code=plan_code or None, listing=listing, offset=p.get("offset", 0),
+                                      account=account, identity=identity)
+                return {**result, "mtbf": view | {"online": online, "auto_pending": pending, "identity": identity,
+                                                   "target": str(getattr(self.client, "base_url", "")) if online else "",
                                                    "can_upload": online and bool(session.get("can_submit_research"))}}
         except mtbf_sync.MtbfSyncError as exc:
             error = NativePlatformError(exc.code)

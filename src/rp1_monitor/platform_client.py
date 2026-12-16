@@ -7,7 +7,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from . import __version__
-from .factory_bridge import MAX_RESPONSE_BUDGET_BYTES, UPLOADER_HINT, BridgeError, JsonHttpClient, timestamp
+from .factory_bridge import (
+    MAX_RESPONSE_BUDGET_BYTES,
+    UPLOADER_HINT,
+    BridgeError,
+    JsonHttpClient,
+    timestamp,
+)
 from .logging_setup import new_incident, registry
 
 
@@ -29,8 +35,8 @@ class NativePlatformError(BridgeError):
             "sn_plan_model_mismatch": "工单机型与这份结果的机型不符，请核对机身 SN、实物机型和结果文件。",
             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
             "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
-            "ledger_basis_stale": "平台已有本机未同步的测试记录，已重新同步，请核对后再提交。",
-            "ledger_conflict": "存在不同上位机互相未知的人工结论，请在本机重新确认该项结果后再提交。",
+            "ledger_basis_stale": "提交依据已变化，请重新同步、核对后再提交。",
+            "ledger_conflict": "存在并发测量或人工结论冲突，请核对原记录并复测。",
             "ledger_ack_mismatch": "待测试项目已变化，请重新确认后再提交。",
             "ledger_cycle_closed": "该 SN 的测试轮次已关闭；返修复测须由测试管理员在平台开启新轮次。",
             "ledger_cycle_open": "该 SN 已有进行中的测试轮次。",

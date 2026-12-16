@@ -77,8 +77,57 @@ def _sha256(path):
     return digest.hexdigest()
 
 
+_OUTPUTS = {"build", "install", "log"}
+_REQUIRED_TREES = {("src", name) for name in BUILD_PACKAGES.values()}
+
+
+def _archive_sources(root):
+    """Enumerate an unpacked source tree without Git's index or ignore rules."""
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                if parent == root and entry.name in _OUTPUTS and entry.is_dir(follow_symlinks=False):
+                    continue
+                if entry.name == ".git" or entry.is_symlink():
+                    raise ValueError("源码压缩包含嵌套 Git 元数据或符号链接：" + str(path))
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    yield path
+                else:
+                    raise ValueError("源码压缩包含非普通文件：" + str(path))
+
+
+def _check_archive_modules(root, sources):
+    """A ZIP may contain .gitmodules but empty dependency directories."""
+    for name in sources:
+        if Path(name).name != ".gitmodules":
+            continue
+        manifest = root / name
+        result = subprocess.run(
+            ["git", "config", "--no-includes", "--file", str(manifest), "--null",
+             "--get-regexp", r"^submodule\..*\.path$"], capture_output=True,
+        )
+        if result.returncode or not result.stdout:
+            raise ValueError("无法核对压缩包的子模块路径：" + name)
+        for entry in result.stdout.rstrip(b"\0").split(b"\0"):
+            relative = Path(os.fsdecode(entry.split(b"\n", 1)[1]))
+            if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+                raise ValueError("压缩包子模块路径无效：" + str(relative))
+            folder = Path(name).parent / relative
+            prefix = folder.as_posix() + "/"
+            if folder.parts[:2] in _REQUIRED_TREES and not any(
+                path.startswith(prefix) and Path(path).name not in {".gitmodules", ".gitignore"}
+                for path in sources
+            ):
+                raise ValueError("压缩包缺少必需子模块源码：" + str(folder))
+
+
 def source_fingerprint(root):
-    """Re-enumerate tracked and nonignored new build inputs, including submodules."""
+    """Hash original input bytes, including submodules, independently of text review."""
     root = Path(root).resolve(strict=True)
     files = set()
     visited = set()
@@ -101,7 +150,7 @@ def source_fingerprint(root):
             path = repo / os.fsdecode(name)
             if mode == b"160000":
                 # Only inference dependencies are needed; camera/AP are separate products.
-                if path.relative_to(root).parts[:2] in (("src", "motors"), ("src", "imu"), ("src", "inference")):
+                if path.relative_to(root).parts[:2] in _REQUIRED_TREES:
                     nested = path.resolve(strict=True)
                     if not nested.is_relative_to(root) or not (nested / ".git").exists():
                         raise ValueError("必需子模块未初始化或路径越界：" + str(path))
@@ -112,14 +161,24 @@ def source_fingerprint(root):
                              check=True, capture_output=True).stdout
         files.update(repo / os.fsdecode(name) for name in new.split(b"\0") if name)
 
-    repository(root)
+    # Never fall back from a damaged/conflicted checkout to an archive scan.
+    try:
+        (root / ".git").lstat()
+    except FileNotFoundError:
+        archive = True
+        files.update(_archive_sources(root))
+    else:
+        archive = False
+        repository(root)
     result = {}
     for path in sorted(files):
-        if path.relative_to(root).parts[0] in {"build", "install", "log"}:
+        if path.relative_to(root).parts[0] in _OUTPUTS:
             continue  # Colcon outputs are audited separately, never source inputs.
         if path.suffix.lower() in SOURCE_SUFFIXES or path.name in {"Makefile", ".gitmodules", ".gitignore"}:
             result[path.relative_to(root).as_posix()] = _sha256(_inside(root, path))
-    if not all("src/" + package + "/CMakeLists.txt" in result for package in ("motors", "imu", "inference")):
+    if archive:
+        _check_archive_modules(root, result)
+    if not all("src/" + package + "/CMakeLists.txt" in result for package in BUILD_PACKAGES.values()):
         raise ValueError("缺少motors/imu/inference编译源码，不能建立fingerprint")
     return result
 

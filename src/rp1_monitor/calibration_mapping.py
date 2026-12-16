@@ -9,10 +9,11 @@ import hashlib
 import json
 import math
 from pathlib import Path
+
 if __package__:
-    from .postzero_reader import RP134_ZERO, RP134_ROBOT
+    from .postzero_reader import RP134_ROBOT, RP134_ZERO, reviewed_text_digest
 else:  # In-memory SSH helper.
-    from postzero_reader import RP134_ZERO, RP134_ROBOT
+    from postzero_reader import RP134_ROBOT, RP134_ZERO, reviewed_text_digest
 
 
 RP134_OFFSETS = {
@@ -23,6 +24,7 @@ RP134_OFFSETS = {
 # Frozen from the individually hashed local deploy files. No YAML parser or SDK.
 _PROFILES = json.loads(r'''{"24":{"robot_config_path":"src/inference/robots/rp1_24dof/robot.yaml","robot_config_sha256":"9f1ff9c6b7399b6b82e280304a008b50222cbbdfdba1bf806c07742b13a8428a","zero_config_path":"scripts/config/set_zero_rp1_24dof.yaml","zero_config_sha256":"81f9a92fa9cf0e91273fbb5817acea2566a298fe8ee06eb5ef6c0e1fd8c5a9a5","motors":{"motor_id":[2,3,4,5,6,7,1,2,3,4,5,6,7,1,1,2,3,4,5,1,2,3,4,5],"motor_interface_type":["canfd","canfd","canfd","canfd"],"motor_interface":["can1","can2","can0","can3"],"motor_num":[7,7,5,5],"motor_type":["LRO","LRO","LRO","LRO"],"motor_model":[3,3,2,3,1,1,3,3,3,2,3,1,1,3,2,1,1,1,1,2,1,1,1,1],"motor_zero_offset":[-2.8623,2.6157,-2.7541,0.0723,0.488,-0.763,2.9102,2.8623,-2.6157,2.7541,-0.0723,-0.7696,0.4932,0.0,2.8894,2.9931,2.8798,-1.5966,2.7881,-2.8894,-2.9931,-2.8798,1.5966,-2.7881],"master_id_offset":16},"robot":{"motor_sign":[1,1,1,1,1,1,-1,1,1,1,1,1,1,-1,1,1,1,1,1,1,1,1,1,1],"urdf2motor":[0,1,2,3,4,5,7,8,9,10,11,12,13,6,14,15,16,17,18,19,20,21,22,23],"close_chain_motor_idx":[4,5,11,12],"type":"rp1"}},"28":{"robot_config_path":"src/inference/robots/rp1/robot.yaml","robot_config_sha256":"0cdc96af415557a62ea93508af31d31b7fb3a359b053493f0b3c2efb446e9588","zero_config_path":"scripts/config/set_zero_rp1.yaml","zero_config_sha256":"a91ef44a2d83083765802f75cfa5af83708ada9f9c5dccc356e6c7122dff877f","motors":{"motor_id":[2,3,4,5,6,7,1,2,3,4,5,6,7,1,1,2,3,4,5,6,7,1,2,3,4,5,6,7],"motor_interface_type":["canfd","canfd","canfd","canfd"],"motor_interface":["can1","can2","can0","can3"],"motor_num":[7,7,7,7],"motor_type":["LRO","LRO","LRO","LRO"],"motor_model":[3,3,2,3,1,1,3,3,3,2,3,1,1,3,2,1,1,1,1,0,0,2,1,1,1,1,0,0],"motor_zero_offset":[-2.8623,2.6157,-2.7541,0.0723,0.488,-0.763,2.9102,2.8623,-2.6157,2.7541,-0.0723,-0.7696,0.4932,0.0,2.8894,2.9931,2.8798,-1.5966,2.7881,0.0,0.0,-2.8894,-2.9931,-2.8798,1.5966,-2.7881,0.0,0.0],"master_id_offset":16},"robot":{"motor_sign":[1,1,1,1,1,1,-1,1,1,1,1,1,1,-1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"urdf2motor":[0,1,2,3,4,5,7,8,9,10,11,12,13,6,14,15,16,17,18,19,20,21,22,23,24,25,26,27],"close_chain_motor_idx":[4,5,11,12],"type":"rp1"}}}''')
 
+_RP134_ROBOT_INTERFACE_SHA256 = "9b8d4089cc472f2c782fa9282de828a4940cab17d39330b8daa040546b71c3ad"
 _SOURCE_SHA256 = {
     "src/inference/src/robot_interface.cpp":
         "e31b54bc707d7960cd4ee6818acb9f8f51349bc6552c0e6a595b62080bde7dc5",
@@ -146,8 +148,7 @@ def version_bound_mapping(dof, motors=None, *, root=None, configuration_sha256=N
     if modern:
         sources[profile["robot_config_path"]] = RP134_ROBOT[dof]
         sources[profile["zero_config_path"]] = RP134_ZERO[dof]
-        sources["src/inference/src/robot_interface.cpp"] = (
-            "9b8d4089cc472f2c782fa9282de828a4940cab17d39330b8daa040546b71c3ad")
+        sources["src/inference/src/robot_interface.cpp"] = _RP134_ROBOT_INTERFACE_SHA256
     if root is not None:
         if motors is None:
             raise ValueError("机器人版本核对必须提供当前电机列表")
@@ -219,14 +220,40 @@ def _encoder_observation_binding(bound, *, policy_gains):
     return bound
 
 
-def _encoder_source_digest(base, relative):
+def rp_observation_mapping(profile, digest):
+    """Reuse the reviewed 24-axis geometry only. No LRO binding authorizes RP motion."""
+    if __package__:
+        from . import rp24
+    else:
+        import rp24
+    if rp24.digest(profile) != digest:
+        raise ValueError("RP 配置摘要不一致")
+    bound = version_bound_mapping(24)
+    physical = rp24.entries(profile)
+    signs = list(profile["motor_sign"])
+    if (profile["urdf2motor"] != bound["urdf2motor"]
+            or profile["close_chain_motor_idx"] != bound["close_chain_motor_idx"]):
+        raise ValueError("RP 关节几何与 24 轴机型不一致")
+    bound.update(source_kind="rp24_read_only", source_verified=True, motors=physical,
+                 source_sha256={rp24.ROBOT: profile["robot_sha256"], "rp24": digest},
+                 motor_sign=signs, master_id_offset=profile["master_id_offset"],
+                 binding_note="RP24 只读编码器换算，未核验接线", rp_profile=profile)
+    for row in bound["rows"]:
+        indices = row["motor_indices"]
+        row.update(sign=signs[row["motor_index"]], signs=[signs[i] for i in indices],
+                   software_offsets_rad=[physical[i]["software_offset_rad"] for i in indices],
+                   busids=[physical[i]["interface"] + "/" + str(physical[i]["motor_id"]) for i in indices])
+    return bound
+
+
+def _encoder_source_digest(base, relative, expected, *, allow_crlf):
     source = (base / relative).resolve(strict=True)
     if not source.is_relative_to(base) or not source.is_file():
         raise ValueError("编码器映射源码/配置路径不合法：" + relative)
-    return hashlib.sha256(source.read_bytes()).hexdigest()
+    return reviewed_text_digest(source.read_bytes(), expected, allow_crlf=allow_crlf)
 
 
-def encoder_observation_mapping(dof, motors, root):
+def encoder_observation_mapping(dof, motors, root, *, allow_crlf=False):
     """Verify a read-only encoder conversion against the robot's deploy files.
 
     The newer policy-gain deploy has a separately reviewed coordinate path.
@@ -238,18 +265,18 @@ def encoder_observation_mapping(dof, motors, root):
     try:
         base = Path(root).resolve(strict=True)
         relative = profile["robot_config_path"]
-        robot_digest = _encoder_source_digest(base, relative)
-        if robot_digest == RP134_ROBOT[dof]:
-            return _encoder_observation_binding(
-                version_bound_mapping(dof, motors, root=base, configuration_sha256=RP134_ZERO[dof]),
-                policy_gains=False)
-        if robot_digest != _UNVERIFIED_POLICY_CONFIG_SHA256[dof]:
-            return _encoder_observation_binding(
-                version_bound_mapping(dof, motors, root=base), policy_gains=False)
+        revisions = (profile["robot_config_sha256"], RP134_ROBOT[dof], _UNVERIFIED_POLICY_CONFIG_SHA256[dof])
+        robot_digest = _encoder_source_digest(base, relative, revisions, allow_crlf=allow_crlf)
+        if robot_digest is None:
+            raise ValueError("编码器映射源码/配置SHA256不符：" + relative)
+        # Select the reviewed read-only profile first, then check every pinned file.
+        # Never opt the separate motor-control version_bound_mapping(root=...) into EOL conversion.
+        zero = RP134_ZERO[dof] if robot_digest == RP134_ROBOT[dof] else None
         bound = _encoder_observation_binding(
-            version_bound_mapping(dof, motors), policy_gains=True)
+            version_bound_mapping(dof, motors, configuration_sha256=zero),
+            policy_gains=robot_digest == _UNVERIFIED_POLICY_CONFIG_SHA256[dof])
         for relative, expected in bound["source_sha256"].items():
-            if _encoder_source_digest(base, relative) != expected:
+            if _encoder_source_digest(base, relative, (expected,), allow_crlf=allow_crlf) != expected:
                 raise ValueError("编码器映射源码/配置SHA256不符：" + relative)
     except (OSError, RuntimeError, TypeError) as error:
         raise ValueError("编码器映射源码/配置缺失或无法只读核对") from error
@@ -436,9 +463,12 @@ def encoder_joint_angle(mapping, joint, samples, previous=None):
         raise ValueError("需要已核对的只读编码器映射")
     dof = mapping.get("dof")
     relative = _profile(dof)["robot_config_path"]
-    expected = _encoder_observation_binding(
-        _expected_binding(dof, mapping["source_sha256"]),
-        policy_gains=mapping["source_sha256"].get(relative) == _UNVERIFIED_POLICY_CONFIG_SHA256[dof])
+    if "rp_profile" in mapping:
+        expected = rp_observation_mapping(mapping["rp_profile"], mapping["source_sha256"].get("rp24"))
+    else:
+        expected = _encoder_observation_binding(
+            _expected_binding(dof, mapping["source_sha256"]),
+            policy_gains=mapping["source_sha256"].get(relative) == _UNVERIFIED_POLICY_CONFIG_SHA256[dof])
     _validated(mapping, expected=expected)
     row = next((row for row in mapping["rows"] if row["name"] == joint), None)
     if row is None:

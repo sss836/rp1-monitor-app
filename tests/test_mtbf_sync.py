@@ -330,8 +330,9 @@ def test_two_desktops_union_through_the_robot_and_restore_after_reimage(tmp_path
 def test_platform_pull_pages_upload_and_refusals(tmp_path, monkeypatch):
     monkeypatch.setattr(mtbf_sync, "PLATFORM_PAGE", 2)
     platform = Platform(PLAN)
-    mine = run_events(SEGMENT, minutes=10, end="normal")
-    theirs = run_events(OTHER, minutes=15, action="DANCE")
+    # This test measures overlap for a single bound sample. A mismatched SN is now isolated.
+    mine = run_events(SEGMENT, minutes=10, end="normal", sn="SN-" + PLAN)
+    theirs = run_events(OTHER, minutes=15, action="DANCE", sn="SN-" + PLAN)
     unknown = run_events(str(uuid.uuid4()), minutes=0, plan_code="NO-SUCH-PLAN")
     platform.add(theirs)
     with closing(FactoryStore(tmp_path)) as store:
@@ -349,7 +350,10 @@ def test_platform_pull_pages_upload_and_refusals(tmp_path, monkeypatch):
         view = mtbf_sync.view(store, robot_id=ROBOT, plan_code=PLAN)
         assert view["unsent"] == 1 and any("平台没有该计划样品" in item for item in view["warnings"])
         walk = view["progress"]["actions"][0]
-        assert walk["plan_hours"] == 50 and walk["hours"] == pytest.approx(600 / 3600)
+        assert walk["plan_hours"] == 50
+        assert view["progress"]["recorded_hours"] == pytest.approx(1500 / 3600)
+        assert view["progress"]["overlap_hours"] == pytest.approx(600 / 3600)
+        assert view["progress"]["hours_total"] == pytest.approx(900 / 3600)
         assert view["progress"]["plan_hours"] == 100 and view["plan"]["serial_number"] == "SN-" + PLAN
 
         # Only the refused event is sent again, under a key derived from the batch content.
@@ -533,3 +537,40 @@ def test_robot_client_checks_identity_and_passes_observer_reasons():
     state["robot_id"] = "RP1-ROBOT-02"
     with pytest.raises(FactoryClientError, match="身份"):
         client.runs()
+
+@pytest.mark.parametrize("kind", ["incident", "run"])
+def test_native_save_requires_matching_robot_and_digest(tmp_path, kind):
+    payload = b"simulated evidence"
+    digest = hashlib.sha256(payload).hexdigest()
+    identifier = str(uuid.uuid4())
+
+    def handler(request):
+        if request.url.path.endswith("/state"):
+            return httpx.Response(200, json={"robot_id": ROBOT, "source_kind": "ros2"})
+        assert request.url.path == f"/api/v1/mtbf/{kind}s/{identifier}/data"
+        return httpx.Response(200, content=payload)
+
+    client = mtbf_sync.RobotMtbfClient("http://127.0.0.1:18891", transport=httpx.MockTransport(handler))
+    destination = tmp_path / "copies"
+    with pytest.raises(ValueError, match="身份"):
+        client.save_copy("wrong", identifier, kind, digest, len(payload), destination)
+    with pytest.raises(ValueError, match="SHA256"):
+        client.save_copy(ROBOT, identifier, kind, "a" * 64, len(payload), destination)
+    assert not list(destination.iterdir())
+    remote = client.save_copy(ROBOT, identifier, kind, digest, len(payload), destination)
+    assert remote == client.save_copy(ROBOT, identifier, kind, digest, len(payload), destination)
+    local, = destination.iterdir()
+    assert local.read_bytes() == payload and not local.stat().st_mode & 0o077
+
+
+def test_selected_scope_does_not_send_another_robot_or_sample(tmp_path):
+    platform = Platform(PLAN)
+    mine = run_events(SEGMENT, end="normal")
+    with closing(FactoryStore(tmp_path)) as store:
+        mtbf_sync.ensure(store)
+        mtbf_sync.save_events(store, mine + run_events(OTHER, robot_id="OTHER")
+                              + run_events(str(uuid.uuid4()), plan_code="NO-ACCESS"))
+        state = mtbf_sync.sync_backend(store, platform, robot_ids=[ROBOT], plan_codes=[PLAN], selected_only=True)
+        assert state["pushed"] == len(mine) and not state["rejected"]
+        assert ids(row for _, row in platform.rows) == ids(mine)
+        assert not mtbf_sync.view(store, robot_id=ROBOT, plan_code="EMPTY")["segments"]

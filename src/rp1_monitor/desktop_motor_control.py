@@ -69,7 +69,8 @@ class MotorControlWorker(QThread):
 
             transport.run_motor_session(
                 self.connection, self.password, self.dof, self.session_id,
-                self.received.emit, self.commands, self.cancel_event,
+                lambda event: self.received.emit({**event, "_host_received_at": time.monotonic()}),
+                self.commands, self.cancel_event,
             )
         except Exception as error:
             controlled_error = getattr(transport, "MotorControlError", None)
@@ -1297,7 +1298,12 @@ class MotorControlDialog(QDialog):
                 self._set_cell(self.table, row, 2, "—" if torque is None else f"{torque:+.2f}")
                 self._set_cell(self.table, row, 3, "反馈正常" if event.get("enabled") is True else "未返回使能位")
             self.last_positions = list(positions)
-            self.last_feedback_at = time.monotonic()
+            now = time.monotonic()
+            self.last_feedback_at = min(now, event.get("_host_received_at", now))
+            if now - self.last_feedback_at > 0.25:
+                self.status.setText("显示延迟 · 反馈已过期，等待新的反馈")
+                for row in range(len(positions)):
+                    self._set_cell(self.table, row, 3, "反馈已过期")
             self._start_pose_override, self._start_pose_override_at = None, 0.0
             progress = event.get("progress")
             if isinstance(progress, (int, float)) and math.isfinite(progress):

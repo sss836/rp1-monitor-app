@@ -203,11 +203,13 @@ def platform_state_path(station_directory):
 class LazyPlatformService:
     """Platform persistence/client creation belongs to explicit background work."""
 
-    def __init__(self, state_directory, factory_directory=None, *, workstation_type=None):
+    def __init__(self, state_directory, factory_directory=None, *, workstation_type=None, missing_station=False):
         self.factory_directory = factory_directory
         self.state_directory = state_directory
         # The window passes the station.toml type; None (invalid file) refuses every login channel.
         self.workstation_type = workstation_type
+        self._site_login = bool(missing_station and workstation_type == "MFG")
+        self._channel = workstation_type
         self._service = None
         self._cancelled = Event()
         self._closed = False
@@ -226,11 +228,17 @@ class LazyPlatformService:
 
     def operation(self, action, payload):
         self._check_cancelled()
-        if action == "configure" and (self.workstation_type not in {"MFG", "RD"}
-                                      or payload.get("system") != self.workstation_type
-                                      or payload.get("workstation_type") != self.workstation_type):
-            from .platform_client import NativePlatformError
-            raise NativePlatformError("station_login_mismatch")
+        if action == "configure":
+            channel = payload.get("system")
+            allowed = self.workstation_type in {"MFG", "RD"} and channel == self.workstation_type
+            if self._site_login and channel == "RD":
+                # An unconfigured machine may use the bundled research site only.
+                allowed = (payload.get("url") == DEFAULT_PLATFORM_URL
+                           and payload.get("ca_file") == str(SITE_PLATFORM_CA)
+                           and not payload.get("allow_http"))
+            if not allowed or payload.get("workstation_type") != channel:
+                from .platform_client import NativePlatformError
+                raise NativePlatformError("station_login_mismatch")
         if self._service is None:
             from .platform_workspace import NativePlatformService
 
@@ -241,7 +249,16 @@ class LazyPlatformService:
         except RuntimeError:
             self._service.cancel_current()
             raise
-        return self._service.operation(action, payload)
+        if action.startswith("mtbf_") and self._channel != "RD":
+            payload = {**payload, "local_only": True}
+            if payload.get("automatic") is True:
+                payload["auto_site"] = DEFAULT_PLATFORM_URL if self._site_login else ""
+        result = self._service.operation(action, payload)
+        if action == "configure":
+            self._channel = channel
+        elif action == "logout":
+            self._channel = self.workstation_type
+        return result
 
     def cancel_current(self):
         self._cancelled.set()
@@ -443,8 +460,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
         # Read once from the root-owned system file; user settings cannot choose the login channel.
         self.station_config = station_config if station_config is not None else load_station_config()
         self.workstation_type = self.station_config.workstation_type
+        self._mtbf_site_login = False
         self.platform_ready = False
         self.platform_worker = None
+        self._marker_worker = None
         self._platform_closing = False
         self._platform_closed = False
         self._identity_epoch = 0
@@ -479,23 +498,33 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if platform_service is None:
             platform_service = LazyPlatformService(
                 state, factory_directory=self.factory_panel.store.directory,
-                workstation_type=self.workstation_type if self.station_config.valid else None)
+                workstation_type=self.workstation_type if self.station_config.valid else None,
+                missing_station=self.station_config.status == "missing")
         self.platform_service = platform_service
         self.factory_panel.store.workstation_type = self.workstation_type
         self.display_publisher = DisplayPublisher()
         self.display_timer = QTimer(self)
         self.display_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.display_timer.timeout.connect(self._tick_display_presence)
+        self.mtbf_flush_timer = QTimer(self)
+        self.mtbf_flush_timer.setSingleShot(True)
+        self.mtbf_flush_timer.timeout.connect(self._flush_mtbf)
         self.setWindowTitle("RP1 整机测试工作台")
         self.setMinimumSize(1080, 720)
         self.resize(1366, 768)
-        self.setStyleSheet(PLATFORM_STYLE)
+        from .desktop_presentation import STATION_STYLE
+        self.setStyleSheet(PLATFORM_STYLE + STATION_STYLE)
         self.local_workbench = self.takeCentralWidget()
         root = GridBackground()
         root.setProperty("plainBackground", True)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(12, 8, 12, 9)
-        layout.setSpacing(7)
+        rail = QHBoxLayout(root)
+        rail.setContentsMargins(0, 0, 0, 0)
+        rail.setSpacing(0)
+        self.nav_panel.setParent(root)
+        rail.addWidget(self.nav_panel)
+        layout = QVBoxLayout()
+        layout.setSpacing(3)
+        rail.addLayout(layout, 1)
         layout.addWidget(self._build_header())
         self.platform_notice = PlatformNotice()
         self.platform_notice.setObjectName("platformNotice")
@@ -553,7 +582,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         frame = QFrame()
         frame.setObjectName("platformHeader")
         outer = QHBoxLayout(frame)
-        outer.setContentsMargins(8, 5, 8, 5)
+        outer.setContentsMargins(16, 7, 16, 7)
         outer.setSpacing(8)
         self.platform_mode = QComboBox(frame)
         self.platform_mode.setAccessibleName("工作台模式")
@@ -571,7 +600,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         layout.addWidget(self.local_nav)
         self.research_nav = button("研发平台", lambda: self.select_domain("RESEARCH"), "domainNav")
         self.factory_nav = button("工厂平台", lambda: self.select_domain("FACTORY"), "domainNav")
-        # Research stations reach the MTBF run panel with or without a platform login.
+        # Local MTBF recording is available independently of the station login channel.
         self.mtbf_nav = button("MTBF 运行", self.open_mtbf, "domainNav")
         for item in (self.research_nav, self.factory_nav, self.mtbf_nav):
             item.setCheckable(True)
@@ -624,9 +653,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.password_edit = edit("平台密码", "平台密码", password=True)
         self.password_edit.returnPressed.connect(self.login)
         self.login_button = button("登录", self.login, "primary")
+        self.mfg_login_button = button("返回量产登录", self.open_account)
         credentials.addRow("用户名", self.username_edit)
         credentials.addRow("密码", self.password_edit)
         credentials.addRow("", self.login_button)
+        credentials.addRow("", self.mfg_login_button)
         form.addRow(self.login_fields)
         self.account_label = text("未登录（本地可用）", "platformAccount")
         form.addRow(self.account_label)
@@ -946,13 +977,18 @@ class PlatformMonitorWindow(AppMonitorWindow):
         layout.addStretch()
         flow.add_page(first)
 
-        second, layout = card("关联实际用例、计划与样品", "仅使用平台已有的发布用例与执行上下文，不自动替换原版本。")
+        from .desktop_research_review import research_step
+
+        second, layout = card("")
         row = QHBoxLayout()
         self.setup_button = button("刷新用例与计划", lambda: self.request("setup", {}, self._setup_loaded))
-        row.addWidget(self.setup_button)
+        row.addWidget(text("关联用例与计划", "cardTitle"))
         row.addStretch()
+        row.addWidget(self.setup_button)
         layout.addLayout(row)
         grid = QGridLayout()
+        grid.setVerticalSpacing(13)
+        grid.setHorizontalSpacing(18)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         self.research_catalog = combo("已发布SYS测试用例")
@@ -976,7 +1012,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         details.body_layout.addWidget(self.context_label)
         layout.addWidget(details)
         layout.addStretch()
-        flow.add_page(second)
+        flow.add_page(research_step(self, second))
 
         third, layout = card("核实实际测试，再送审", "以下按真实测试填写，原监控起止仅供参考。不会默认填入时长、次数或通过结论。")
         grid = QGridLayout()
@@ -1050,8 +1086,72 @@ class PlatformMonitorWindow(AppMonitorWindow):
         return page
 
     def _build_mtbf_page(self):
-        page, self.mtbf_page_layout = card("MTBF 运行", "未登录研发平台时只与机器人和本机同步；登录后同步会把运行记录上传平台。")
+        page, self.mtbf_page_layout = card("")
+        heading = QHBoxLayout()
+        heading.addWidget(text("MTBF 运行", "cardTitle"))
+        self.mtbf_hint = text("", "cardHint")
+        self.mtbf_hint.setWordWrap(True)
+        heading.addWidget(self.mtbf_hint, 1)
+        self.mtbf_login_button = button("登录研发同步", self._open_mtbf_login)
+        heading.addWidget(self.mtbf_login_button)
+        self.mtbf_page_layout.addLayout(heading)
         return page
+
+    def _open_mtbf_login(self):
+        if self._platform_closing or self.platform_worker is not None or not self._mtbf_site():
+            return
+        self.open_account(mtbf=True)
+        if self.session.get("authenticated") and self.session.get("system") != "RD":
+            self.account_feedback.setText("请先退出当前账号，再从 MTBF 运行登录研发账号。量产凭据不能用于研发同步。")
+
+    def _select_site_login(self, research):
+        """Only the missing-file station has a temporary research login, never a station edit."""
+        if self.station_config.status != "missing" or self._mtbf_site_login == research:
+            return
+        self._mtbf_site_login = research
+        for field in (self.username_edit, self.password_edit, self.current_password,
+                      self.new_password, self.confirm_password):
+            field.clear()
+        self.station_label.setText("MTBF 运行 · 登录研发可靠性平台 · 内置站点" if research
+                                   else "量产工位（MFG）· 登录量产测试系统")
+        self.username_edit.setPlaceholderText("研发账号" if research else "量产或系统管理员账号")
+
+    def _mtbf_site(self):
+        """Pin pending events to the site known when the segment was recorded."""
+        if self.station_config.status == "missing":
+            return DEFAULT_PLATFORM_URL
+        if not self.station_config.valid or self.workstation_type != "RD":
+            return ""
+        url = self._platform_url if self._mtbf_online() else ""
+        url = (url or self.station_config.platform_url or self.connection_settings.connection("RD")[0]).strip().rstrip("/")
+        try:
+            platform_link(url)
+            return url if not urlsplit(url).path else ""
+        except (ValueError, TypeError):
+            return ""
+
+    def _mtbf_can_upload(self):
+        return bool(self._mtbf_online() and self.session.get("can_submit_research") and not self._platform_closing)
+
+    def _flush_mtbf(self):
+        """The native client has one job slot. Live runs and foreground jobs take priority."""
+        if not self._mtbf_can_upload():
+            self.mtbf_flush_timer.stop()
+            return
+        if self.platform_worker is not None or self._deferred_platform_action or self._pending_factory_path:
+            self.mtbf_flush_timer.start(3000)
+            return
+        self.mtbf_flush_timer.start(60_000)
+        panel = self.mtbf_panel
+        if (self._mtbf_robot() and panel._automatic() and (panel.isVisible() or panel._watching)):
+            # The panel's scheduled mtbf_sync also flushes any disconnected robots.
+            return
+        self._mtbf_request("mtbf_flush", {}, self._mtbf_flushed)
+
+    def _mtbf_flushed(self, value):
+        pending = value.get("auto_pending")
+        if pending:
+            self.statusBar().showMessage(f"MTBF 还有 {pending} 条待同步记录，将自动重试。", 6000)
 
     def _dock_mtbf(self, layout):
         """One panel serves the research tab and the page used without a platform login."""
@@ -1073,9 +1173,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self._update_platform_actions()
 
     def open_mtbf(self):
-        user = self.session.get("user") or {}
-        if (self._valid_session() and self.session.get("system") != "MFG" and user.get("role") != "FACTORY_REVIEWER"
-                and self.platform_worker is None):
+        if self._mtbf_online():
+            if self.platform_worker is not None:
+                self.platform_notice.setText("请在当前任务完成后打开 MTBF 运行。")
+                self._update_platform_actions()
+                return
             self.select_domain("RESEARCH")
             if self.workspace_tabs.currentIndex() == self.mtbf_tab_index:
                 self._mtbf_tab_changed(self.mtbf_tab_index)
@@ -1101,17 +1203,84 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 "station_url": self.station_url, "station_token_file": str(self.station_token_file)}
 
     def _mtbf_online(self):
-        return self._valid_session() and self.session.get("system") != "MFG"
+        return (self.station_config.valid and (self.workstation_type == "RD" or self._mtbf_site_login)
+                and self._valid_session() and self.session.get("system") == "RD"
+                and self.session["user"].get("role") != "FACTORY_REVIEWER")
+
+    def _mark_mtbf(self, payload):
+        """Bounded marker lane. No shared client, platform session, upload, or retries."""
+        from . import mtbf_sync
+
+        context = deepcopy(self._mtbf_robot())
+        if (self._platform_closing or self._marker_worker is not None
+                or not context or context != payload.get("robot")):
+            return False
+        ticket = (self._source_epoch, self._session_identity(self.session), context["robot_id"],
+                  datetime.now().astimezone().isoformat(timespec="seconds"))
+
+        def mark():
+            import logging
+
+            from .logging_setup import new_incident
+            try:
+                return mtbf_sync.station_runs(mtbf_sync.robot_context(context), {"op": "mark"})
+            except Exception:
+                incident = new_incident()
+                logging.getLogger("rp1.platform").exception("mtbf.marker_failed",
+                    extra={"robot_id": context["robot_id"], "incident": incident})
+                return {"diagnostic": incident}
+
+        worker = PlatformJob(mark, ticket)
+        self._marker_worker = worker
+        self.mtbf_panel.marker_pending = True
+        self.mtbf_panel._update_buttons()
+        worker.setObjectName("RP1IncidentMarker")
+        _WORKERS.add(worker)
+        worker.succeeded.connect(self._marker_result)
+        worker.finished.connect(self._marker_finished)
+        worker.finished.connect(lambda: _WORKERS.discard(worker))
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+        return True
+
+    @Slot(object)
+    def _marker_result(self, result):
+        epoch, identity, robot_id, pressed = result["ticket"]
+        if (not self._platform_closing and epoch == self._source_epoch and identity == self._session_identity(self.session)
+                and robot_id == (self._mtbf_robot() or {}).get("robot_id")):
+            self.mtbf_panel.marker_result(robot_id, pressed, result["value"])
+
+    @Slot()
+    def _marker_finished(self):
+        self._marker_worker = None
+        self.mtbf_panel.marker_pending = False
+        self.mtbf_panel._update_buttons()
 
     def _mtbf_request(self, action, payload, callback):
-        # A local operation, so the robot and this desktop stay usable without a platform login;
-        # the service adds the platform only for a valid research session.
+        from .platform_workspace import MTBF_ACTIONS
+
+        if action not in MTBF_ACTIONS:
+            return False
+        if action == "mtbf_mark":
+            return self._mark_mtbf(payload)
+        online = self._mtbf_online()
+        if action in {"mtbf_resend", "mtbf_flush"} and not self._mtbf_can_upload():
+            return False
+        # Freeze the channel, including on a shared workstation. Local requests may never
+        # become uploads because a research session appeared while the job was queued.
         frozen = deepcopy(payload)
+        frozen["local_only"] = not online
+        if frozen.get("automatic") is True:
+            frozen["auto_site"] = self._mtbf_site()
 
         def done(value):
             callback(value)
-            self.platform_notice.setText("")
+            if action != "mtbf_flush":
+                self.platform_notice.setText("")
 
+        if online:
+            # Normal platform jobs also pin session generation and reject stale replies.
+            return self.request(action, frozen, done)
         return self.request(action, frozen, done, local_operation=lambda: self.platform_service.operation(action, frozen))
 
     def _valid_session(self):
@@ -1133,13 +1302,23 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if not isinstance(value, dict):
             return
         old_identity = self._session_identity(self.session)
+        was_authenticated = self.session.get("authenticated")
         self.session = deepcopy(value)
+        if was_authenticated and not value.get("authenticated"):
+            self._select_site_login(False)
+        if not self._mtbf_can_upload():
+            self.mtbf_flush_timer.stop()
+        elif old_identity != self._session_identity(value) or not self.mtbf_flush_timer.isActive():
+            # Leave the post-login update check and visible panel the first job slot.
+            self.mtbf_flush_timer.start(1000)
         user = value.get("user") or {}
         display = self.display_publisher.session
         if display and (not self._valid_session() or not (value.get("can_submit_research") or value.get("can_submit_factory"))
                         or display.owner != str(user.get("id")) or display.generation != value.get("generation")):
             self._stop_display_presence()
         if old_identity != self._session_identity(value):
+            self.ledger_panel.clear_review()
+            self.mtbf_panel.reset_account()
             for dialog in list(self._detail_dialogs):
                 dialog.reject()
             self._archives = []
@@ -1218,12 +1397,14 @@ class PlatformMonitorWindow(AppMonitorWindow):
         editable = idle and not self.session.get("authenticated") and not needs_password
         for widget in (self.username_edit, self.password_edit, self.login_button):
             widget.setEnabled(editable and self.station_config.valid)
+        self.mfg_login_button.setVisible(self._mtbf_site_login and not user)
+        self.mfg_login_button.setEnabled(editable)
         if self.workstation_type == "RD":
             self.platform_url_edit.setEnabled(editable and not self.station_config.platform_url)
             for widget in (self.ca_edit, self.ca_button):
                 widget.setEnabled(editable and not self.station_config.ca_file)
         self.login_fields.setVisible(not user)
-        self.account_heading.setText("平台账号" if user else "登录平台")
+        self.account_heading.setText("平台账号" if user else ("登录研发同步" if self._mtbf_site_login else "登录平台"))
         self.account_button.setText((user.get("name") or user.get("display_name") or user.get("username") or "我的账号") if user else "登录平台")
         self.account_label.setVisible(bool(user))
         self.logout_button.setVisible(bool(user))
@@ -1242,7 +1423,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
         in_domain = self.platform_stack.currentWidget() is self.workspace
         self.research_nav.setChecked(self.domain == "RESEARCH" and valid and in_domain)
         self.factory_nav.setChecked(self.domain == "FACTORY" and valid and in_domain)
-        self.local_nav.setChecked(self.platform_stack.currentWidget() is self.local_workbench)
+        local_active = self.platform_stack.currentWidget() is self.local_workbench
+        self.local_nav.setChecked(local_active)
+        self.nav.setExclusive(False)
+        for item in self.nav.buttons():
+            item.setChecked(local_active and self.nav.id(item) == self.pages.currentIndex())
+        self.nav.setExclusive(True)
         self.platform_mode.blockSignals(True)
         self.platform_mode.setCurrentIndex(self.platform_mode.findData(self.domain if in_domain else "LOCAL"))
         self.platform_mode.blockSignals(False)
@@ -1258,8 +1444,22 @@ class PlatformMonitorWindow(AppMonitorWindow):
                                         and bool(self.session.get("can_submit_factory")))
         self.workspace_tabs.setTabVisible(self.ledger_tab_index, self.domain == "FACTORY")
         self.mtbf_panel.set_available(idle)
+        site = self._mtbf_site()
+        self.mtbf_login_button.setVisible(bool(site) and not self._mtbf_online())
+        self.mtbf_login_button.setEnabled(idle)
+        if self._mtbf_online():
+            hint = "研发账号已登录，联网后自动同步运行记录。" if self._mtbf_can_upload() else "研发只读账号，运行记录保留在本机。"
+        elif not site:
+            hint = "本地模式 · 连接实机后自动识别 SN，仅同步机器人与本机。"
+        elif self.session.get("system") == "MFG" and self.session.get("authenticated"):
+            hint = "本地记录已保留。请先退出量产账号，再登录研发账号同步。"
+        else:
+            hint = "接入实机自动识别 SN 和计划样品。离线可记录，登录研发账号后联网自动补传。"
+        self.mtbf_hint.setText(hint)
         self.workspace_tabs.setTabVisible(self.mtbf_tab_index, self.domain == "RESEARCH")
-        self.mtbf_nav.setVisible(self.workstation_type == "RD")
+        self.mtbf_nav.setVisible(True)
+        self.mtbf_nav.setToolTip("研发平台 · 同步当前机器人和样品" if self._mtbf_online()
+                                 else "本地模式 · 机器人与本机同步，无需平台登录")
         self.mtbf_nav.setEnabled(not self._platform_closing)
         self.mtbf_nav.setChecked(self.platform_stack.currentWidget() is self.mtbf_page or (
             in_domain and self.domain == "RESEARCH" and self.workspace_tabs.currentIndex() == self.mtbf_tab_index))
@@ -1334,7 +1534,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         worker.finished.connect(self._platform_finished)
         worker.finished.connect(lambda: _WORKERS.discard(worker))
         worker.finished.connect(worker.deleteLater)
-        self.platform_notice.setText("正在准备本地连接；无需平台登录，不会自动开始测试。" if action == "local_bootstrap" else "正在处理平台任务；本地采集、记录和控制独立运行。")
+        if action != "mtbf_flush":
+            self.platform_notice.setText("正在准备本地连接；无需平台登录，不会自动开始测试。" if action == "local_bootstrap" else "正在处理平台任务；本地采集、记录和控制独立运行。")
         self._update_platform_actions()
         worker.start()
         return True
@@ -1464,13 +1665,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
         return f"{minutes // 60:02}:{minutes % 60:02}"
 
     def login(self):
-        if self.platform_worker is not None:
+        if self.platform_worker is not None or self.session.get("authenticated"):
             return
         if not self.station_config.valid:
             self.password_edit.clear()
             self.platform_notice.setText(self.station_config.describe())
             return
-        system = self.workstation_type
+        system = "RD" if self._mtbf_site_login else self.workstation_type
         username, password = self.username_edit.text().strip(), self.password_edit.text()
         self.password_edit.clear()
         if not username or not password:
@@ -1487,6 +1688,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 if isinstance(candidate, str) and SOURCE_PATTERN.fullmatch(candidate):
                     source = candidate
                     break
+        elif self._mtbf_site_login:
+            url, ca = DEFAULT_PLATFORM_URL, str(SITE_PLATFORM_CA)
         else:
             url = (self.station_config.platform_url or os.environ.get("RP1_PLATFORM_URL")
                    or self.platform_url_edit.text()).strip().rstrip("/")
@@ -1525,6 +1728,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_notice.setText("")
         if self.session.get("system") == "MFG" or user.get("role") == "FACTORY_REVIEWER":
             self.domain = "FACTORY"
+        elif self.session.get("system") == "RD":
+            self.domain = "RESEARCH"
         self.account_dialog.hide()
         self._deferred_platform_action = self.update_dialog.check
         if not self._first_login_emitted:
@@ -1606,8 +1811,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self._set_session({"authenticated": False, "user": None})
             self.platform_notice.setText("平台会话已到期，请重新登录。已开始的本地采集、记录和控制不受影响。")
 
-    def open_account(self):
+    def open_account(self, *, mtbf=False):
         if not self.session.get("authenticated"):
+            if self.platform_worker is None:
+                self._select_site_login(mtbf)
             self.account_feedback.clear()
         self.account_dialog.show()
         self.account_dialog.raise_()
@@ -1688,6 +1895,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
     def _source_changed(self, *_args):
         self._source_epoch += 1
+        self.ledger_panel.clear_review()
         self._reset_factory_confirmation()
 
     def _reset_factory_confirmation(self, *_args):
@@ -2372,7 +2580,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if self.defer_motor_maintenance_close(event):
             return
         self._platform_closing = True
+        self.mtbf_flush_timer.stop()
         self._stop_display_presence()
+        if self._marker_worker is not None and self._marker_worker.isRunning():
+            self.platform_notice.setText("正在等待机器人取证回执。不会中断运行段或控制机器人。")
+            QTimer.singleShot(100, self.close)
+            event.ignore()
+            return
         if self.platform_worker is not None and self.platform_worker.isRunning():
             self.platform_service.cancel_current()
             self.platform_worker.requestInterruption()
@@ -2390,6 +2604,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
     def finish_platform_workers(self):
         """Safety net after the Qt event loop, including direct QApplication.quit()."""
         self._platform_closing = True
+        self.mtbf_flush_timer.stop()
         self._stop_display_presence()
         self.platform_service.cancel_current()
         for worker in list(_WORKERS):

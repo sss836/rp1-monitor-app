@@ -112,6 +112,29 @@ class RelayRuntime:
         self.configuration_synced_at = None
         self.board_journal = BoardJournal(settings.state_dir / "board-diagnostics.sqlite")
         self.board_error = ""
+        self.worker_success = {}
+        self.storage_failures = {}
+
+    def _storage_error(self, stage, error):
+        """Keep the receiver and unacknowledged windows alive. Never repair or erase here."""
+        if not hasattr(self, "storage_failures"):
+            self.storage_failures = {}
+        code = (getattr(error, "sqlite_errorcode", 0) or 0) & 255
+        if code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            reason, delay = "本机缓存忙，等待重试", 0.5
+        elif code in {sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB}:
+            reason, delay = "本机缓存异常，请保留原件并联系管理员，已暂停传输", 60
+        else:
+            reason, delay = "本机缓存不可读写，请检查磁盘空间及权限，等待重试", 5
+        previous = self.storage_failures.get(stage)
+        incident = previous[0] if previous and previous[1] == code else new_incident()
+        self.storage_failures[stage] = (incident, code)
+        self._log_failure(stage, error)
+        return f"{reason}，未确认数据仍保留（诊断编号 {incident}）", delay
+
+    def _worker_ok(self, stage):
+        self.worker_success[stage] = datetime.now(timezone.utc).isoformat()
+        self.storage_failures.pop(stage, None)
 
     def _log_failure(self, stage, error):
         count = self._error_throttle.allow(stage, type(error))
@@ -119,7 +142,8 @@ class RelayRuntime:
             logging.getLogger("rp1.relay").warning(
                 f"relay.{stage}_failed", exc_info=True,
                 extra={"robot_id": self.settings.robot_id, "code": "E-RELAY-" + stage.upper(),
-                       "incident": new_incident(), "suppressed": count},
+                       "incident": getattr(self, "storage_failures", {}).get(stage, (None,))[0] or new_incident(),
+                       "suppressed": count},
             )
 
     def start(self):
@@ -244,6 +268,12 @@ class RelayRuntime:
                     self.receive_once(client, transfer=transfer)
                     if transfer:
                         self.receiver_error = ""
+                        self._worker_ok("receive")
+                    self.stop_event.wait(0.1)
+                except sqlite3.Error as exc:
+                    self.receiver_error, delay = self._storage_error("receive", exc)
+                    # Preview polling can continue while transmission is paused.
+                    next_transfer = time.monotonic() + delay
                     self.stop_event.wait(0.1)
                 except (httpx.HTTPError, ValueError, OSError) as exc:
                     self._log_failure("receive", exc)
@@ -368,8 +398,14 @@ class RelayRuntime:
             while not self.stop_event.is_set():
                 try:
                     self.upload_once(client)
+                    if "upload" in self.storage_failures:
+                        self.last_error = ""
+                    self._worker_ok("upload")
                     failures = 0
                     self.stop_event.wait(0.2)
+                except sqlite3.Error as exc:
+                    self.last_error, delay = self._storage_error("upload", exc)
+                    self.stop_event.wait(delay)
                 except (httpx.HTTPError, ValueError, OSError) as exc:
                     self._log_failure("upload", exc)
                     failures += 1
@@ -421,6 +457,9 @@ class RelayRuntime:
                     )
                     response.raise_for_status()
                     self.status_error = ""
+                    self._worker_ok("status")
+                except sqlite3.Error as exc:
+                    self.status_error, _ = self._storage_error("status", exc)
                 except (httpx.HTTPError, ValueError, OSError) as exc:
                     self._log_failure("status", exc)
                     self.status_error = "上位机运行状态上报失败，中央缓存和磁盘告警可能未知"
@@ -581,8 +620,16 @@ class RelayRuntime:
         frame.health["processes"] = build_process_view(
             frame.processes, frame.values, frame.ages_ms, available=connected
         )
+        try:
+            spool = self.spool.status()
+            self.storage_failures.pop("preview", None)
+        except sqlite3.Error as error:
+            message, _ = self._storage_error("preview", error)
+            spool = {"storage_error": message}
         frame.upload = {
-            **self.spool.status(),
+            **spool,
+            "worker_alive": {t.name: t.is_alive() for t in self.threads},
+            "worker_last_ok": self.worker_success.copy(),
             "stage": "upper_computer",
             "collector_connected": connected,
             "robot_pending_windows": frame.upload.get("pending_windows", 0),

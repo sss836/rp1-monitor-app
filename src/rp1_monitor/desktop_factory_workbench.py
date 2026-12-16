@@ -1,12 +1,14 @@
 """Factory case navigation, reusing the panel's existing tools and records."""
 
 from PySide6.QtCore import QSignalBlocker, QSize, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -85,6 +87,26 @@ _HELP = {
 }
 
 
+class _CaseStack(QStackedWidget):
+    """A long inactive test must not stretch every other project."""
+    def minimumSizeHint(self):
+        page = self.currentWidget()
+        if page is None:
+            return QSize(0, 0)
+        size = page.minimumSizeHint()
+        size.setHeight(max(size.height(), page.heightForWidth(max(1, self.width()))))
+        return size
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.updateGeometry()
+
+    def sizeHint(self):
+        page = self.currentWidget()
+        return page.sizeHint() if page else QSize(0, 0)
+
+
 class FactoryWorkbench(QWidget):
     """One case per page; report status comes only from already loaded rows."""
 
@@ -106,6 +128,7 @@ class FactoryWorkbench(QWidget):
         self.motor_confirmation_buttons = {}
         self.motor_confirmation_labels = {}
         self.motion_slots = {}
+        self.motion_actions = {}
         self.catalog = {row["code"]: row for row in test_catalog(host.model.currentData())}
         host.tool_buttons = {}
         host.motion_export_buttons = []
@@ -127,12 +150,15 @@ class FactoryWorkbench(QWidget):
         host.start_button.setObjectName("workbenchPrimary")
         host.read_button.setObjectName("workbenchPrimary")
         host.motion_notice.setTextFormat(Qt.TextFormat.PlainText)
-        host.remote_table.setMinimumHeight(96)
-        host.remote_table.setMaximumHeight(132)
+        host.remote_table.setMinimumHeight(84)
+        host.remote_table.setMaximumHeight(155)
         host.remote_table.verticalHeader().hide()
         remote_header = host.remote_table.horizontalHeader()
         remote_header.setStretchLastSection(False)
         remote_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        remote_header.setMinimumSectionSize(105)
+        remote_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        remote_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -142,8 +168,14 @@ class FactoryWorkbench(QWidget):
         navigation = QFrame()
         navigation.setObjectName("workbenchPane")
         nav_layout = QVBoxLayout(navigation)
-        nav_layout.setContentsMargins(10, 10, 10, 8)
-        nav_layout.addWidget(_label("测试清单", "workbenchSection"))
+        nav_layout.setContentsMargins(12, 14, 12, 10)
+        nav_layout.setSpacing(9)
+        nav_head = QHBoxLayout()
+        nav_head.addWidget(_label("测试清单", "workbenchSection"), 1)
+        self.pass_count = _label("", "workbenchCount")
+        self.pass_count.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        nav_head.addWidget(self.pass_count)
+        nav_layout.addLayout(nav_head)
         self.tree = QTreeWidget()
         self.tree.setObjectName("workbenchTree")
         self.tree.setHeaderHidden(True)
@@ -155,9 +187,30 @@ class FactoryWorkbench(QWidget):
         self.tree.header().setStretchLastSection(False)
         self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.tree.setMinimumWidth(265)
-        nav_layout.addWidget(self.tree)
-        self.pages = QStackedWidget()
+        self.tree.setMinimumWidth(250)
+        self.tree.setMinimumHeight(260)
+        self.tree.setVerticalScrollMode(QTreeWidget.ScrollMode.ScrollPerPixel)
+        self.tree.setAccessibleName("整机测试清单")
+        self.case_filter = QComboBox()
+        self.case_filter.setObjectName("factoryCaseFilter")
+        self.case_filter.addItem("全部分类", "")
+        for key, caption in CATEGORY_NAMES.items():
+            self.case_filter.addItem(caption, key)
+        self.case_filter.setAccessibleName("测试项目分类")
+        self.case_filter.currentIndexChanged.connect(self._filter_cases)
+        self.case_progress = QProgressBar()
+        self.case_progress.setTextVisible(False)
+        self.case_progress.setFixedHeight(7)
+        self.case_summary = _label("请选择样品", "workbenchMuted")
+        self.case_summary.setWordWrap(True)
+        self.case_summary.setToolTip("以本次打开的 SN 和当前机型为准。仅统计主项，模拟证据单独列出。")
+        nav_layout.addWidget(self.case_progress)
+        nav_layout.addWidget(self.case_filter)
+        nav_layout.addWidget(self.tree, 1)
+        nav_layout.addWidget(self.case_summary)
+        self.pages = _CaseStack()
+        self.pages.currentChanged.connect(self.pages.updateGeometry)
+        self.splitter.setHandleWidth(14)
         self.pages.setObjectName("workbenchPages")
         self.pages.setMinimumWidth(0)
         self.splitter.addWidget(navigation)
@@ -166,25 +219,15 @@ class FactoryWorkbench(QWidget):
         self.splitter.setStretchFactor(1, 1)
         self.splitter.setSizes([305, 1000])
 
-        for category, title in CATEGORY_NAMES.items():
-            section = QTreeWidgetItem([title, ""])
-            section.setFlags(Qt.ItemFlag.ItemIsEnabled)
-            font = QFont()
-            font.setBold(True)
-            section.setFont(0, font)
-            section.setSizeHint(0, QSize(0, 30))
-            self.tree.addTopLevelItem(section)
-            for row in self.catalog.values():
-                if row["category"] != category:
-                    continue
-                code = row["code"]
-                item = QTreeWidgetItem([f"{code}  {_SHORT_NAMES.get(code, row['name'])}", "未测"])
-                item.setData(0, Qt.ItemDataRole.UserRole, code)
-                item.setSizeHint(0, QSize(0, 32))
-                section.addChild(item)
-                self.case_items[code] = item
-                self._build_page(row)
-            section.setExpanded(True)
+        # Stable numeric order; grouping is available without sacrificing space for headers.
+        for code, row in sorted(self.catalog.items()):
+            item = QTreeWidgetItem([f"{code}  {_SHORT_NAMES.get(code, row['name'])}", "未测"])
+            item.setData(0, Qt.ItemDataRole.UserRole, code)
+            item.setSizeHint(0, QSize(0, 31))
+            item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            self.tree.addTopLevelItem(item)
+            self.case_items[code] = item
+            self._build_page(row)
         self.tree.currentItemChanged.connect(self._tree_changed)
         host.notice.text_changed.connect(self._notice_changed)
         self.setStyleSheet(_STYLE)
@@ -213,26 +256,25 @@ class FactoryWorkbench(QWidget):
         page = QFrame()
         page.setObjectName("workbenchPane")
         body = QVBoxLayout(page)
-        body.setContentsMargins(24, 22, 24, 24)
-        body.setSpacing(14)
+        body.setContentsMargins(18, 14, 18, 14)
+        body.setSpacing(10)
         top = QHBoxLayout()
-        top.addWidget(_label(f"{code} / {CATEGORY_NAMES[row['category']]}", "workbenchEyebrow"), 1)
+        top.setSpacing(12)
+        title = _label(row["name"], "workbenchTitle")
+        title.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
+        top.addWidget(title)
+        top.addWidget(_label(f"{code}   /   {CATEGORY_NAMES[row['category']]}", "workbenchEyebrow"), 1)
         badge = _label("未测", "workbenchBadge")
         badge.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Preferred)
         top.addWidget(badge)
         self.status_labels[code] = badge
-        body.addLayout(top)
-        title = _label(row["name"], "workbenchTitle")
         if row["category"] == "MOTION":
-            title_row = QHBoxLayout()
-            title_row.addWidget(title, 1)
-            export_button = self._button(title_row, "导出报告 CSV", lambda: host.result_summary.export())
+            export_button = self._button(top, "导出报告 CSV", lambda: host.result_summary.export())
             export_button.setEnabled(False)
             host.motion_export_buttons.append(export_button)
-            body.addLayout(title_row)
-        else:
-            body.addWidget(title)
-        body.addWidget(_label(_DESCRIPTIONS[code], "workbenchMuted"))
+        body.addLayout(top)
+        if row["category"] != "MOTION":
+            body.addWidget(_label(_DESCRIPTIONS[code], "workbenchMuted"))
         actions = QHBoxLayout()
         actions.setSpacing(10)
         if code == "SYS-006":
@@ -282,10 +324,9 @@ class FactoryWorkbench(QWidget):
         if row["category"] != "MOTION":
             actions.addStretch()
             body.addLayout(actions)
-            body.addWidget(_label("01 前往测试工具  →  02 在工具内执行  →  03 返回当前SN查看结果"
-                if code in ("SYS-001", "SYS-003", "SYS-004", "SYS-005", "SYS-006")
-                else "核对手部身份和反馈 → 运行一轮动作 → 自动停止并核对失能 → 保存判定结果" if code == "SYS-013"
-            else "01 现场执行测试  →  02 记录实际结果  →  03 查看与导出报告", "workbenchHint"))
+            if code == "SYS-013":
+                body.addWidget(_label("核对手部身份和反馈 → 运行一轮动作 → 自动停止并核对失能 → 保存判定结果",
+                                      "workbenchHint"))
         if row["category"] == "MOTION":
             if code == "SYS-011":
                 self.stunt_notice = _label("", "workbenchMuted")
@@ -297,7 +338,7 @@ class FactoryWorkbench(QWidget):
             self.motion_slots[code] = slot_layout
         else:
             body.addWidget(_label("自动判定结果" if code == "SYS-013" else "测试返回后的确认", "workbenchSection"))
-            evidence = _label("尚未记录结果。", "workbenchMuted")
+            evidence = _label("尚未记录结果。", "workbenchEvidence")
             body.addWidget(evidence)
             self.evidence_labels[code] = evidence
             if code in ("SYS-003", "SYS-004"):
@@ -344,6 +385,8 @@ class FactoryWorkbench(QWidget):
         body.addWidget(feedback)
         self.feedback_labels[code] = feedback
         results = QHBoxLayout()
+        if row["category"] == "MOTION":
+            self.motion_actions[code] = results
         self._button(results, "查看结果 / 逐项复核", lambda _checked=False, value=code: host.show_case_result(value))
         if code == "SYS-001":
             host.tool_buttons["hardware_notes"] = self._button(results, "查看灯板 / 电机参数说明",
@@ -355,6 +398,16 @@ class FactoryWorkbench(QWidget):
         body.addStretch(1)
         self.case_pages[code] = page
         self.pages.addWidget(page)
+
+    def _filter_cases(self):
+        category = self.case_filter.currentData()
+        if category and self.catalog[self.current_code]["category"] != category:
+            if not self.select_category(category):
+                self.case_filter.setCurrentIndex(0)
+                return
+        for code, item in self.case_items.items():
+            item.setHidden(bool(category and self.catalog[code]["category"] != category))
+        self.tree.scrollToItem(self.case_items[self.current_code])
 
     def _tree_changed(self, current, _previous):
         if current is not None:
@@ -368,6 +421,8 @@ class FactoryWorkbench(QWidget):
             return False
         host, row = self.host, self.catalog[code]
         self.current_code = code
+        if self.case_filter.currentData() and self.case_filter.currentData() != row["category"]:
+            self.case_filter.setCurrentIndex(0)
         host.selected_stage = row["item"]
         if self.tree.currentItem() is not self.case_items[code]:
             with QSignalBlocker(self.tree):
@@ -378,12 +433,16 @@ class FactoryWorkbench(QWidget):
             with QSignalBlocker(host.test_type):
                 host.test_type.setCurrentIndex(host.test_type.findData(desired))
             self.motion_slots[code].addWidget(host.motion_record_box)
+            self.motion_actions[code].insertWidget(0, host.motion_result_button)
+            host.motion_result_button.show()
             host.motion_type_options.setVisible(code == "SYS-010")
             host.motion_record_heading.setText(f"本轮{row['name']}记录")
             host.motion_result_button.setText(f"保存{row['name']}测试结果")
             host.motion_record_box.show()
         self._notice_changed(host.notice.text())
         self.update_model_controls()
+        self.pages.updateGeometry()
+        self.updateGeometry()
         return True
 
     def select_stage(self, number):
@@ -407,6 +466,7 @@ class FactoryWorkbench(QWidget):
     def set_busy(self, busy):
         self._busy = bool(busy)
         self.tree.setEnabled(not self._busy)
+        self.case_filter.setEnabled(not self._busy)
 
     def update_model_controls(self):
         host = self.host
@@ -451,6 +511,7 @@ class FactoryWorkbench(QWidget):
         by_code = {row.get("case_code"): row for row in self._rows
                    if row.get("level") != "子项" and self._rows_sn == self.host.sn}
         colors = {"通过": "#20815b", "不通过": "#b33b46", "待复核": "#986923", "中断": "#986923"}
+        counts = dict(passed=0, failed=0, review=0, missing=0, simulated=0)
         for code, item in self.case_items.items():
             row = by_code.get(code, {}) if self.host.sn else {}
             verdict = str(row.get("verdict") or "未测试")
@@ -462,6 +523,9 @@ class FactoryWorkbench(QWidget):
                 elif self.host.model.currentData() != 28:
                     verdict = "不适用"
             simulated = "simulated" in str(row.get("source_kind", "")).lower()
+            if self.host.sn and verdict not in ("不适用", "待选样品"):
+                bucket = {"通过":"passed", "不通过":"failed", "未测试":"missing"}.get(verdict, "review")
+                counts["simulated" if simulated else bucket] += 1
             text = "未测" if verdict == "未测试" else verdict
             if row.get("robot_summary"):
                 text += " · 机器人"
@@ -470,9 +534,10 @@ class FactoryWorkbench(QWidget):
             color = colors.get(verdict, "#7b899e")
             item.setText(1, text)
             item.setForeground(1, QColor(color))
+            item.setToolTip(1, text)
             actual = current_measurement(row) if row else ""
             item.setToolTip(0, f"{self.catalog[code]['name']}\n{actual or '尚未保存结果'}")
-            self.status_labels[code].setText(text)
+            self.status_labels[code].setText("结论 · " + text)
             self.status_labels[code].setStyleSheet(f"color:{color};background:#f5f8fc;border:1px solid #dce4ef;border-radius:5px;padding:6px 10px;")
             if code in self.motor_confirmation_labels:
                 confirmed = row.get("edited") and verdict in ("通过", "不通过")
@@ -493,36 +558,52 @@ class FactoryWorkbench(QWidget):
                 if len(summary) > 260:
                     summary = summary[:260].rstrip() + "… 完整结果在报告中查看。"
                 self.evidence_labels[code].setText(summary)
+        total = sum(counts.values())
+        message = (f"通过 {counts['passed']}/{total}   ·   未测 {counts['missing']}   ·   不通过 {counts['failed']}\n"
+                   f"待核对 {counts['review']}   ·   模拟 {counts['simulated']}") if self.host.sn else "打开样品后显示本机测试进度"
+        self.pass_count.setText(f"已通过 {counts['passed']} / {total}" if self.host.sn else "待选样品")
+        self.case_summary.setText(message)
+        self.case_progress.setRange(0, max(1, total))
+        self.case_progress.setValue(counts["passed"])
+        self.case_progress.setAccessibleName(message)
         self._update_confirmation_controls()
 
 
 _STYLE = """
 QWidget#factoryWorkbench { background:transparent; }
-QWidget#factoryWorkbench QFrame#workbenchPane { background:white;border:1px solid #d7e1ef;border-radius:8px; }
+QWidget#factoryWorkbench QFrame#workbenchPane { background:white;border:1px solid #dfe6f0;border-radius:11px; }
 QWidget#factoryWorkbench QTreeWidget#workbenchTree { background:white;border:none;outline:0;font-size:13px; }
-QTreeWidget#workbenchTree::item { border-bottom:1px solid #edf1f7;padding:5px 4px; }
-QTreeWidget#workbenchTree::item:selected { background:#e6edff;color:#2852c8;border-radius:4px; }
-QWidget#factoryWorkbench QLabel#workbenchTitle { color:#172c49;font-size:24px;font-weight:700; }
-QWidget#factoryWorkbench QLabel#workbenchSection { color:#314967;font-weight:600; }
-QWidget#factoryWorkbench QLabel#workbenchEyebrow { color:#4168d6;font-weight:600;font-size:13px; }
-QWidget#factoryWorkbench QLabel#workbenchMuted { color:#687e9b; }
-QWidget#factoryWorkbench QLabel#workbenchHint { color:#4d6d98;background:#edf3ff;border:1px solid #dbe6fa;border-radius:6px;padding:12px; }
-QWidget#factoryWorkbench QLabel#workbenchFeedback { color:#3c608b;background:#f3f7fd;border:1px solid #dbe5f4;border-radius:5px;padding:9px; }
-QWidget#factoryWorkbench QLabel#workbenchHelp { color:#617791;padding:5px 12px; }
-QWidget#factoryWorkbench QPushButton#workbenchQuiet { background:white;color:#3f5e87;border:1px solid #cbd8ec;border-radius:5px;padding:7px 14px;font-weight:500; }
-QWidget#factoryWorkbench QPushButton#workbenchQuiet:hover { background:#f0f5fd; }
-QWidget#factoryWorkbench QPushButton#workbenchPrimary { background:#3559e6;color:white;border:1px solid #3559e6;border-radius:5px;padding:7px 16px;font-weight:600; }
-QWidget#factoryWorkbench QPushButton#workbenchPrimary:hover { background:#294bce; }
-QWidget#factoryWorkbench QPushButton:disabled { background:#edf1f7;color:#97a4b6;border-color:#d7e0ed; }
-QWidget#factoryWorkbench QPushButton#workbenchPrimary:disabled, QWidget#factoryWorkbench QPushButton#workbenchQuiet:disabled { background:#edf1f7;color:#62758d;border-color:#d7e0ed; }
-QWidget#factoryWorkbench QPushButton#workbenchDisclosure { background:#f7f9fd;color:#5b7392;border:1px solid #dce5f1;border-radius:5px;text-align:left;padding:10px 13px;font-weight:500; }
-QWidget#factoryWorkbench QGroupBox#workbenchRecord { border:none;background:transparent;margin:0;padding:0; }
-QWidget#factoryWorkbench QWidget#factoryMotionIdentity { background:#f5f8fd;border:1px solid #d7e1ef;border-radius:6px; }
-QWidget#factoryWorkbench QWidget#factoryMotionCard { background:white;border:1px solid #d7e1ef;border-radius:8px; }
-QWidget#factoryWorkbench QLabel#factoryMotionCaption { color:#526b8b;font-size:12px; }
-QWidget#factoryWorkbench QLabel#factoryMotionIdentityValue, QWidget#factoryWorkbench QLabel#factoryMotionConnection { color:#314967;font-weight:600; }
-QWidget#factoryWorkbench QLabel#factoryMotionHeading { color:#172c49;font-size:16px;font-weight:700; }
-QWidget#factoryWorkbench QLabel#factoryMotionValue { color:#172c49;font-size:20px;font-weight:700; }
-QWidget#factoryWorkbench QLabel#factoryMotionState { color:#315782;background:#edf3ff;border-radius:5px;padding:4px 8px;font-weight:600; }
-QWidget#factoryWorkbench QSplitter::handle { background:transparent;width:6px; }
+QTreeWidget#workbenchTree::item { border-bottom:1px solid #edf1f7;padding:4px 6px; }
+QTreeWidget#workbenchTree::item:hover { background:#f3f6fc; }
+QTreeWidget#workbenchTree::item:selected { background:#e8efff;color:#244fca;border-radius:5px; }
+QWidget#factoryWorkbench QProgressBar {background:#eaf0fa;border:0;border-radius:3px;}
+QWidget#factoryWorkbench QProgressBar::chunk {background:#315ee6;border-radius:3px;}
+QWidget#factoryWorkbench QLabel#workbenchTitle {color:#132039;font-size:20px;font-weight:700;}
+QWidget#factoryWorkbench QLabel#workbenchSection { color:#20304b;font-size:16px;font-weight:600; }
+QWidget#factoryWorkbench QLabel#workbenchCount {color:#315ee6;font-size:14px;font-weight:600;}
+QWidget#factoryWorkbench QLabel#workbenchEyebrow, QWidget#factoryWorkbench QLabel#workbenchMuted { color:#576d8a;font-size:13px; }
+QWidget#factoryWorkbench QLabel#workbenchHint {color:#925019; background:#fff5e3; padding:11px; border-radius:7px;}
+QWidget#factoryWorkbench QLabel#workbenchEvidence { color:#263d60;background:#f4f7fc;border-radius:8px;padding:13px;font-size:14px;}
+QWidget#factoryWorkbench QLabel#workbenchFeedback {color:#3c608b;border-left:3px solid #a8c1f4;padding:6px 9px;}
+QWidget#factoryWorkbench QLabel#workbenchHelp {color:#53627b;padding:6px 12px;}
+QWidget#factoryWorkbench QPushButton#workbenchQuiet {background:white;color:#344967;border:1px solid #d2dcea;border-radius:7px;padding:6px 13px;font-weight:500;}
+QWidget#factoryWorkbench QPushButton#workbenchQuiet:hover, QWidget#factoryWorkbench QPushButton#workbenchQuiet:checked {background:#edf3ff;color:#2554d8;}
+QWidget#factoryWorkbench QPushButton#workbenchPrimary {background:#315ee6;color:white;border:1px solid #2b53d0;border-radius:7px;padding:6px 15px;font-weight:600;}
+QWidget#factoryWorkbench QPushButton#workbenchPrimary:hover {background:#244acc;}
+QWidget#factoryWorkbench QPushButton#workbenchPrimary:disabled, QWidget#factoryWorkbench QPushButton#workbenchQuiet:disabled { background:#f3f6fa;color:#7a8ca5;border-color:#dce4ef; }
+QWidget#factoryWorkbench QPushButton#workbenchDisclosure {background:#fafbfd;color:#435a7b;border:1px solid #e4eaf3;border-radius:6px;text-align:left;padding:6px 12px;font-weight:500;}
+QWidget#factoryWorkbench QGroupBox#workbenchRecord {border:none;background:transparent;margin:0;padding:0;}
+QWidget#factoryWorkbench QWidget#factoryMotionIdentity {background:transparent;border:0;}
+QWidget#factoryWorkbench QWidget#factoryMotionCard { background:white;border:0; }
+QWidget#factoryWorkbench QWidget#factoryMotionMetrics {background:#f2f6fc;border-radius:9px;}
+QWidget#factoryWorkbench QLabel#factoryMotionCaption {color:#52627f;font-size:13px;}
+QWidget#factoryWorkbench QLabel#factoryMotionIdentityValue, QWidget#factoryWorkbench QLabel#factoryMotionConnection {color:#344967;font-weight:600;}
+QWidget#factoryWorkbench QLabel#factoryMotionHeading { color:#152946;font-size:16px;font-weight:600; }
+QWidget#factoryWorkbench QLabel#factoryMotionValue {color:#172c49;font-size:23px;font-weight:650;}
+QWidget#factoryWorkbench QLabel#factoryMotionId {color:#172c49;font-size:18px;font-weight:600;}
+QWidget#factoryWorkbench QLabel#factoryMotionState { color:#385171;background:#edf1f7;border-radius:6px;padding:5px 9px;font-weight:600; }
+QWidget#factoryWorkbench QLabel#factoryMotionState[state="live"] {color:#05735d;background:#e4f7f1;}
+QWidget#factoryWorkbench QLabel#factoryMotionState[state="warn"] {color:#9e5405;background:#fff3de;}
+QWidget#factoryWorkbench QLabel#factoryMotionNotice {color:#53657f;font-size:13px;padding:2px 0;}
+QWidget#factoryWorkbench QSplitter::handle {background:transparent;width:14px;}
 """

@@ -1,6 +1,6 @@
 """In-memory stand-in for the manufacturing robot-ledger API; applies the shared ledger rules."""
 
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
@@ -24,6 +24,7 @@ class LedgerPlatform:
 
     def call(self, method, path, *, payload=None, key=None):
         self.calls.append((method, path))
+        query = parse_qs(path.partition("?")[2])
         path = path.partition("?")[0]
         assert path.startswith(ledger_sync.BASE)
         sn, *rest = [unquote(part) for part in path[len(ledger_sync.BASE):].split("/")]
@@ -31,17 +32,26 @@ class LedgerPlatform:
             return {"items": [dict(self.identity, sn=self.sn)] if self.identity else []}
         cycle_id = core.cycle_id_for(sn, self.cycle["n"])
         if method == "GET":
+            if query.get("summary_ids"):
+                return {"cycle_id": cycle_id, "events": [e for e in self.cycle_events(cycle_id)
+                                                            if e["event_id"] in query["summary_ids"]]}
             return {"cycle": dict(self.cycle, cycle_id=cycle_id), "identity": self.identity,
+                    "sn": sn, "event_count": len(self.cycle_events(cycle_id)),
+                    "basis_digest": core.basis_digest(self.cycle_events(cycle_id), cycle_id),
                     "events": [dict(e, summary=None) for e in self.cycle_events(cycle_id)],
                     "submissions": self.submissions}
         if rest == ["events"]:
             if self.cycle["state"] == "CLOSED":
                 raise NativePlatformError("ledger_cycle_closed", 409)
+            before = len(self.events)
             for event in core.merge(payload["events"]).values():
                 assert event["cycle_id"] == cycle_id
                 self.events.setdefault(event["event_id"], event)
             self.cycle["state"] = "OPEN" if self.cycle["state"] == "NEW" else self.cycle["state"]
-            return {"basis_digest": core.basis_digest(self.cycle_events(cycle_id), cycle_id)}
+            accepted = len(self.events) - before
+            return {"basis_digest": core.basis_digest(self.cycle_events(cycle_id), cycle_id),
+                    "accepted": accepted, "duplicates": len(payload["events"]) - accepted,
+                    "cycle_id": cycle_id, "event_count": len(self.cycle_events(cycle_id))}
         if rest == ["identity"]:
             if (self.identity or {}).get("archive_id") != payload["expected_archive_id"]:
                 raise NativePlatformError("ledger_identity_stale", 409)
@@ -59,6 +69,7 @@ class LedgerPlatform:
         receipt = {"cycle_id": cycle_id, "revision": len(self.submissions) + 1, "overall": overall,
                    "report_id": f"report-{len(self.submissions) + 1}", "report_rows": lines,
                    "submitted_at": "2026-12-10T10:00:00+08:00"}
+        receipt["basis_digest"] = payload["basis_digest"]
         self.submissions.append(receipt)
         self.cycle["state"] = "SUBMITTED"
         return receipt

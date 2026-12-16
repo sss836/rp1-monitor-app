@@ -20,17 +20,17 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QGridLayout,
-    QHeaderView,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
     QScrollArea,
-    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -566,6 +566,16 @@ class RecordingsPanel(QWidget):
             self.service_status.setText(data["history_database"]+f" · 待确认入库 {data['pending_samples']} 点\n"+
                                 ("正在记录："+data["active"]["session"]["run_number"] if data["active"] else "没有运行中的监控记录")+
                                 ("\n"+data["error"] if data["error"] else ""))
+            details = []
+            for key, title in (("capture", "采样"), ("store", "历史入库")):
+                state = (data.get("recording_health") or {}).get(key, {})
+                if not state:
+                    continue
+                details.append(f"{title} · 最近成功 {state.get('last_success') or '—'}")
+                if state.get("incident"):
+                    details.append(f"诊断编号 {state['incident']} · {state.get('category')} · 记录指纹 {state.get('record') or '—'}"
+                                   f"\n首次失败 {state['first']} · 连续 {state['consecutive']} 次 · 恢复 {state.get('recovered') or '待确认'}")
+            self.service_status.setToolTip("\n".join(details))
             self.update_actions()
             signature = [(m["key"], m["available"], m["label"], m["unit"]) for m in data["catalog"]]
             if signature != getattr(self, "_signature", None):

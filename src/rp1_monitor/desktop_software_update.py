@@ -107,7 +107,16 @@ class SoftwareUpdateDialog(QDialog):
         self.window.version_button.setText("软件更新 · 版本过低" if blocked else "软件更新 · 有新版" if self.release else "软件更新")
         cached = value["staged"]
         cache_text = "\n".join(r["release"]["version"] for r in cached) or "无"
-        self.about.setText(f"当前运行版本 {__version__}\nMANIFEST 摘要 {value['manifest_digest']}\n上次检查 {self.last_check}\n缓存版本\n{cache_text}")
+        from .motor_firmware_remote import FIRMWARE
+
+        minimum = value.get("min_supported_version") or "平台未指定"
+        permission = "低于最低版本，保留本机任务，升级后补传" if blocked else "当前版本允许上传"
+        self.about.setText(
+            f"当前运行版本 {__version__}  ·  {channel}通道\n最低上传版本 {minimum}  ·  {permission}\n"
+            f"MANIFEST 摘要 {value['manifest_digest']}\n上次检查 {self.last_check}\n缓存版本 {cache_text}（缓存不代表已安装）\n"
+            f"随包电机固件 {FIRMWARE['version']}，实机版本请在固件检查中读取。\n"
+            "采集端需单独核对，部署提交号见 SYS-001。更新上位机不会自动刷写机器人。")
+        self.details.setText(self.details.text() + f"\n最低上传版本 {minimum}  ·  {permission}")
         for entry in cached:
             if entry["release"] == self.release:
                 self.downloaded(entry)

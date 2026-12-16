@@ -8,7 +8,7 @@ import json
 import shlex
 from pathlib import Path
 
-from .postzero_reader import LEGACY_ZERO, RP134_ZERO, RP134_ROBOT
+from .postzero_reader import LEGACY_ZERO, RP134_ROBOT, RP134_ZERO
 from .ssh_transport import parse_ssh_target
 
 CALIBRATION_ROOT = "/home/robo/roboparty_deploy"
@@ -57,6 +57,24 @@ def run():
             sources[filename] = data
     except FileNotFoundError as error:
         raise ValueError("机器人尚未安装配套标定工具，请更新一次机器人采集端") from error
+    source=Path(ROBOT_CONFIG)
+    installed = (Path(ROOT) / "install/roboparty_inference/share/roboparty_inference/robots"
+                 / source.parent.name / "robot.yaml")
+    if source.exists() or source.is_symlink() or installed.exists() or installed.is_symlink():
+        import yaml
+        try:
+            def checked_motor_family(path):
+                if (not path.is_file() or path.resolve(strict=True) not in {path,source}
+                        or path.stat().st_size > 262144):
+                    raise ValueError("无法核对 Deploy 推理配置路径")
+                data = yaml.safe_load(path.read_bytes())
+                if data["motors"]["motor_type"] not in ("LRO", ["LRO"]*4):
+                    raise ValueError("请选择与实际 Deploy 一致的电机类型，自研 RP 禁止运行雷赛标定")
+            checked_motor_family(source)
+            if installed.exists() or installed.is_symlink():
+                checked_motor_family(installed)
+        except (KeyError, TypeError, yaml.YAMLError):
+            raise ValueError("无法确认 Deploy 电机类型") from None
     namespace = dict(globals(), __name__="__main__",
                      RUNTIME_HELPER_PATH=str(scripts / "calibration_runtime.py"),
                      RUNTIME_HELPER_BYTES=sources["calibration_runtime.py"])
@@ -100,9 +118,29 @@ def preflight_parameters(robot_id, dof=24):
     }
 
 
-def remote_calibration_script(robot_id, dof=24):
+def _rp_launcher(robot_id, managed):
+    from .calibration_mapping import version_bound_mapping
+    labels = [""]*24
+    for row in version_bound_mapping(24)["rows"]:
+        labels[row["motor_index"]] = row["name"] + (" (联动电机)" if row["coupled_side"] else "")
+    root = Path(__file__).parent
+    sources = {name: (root/(name+".py")).read_text(encoding="utf-8")
+               for name in ("rp24", "postzero_reader", "rp24_zero")}
+    return ("import sys,types\n"
+            f"for name,source in {sources!r}.items():\n"
+            "    module=types.ModuleType(name)\n"
+            "    sys.modules[name]=module\n"
+            "    exec(compile(source,'<'+name+'>','exec'),module.__dict__)\n"
+            f"sys.modules['rp24_zero'].terminal({CALIBRATION_ROOT!r},{managed!r},{robot_id!r},{labels!r})\n")
+
+
+def remote_calibration_script(robot_id, dof=24, *, rp=False):
     constants = preflight_parameters(robot_id, dof)
     constants["MANAGED"] = "/home/robo/.local/share/rp1-collector-managed"
+    if type(rp) is not bool or (rp and dof != 24):
+        raise ValueError("自研 RP 标零只支持 24 轴")
+    if rp:
+        return _rp_launcher(robot_id, constants["MANAGED"])
     constants["TOOL_SHA256"] = {
         name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
         for name in ("calibration_preflight.py", "calibration_runtime.py")
@@ -120,7 +158,7 @@ def _existing_path(value, label):
     return str(path.resolve())
 
 
-def calibration_ssh_arguments(target, known_hosts, *, robot_id, dof=24, key="", ssh_port=22):
+def calibration_ssh_arguments(target, known_hosts, *, robot_id, dof=24, key="", ssh_port=22, rp=False):
     """Return argv for a terminal; authentication stays in system SSH/sudo prompts."""
     username, host = parse_ssh_target(target)
     if username != "robo":
@@ -128,7 +166,7 @@ def calibration_ssh_arguments(target, known_hosts, *, robot_id, dof=24, key="", 
     if type(ssh_port) is not int or not 1 <= ssh_port <= 65535:
         raise ValueError("SSH端口无效")
     known = _existing_path(known_hosts, "已知主机")
-    script = remote_calibration_script(robot_id, dof)
+    script = remote_calibration_script(robot_id, dof, rp=rp)
     command = shlex.join([
         "/usr/bin/sudo", "/usr/bin/taskset", "-c", "1-3,7", "/usr/bin/nice", "-n", "10",
         "/usr/bin/python3", "-I", "-B", "-c", script,

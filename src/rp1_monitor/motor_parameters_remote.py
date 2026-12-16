@@ -203,9 +203,12 @@ def configuration(dof):
     source = ROOT / "src/inference/robots" / robot / "robot.yaml"
     installed = ROOT / "install/roboparty_inference/share/roboparty_inference/robots" / robot / "robot.yaml"
     raw = source.read_bytes()
+    motors = yaml.safe_load(raw)["motors"]
+    drivers = motors.get("motor_type")
+    if drivers == "RP" or (isinstance(drivers, list) and "RP" in drivers):
+        raise ValueError("已识别自研 RP，禁止使用雷赛参数表。请在电机轴角监控中查看 RP 状态。")
     if raw != installed.read_bytes():
         raise ValueError("源码与已安装机型配置不同，请先核对；未写入")
-    motors = yaml.safe_load(raw)["motors"]
     counts = motors["motor_num"]
     if not isinstance(counts, list) or not counts or any(type(count) is not int or not 1 <= count <= 8 for count in counts):
         raise ValueError("电机总线数量无效")

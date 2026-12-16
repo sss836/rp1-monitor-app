@@ -109,6 +109,7 @@ class FactoryLedgerRequest(NativeRobotRequest):
 
 
 class MtbfJournalRequest(NativeRobotRequest):
+    prefix: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     op: Literal["read", "append"] = "read"
     offset: int = Field(default=0, ge=0)
     limit: int = Field(default=1000, ge=1, le=2000)
@@ -116,7 +117,11 @@ class MtbfJournalRequest(NativeRobotRequest):
 
 
 class MtbfRunRequest(NativeRobotRequest):
-    op: Literal["list", "start", "end"] = "list"
+    op: Literal["list", "start", "end", "mark", "save", "history"] = "list"
+    offset: int = Field(default=0, ge=0)
+    copy_kind: Literal["incident", "run"] | None = None
+    sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    length: int | None = Field(default=None, ge=1, le=2 << 30)
     run: dict | None = Field(default=None, max_length=9)
     segment_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
     reason: Literal["normal", "interrupted"] = "normal"
@@ -478,6 +483,8 @@ class StationManager:
         tunnel = self._mtbf_tunnel(query)
         request = {"action": "mtbf-journal", "robot_id": query.robot_id, "op": query.op,
                    "offset": query.offset, "limit": query.limit}
+        if query.op == "read" and query.prefix:
+            request["prefix"] = query.prefix
         if query.op == "append":
             request["events"] = query.events
         result = CollectorManager.request_over_ssh(tunnel.transport, request)
@@ -492,14 +499,30 @@ class StationManager:
 
         tunnel = self._mtbf_tunnel(query)
         client = RobotMtbfClient(tunnel.url)
+        if query.op == "history":
+            return client.incident_page(query.robot_id, query.offset)
+        if query.op == "save":
+            return client.save_copy(query.robot_id, query.segment_id, query.copy_kind, query.sha256, query.length,
+                                    self.directory / "mtbf-evidence")
+        if query.op == "mark":
+            return client.mark(query.robot_id)
         if query.op == "start":
             if not query.run:
                 raise ValueError("开始运行段需要计划、动作和场景")
-            return client.start(query.run)
+            from .collector_manager import CollectorManager
+
+            installed = CollectorManager.request_over_ssh(tunnel.transport, {"action": "status", "robot_id": query.robot_id})
+            bound = installed.get("sample_sn")
+            if bound and query.run.get("sn") and query.run["sn"].strip() != bound:
+                raise ValueError("现场采集端登记的 SN 与本次样品不一致，请核对机器人铭牌")
+            return client.start({**query.run, "sn": bound or query.run.get("sn", "")})
         if query.op == "end":
             if not query.segment_id:
                 raise ValueError("结束运行段需要运行段编号")
-            return client.end(query.segment_id, query.reason)
+            if (not query.run or set(query.run) != {"plan_code", "sn"}
+                    or not all(isinstance(v, str) for v in query.run.values())):
+                raise ValueError("结束记录前请同步核对计划、样品和当前运行段")
+            return client.end(query.segment_id, query.reason, target=query.run)
         return client.runs()
 
     def deploy_connection(self, robot_id, relay_url):

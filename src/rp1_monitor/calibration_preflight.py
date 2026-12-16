@@ -70,15 +70,30 @@ def check_processes(proc=Path("/proc")):
             raise ValueError("推理、运控、电机工具或 colcon 构建仍在运行：PID " + entry.name)
 
 
+def _reviewed_text_digest(raw, expected):
+    """Return the pinned revision, never a new digest for a Windows checkout."""
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest in expected:
+        return digest
+    # Only reviewed deploy text calls this. Never decode, trim or rewrite the file.
+    if b"\r\n" in raw and b"\x00" not in raw:
+        lf = raw.replace(b"\r\n", b"\n")
+        if b"\r" not in lf:
+            digest = hashlib.sha256(lf).hexdigest()
+            if digest in expected:
+                return digest
+    return None
+
+
 def check_files(*, require_driver=True):
     def reviewed_bytes(filename, expected):
         path = Path(filename)
         if str(path.resolve()) != filename or not path.is_file():
             raise ValueError("标定文件路径与审查版本不符")
         raw = path.read_bytes()
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest not in expected:
-            raise ValueError("标定脚本或配置已变化，请先重新审查：" + filename)
+        digest = _reviewed_text_digest(raw, expected)
+        if digest is None:
+            raise ValueError("标定脚本或配置已变化（已兼容 CRLF/LF），请先重新审查：" + filename)
         return raw, digest
 
     reviewed_bytes(SCRIPT, (SCRIPT_SHA256,))
@@ -110,8 +125,8 @@ def check_runtime(*, build_if_needed=False):
     root = Path(ROOT).resolve(strict=True)
     for relative, expected in DRIVER_SOURCE_SHA256.items():
         path = (root / relative).resolve(strict=True)
-        if not path.is_relative_to(root) or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-            raise ValueError("LRO驱动源码与已核对版本不符，请先重新审查：" + relative)
+        if not path.is_relative_to(root) or _reviewed_text_digest(path.read_bytes(), (expected,)) is None:
+            raise ValueError("LRO驱动源码与已核对版本不符（已兼容 CRLF/LF），请先重新审查：" + relative)
     runtime = {"__name__": "rp1_calibration_runtime_check"}
     exec(compile(RUNTIME_HELPER_BYTES, RUNTIME_HELPER_PATH, "exec"), runtime)
     verify = runtime["verify_runtime_receipt"]
@@ -139,7 +154,7 @@ def main():
     print("标零偏移配置：" + revision + "，请与实物修订号核对。", flush=True)
     print("\n目标标签：" + ROBOT_ID + "；远端主机：" + socket.gethostname(), flush=True)
     print("上位机核对的%d关节LRO配置：" % DOF + CONFIG, flush=True)
-    print("配置及脚本哈希与上位机核对版本一致，不代表已核验实际电机接线和摆位。", flush=True)
+    print("配置及脚本通过 SHA-256 校验（兼容 CRLF/LF 换行），不代表已核验实际电机接线和摆位。", flush=True)
     print("驱动源码、安装产物和构建记录一致；尚未据此验证实际固件量程或硬件反馈。", flush=True)
     print("这会使能电机、发送MIT阻尼控制指令并按人工确认写入硬件零位。", flush=True)
     print("脚本的EVO/RP分支会发送8槽批量MIT指令；禁止更换配置直接复用。", flush=True)

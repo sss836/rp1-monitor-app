@@ -25,6 +25,7 @@ class FleetRecorder:
         self._allow_sqlite = allow_sqlite
         self._store = store
         self.recorders = {}
+        self._known = set()
         self._legacy_robot_id = None
         self.legacy = Recorder(
             store, Path(directory) / "recording-outbox.sqlite", self._legacy_source,
@@ -38,7 +39,11 @@ class FleetRecorder:
                 self.recorders[legacy_id] = self.legacy
             for path in sorted(self.directory.glob("*.sqlite")):
                 identity = _robot_id.validate_python(path.stem)
+                self._known.add(identity)
                 recorder = self._open(identity)
+                if not recorder.needs_work():
+                    recorder.close()
+                    continue
                 self._all.append(recorder)
                 active_id = self._active_identity(recorder)
                 if active_id and active_id != identity:
@@ -76,9 +81,11 @@ class FleetRecorder:
         path = self.directory / f"{_robot_id.validate_python(identity)}.sqlite"
         if path.is_symlink():
             raise ValueError("记录缓存文件不能是符号链接")
-        return Recorder(
+        recorder = Recorder(
             self._store, path, lambda: self._frame(identity), allow_sqlite=self._allow_sqlite,
         )
+        recorder.retire_idle = True
+        return recorder
 
     def _robots(self):
         entries = {row["robot_id"]: dict(row) for row in self.roster()}
@@ -88,11 +95,13 @@ class FleetRecorder:
                 "robot_id": identity, "connected": False,
                 "source_kind": active["session"]["source_kind"] if active else None,
             })
+        for identity in sorted(self._known):
+            entries.setdefault(identity, {"robot_id": identity, "connected": False, "source_kind": None})
         return list(entries.values())
 
     def _base_state(self):
         return {**self.legacy.state(), "active": None, "pending_samples": 0,
-                "pending_stops": 0, "pending_bytes": 0, "last_capture_at": None, "error": ""}
+                "pending_stops": 0, "pending_bytes": 0, "last_capture_at": None, "recording_health": {}, "error": ""}
 
     def context(self, robot_id=None):
         with self.lock:
@@ -161,9 +170,10 @@ class FleetRecorder:
                 recorder = self._open(query.robot_id)
                 self.recorders[query.robot_id] = recorder
                 self._all.append(recorder)
-                if self._started:
-                    recorder.start_thread()
-            return recorder.start(query)
+            session = recorder.start(query)
+            if self._started:
+                recorder.start_thread()
+            return session
 
     def stop(self, robot_id=None):
         with self.lock:
@@ -181,7 +191,8 @@ class FleetRecorder:
                 return
             self._started = True
             for recorder in self._all:
-                recorder.start_thread()
+                if recorder.needs_work():
+                    recorder.start_thread()
 
     def capture(self):
         """Manual sampler hook for isolated tests; live samplers run independently."""

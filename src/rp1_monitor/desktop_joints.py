@@ -607,6 +607,12 @@ class CalibrationDialog(QDialog):
         model_label.setBuddy(self.calibration_dof)
         model_row.addWidget(model_label)
         model_row.addWidget(self.calibration_dof, 1)
+        self.motor_family = QComboBox()
+        self.motor_family.setAccessibleName("标零电机类型")
+        self.motor_family.addItem("雷赛 LRO", "lro")
+        self.motor_family.addItem("自研 RP · 24 轴", "rp")
+        self.motor_family.setMinimumHeight(36)
+        model_row.addWidget(self.motor_family)
         header_layout.addLayout(model_row)
         self.configuration = _label("", "calibrationCaption")
         header_layout.addWidget(self.configuration)
@@ -635,7 +641,7 @@ class CalibrationDialog(QDialog):
         steps_layout.setHorizontalSpacing(18)
         for column, (title, caption) in enumerate((
             ("SSH 认证", "终端输入密码"),
-            ("构建检查", "核对源码，按需编译"),
+            ("协议检查", "核对驱动与电机配置"),
             ("现场标定", "逐台摆位、确认"),
         )):
             step = QHBoxLayout()
@@ -661,11 +667,19 @@ class CalibrationDialog(QDialog):
         impact_layout.setContentsMargins(18, 14, 18, 14)
         impact_layout.setSpacing(7)
         impact_layout.addWidget(_label("将写入电机硬件零位", "calibrationImpactTitle"))
+        self.impact_notes = []
         for text in (
             "会使能电机并持续发送 MIT 阻尼指令；在脚本中按 Enter 才写零，随后失能。结束后须重新上下电并复查。",
             "SSH 断开或脚本异常不能保证自动失能。请现场操作，并在标定期间保持其他运控程序关闭。",
         ):
-            impact_layout.addWidget(_label(text, "calibrationImpactText"))
+            label = _label(text, "calibrationImpactText")
+            self.impact_notes.append(label)
+            impact_layout.addWidget(label)
+        self.rp_note = _label(
+            "自研 RP 每次仅标一个物理轴。必须先独立核实电机已失能、可靠支撑、接线和机械零位。"
+            "本工具不发送使能或运动指令，RP 状态帧也不含使能位。写后立即回读，重新上电后须另做 SYS-006 复查。",
+            "calibrationImpactText")
+        impact_layout.addWidget(self.rp_note)
         detail.addWidget(impact)
 
         checks = QFrame()
@@ -676,7 +690,7 @@ class CalibrationDialog(QDialog):
         checks_layout.addWidget(_label("现场确认", "calibrationSection"))
         self.acknowledgements = []
         for title, caption in (
-            ("已核对机器人身份与配置", "现场确认关节数量、LRO 电机、接线和机械摆位流程正确。"),
+            ("已核对机器人身份与配置", "核对关节数量、电机品牌、接线与机械摆位，自研 RP 另须独立确认失能。"),
             ("已停用控制程序并支撑机器人", "现场有人操作，标定期间不从其他终端启动运控。"),
             ("理解写零位及后续复查要求", "结束后人工重新上下电，并按运控流程复查。"),
         ):
@@ -740,6 +754,8 @@ class CalibrationDialog(QDialog):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
         self.calibration_dof.currentIndexChanged.connect(self.model_changed)
+        self.motor_family.currentIndexChanged.connect(self.model_changed)
+        self.model_changed()
         self.timer.start(300)
         self.refresh()
 
@@ -754,6 +770,18 @@ class CalibrationDialog(QDialog):
             check.blockSignals(previous)
 
     def model_changed(self):
+        available = self.calibration_dof.currentData() == 24
+        self.motor_family.setEnabled(available)
+        if not available:
+            self.motor_family.setCurrentIndex(0)
+        rp = self.motor_family.currentData() == "rp"
+        for label in self.impact_notes:
+            label.setVisible(not rp)
+        self.rp_note.setVisible(rp)
+        if rp:
+            self.details_toggle.setChecked(False)
+            self.technical_details.hide()
+        self.details_toggle.setVisible(not rp)
         self.clear_confirmations()
         self.refresh()
 
@@ -800,7 +828,8 @@ class CalibrationDialog(QDialog):
             self.target.setText(context["robot_id"])
             self.connection_target.setText(context["target"])
             self.status.setText(
-                "现场确认完成。打开终端后认证，随后自动核对并按需编译。"
+                ("RP 单轴标零，终端核对机器人、驱动和配置后逐次确认。" if self.motor_family.currentData()=="rp"
+                 else "现场确认完成。打开终端后认证，随后自动核对并按需编译。")
                 if confirmed == 3 else "请完成3项现场确认。密码仅在终端认证，不保存。"
             )
             ready = shutil.which("x-terminal-emulator") is not None
@@ -829,6 +858,7 @@ class CalibrationDialog(QDialog):
             args = calibration_ssh_arguments(
                 context["target"], context["known_hosts"], robot_id=context["robot_id"],
                 dof=self.calibration_dof.currentData(), key=context.get("key", ""), ssh_port=context.get("ssh_port", 22),
+                rp=self.motor_family.currentData()=="rp",
             )
             terminal = shutil.which("x-terminal-emulator")
             if not terminal:
@@ -841,5 +871,5 @@ class CalibrationDialog(QDialog):
             return
         # Terminal launch/exit says nothing about successful hardware calibration.
         self.parent().calibration_terminal_opened = True
-        self.parent().feedback.setText("已打开标定终端，等待认证和构建检查。未判定标定通过。")
+        self.parent().feedback.setText("已打开标定终端，等待认证和协议检查。未判定标定通过。")
         self.accept()

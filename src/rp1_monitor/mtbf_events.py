@@ -78,6 +78,7 @@ def valid_key(key):
     return (isinstance(key, dict) and set(key) == set(KEY_FIELDS)
             and all(_number(key[name]) for name in KEY_FIELDS
                     if name not in {"exception_count", "observations"})
+            and (key["missing_ratio"] is None or 0 <= key["missing_ratio"] <= 1)
             and all(isinstance(key[name], int) and not isinstance(key[name], bool) and key[name] >= 0
                     for name in ("exception_count", "observations")))
 
@@ -86,7 +87,7 @@ def validate(event):
     """Return the event unchanged, or raise ValueError naming the broken rule (robot rules)."""
     if not isinstance(event, dict) or set(event) != set(FIELDS):
         raise ValueError("MTBF事件字段不完整或含多余字段")
-    if event["schema"] != SCHEMA or event["kind"] not in KINDS or event["action"] not in ACTIONS:
+    if not isinstance(event["action"], str) or event["schema"] != SCHEMA or event["kind"] not in KINDS or event["action"] not in ACTIONS:
         raise ValueError("MTBF事件版本、类型或动作无效")
     try:
         if str(UUID(event["segment_id"])) != event["segment_id"]:
@@ -97,11 +98,11 @@ def validate(event):
     if at.tzinfo is None or len(event["at"]) > 64:
         raise ValueError("MTBF事件时间必须带时区")
     sequence = event["sequence"]
-    if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence < 0 or (
+    if not isinstance(sequence, int) or isinstance(sequence, bool) or not 0 <= sequence <= 2147483647 or (
             event["kind"] == "started") != (sequence == 0):
         raise ValueError("MTBF事件序号无效")
     elapsed = event["elapsed_seconds"]
-    if not isinstance(elapsed, float) or not math.isfinite(elapsed) or elapsed < 0 or seconds(elapsed) != elapsed:
+    if not isinstance(elapsed, float) or not math.isfinite(elapsed) or not 0 <= elapsed < 1e9 or seconds(elapsed) != elapsed:
         raise ValueError("MTBF事件运行秒数必须是保留3位小数的浮点数")
     if not isinstance(event["robot_id"], str) or not ROBOT_ID.fullmatch(event["robot_id"]):
         raise ValueError("MTBF事件机器人编号无效")
@@ -157,6 +158,20 @@ def merge(*sources):
     return merged
 
 
+def time_key(value):
+    return parse_at(value) if isinstance(value, str) else value
+
+
+def segment_status(row, now, active):
+    """Re-evaluate the time-dependent parts even for a cached projection."""
+    delta = now - parse_at(row["last_at"])
+    row["clock_skew"] = delta < -STALE_AFTER
+    if row["ended_at"] is None:
+        state = "running" if row["segment_id"] in active or abs(delta) <= STALE_AFTER else "lost"
+        row.update(state=state, state_label=STATE_LABELS[state])
+    return row
+
+
 def project(events, *, now=None, active=()):
     """One row per run segment.
 
@@ -172,7 +187,17 @@ def project(events, *, now=None, active=()):
         groups.setdefault(event["segment_id"], []).append(event)
     segments = []
     for segment_id, items in groups.items():
-        items.sort(key=lambda e: (e["sequence"], e["event_id"]))
+        items = sorted({e["event_id"]: e for e in items}.values(),
+                       key=lambda e: (e["sequence"], e["event_id"]))
+        issues = []
+        if any(prev["sequence"] == item["sequence"] for prev, item in zip(items, items[1:])):
+            issues.append("相同序号有不同事件")
+        if any(prev["elapsed_seconds"] > item["elapsed_seconds"] for prev, item in zip(items, items[1:])):
+            issues.append("经过时间倒退")
+        if sum(e["kind"] == "ended" for e in items) > 1:
+            issues.append("多个结束事件")
+        if any(e["kind"] == "ended" for e in items[:-1]):
+            issues.append("结束后仍有事件")
         started = next((e for e in items if e["kind"] == "started"), None)
         ended = next((e for e in reversed(items) if e["kind"] == "ended"), None)
         head = started or items[0]
@@ -183,7 +208,7 @@ def project(events, *, now=None, active=()):
                       else parse_at(head["at"]) - timedelta(seconds=head["elapsed_seconds"]))
         if ended:
             state = ended["data"]["reason"]
-        elif segment_id in active or now - last_at <= STALE_AFTER:
+        elif segment_id in active or abs(now - last_at) <= STALE_AFTER:
             state = "running"
         else:
             state = "lost"
@@ -193,31 +218,81 @@ def project(events, *, now=None, active=()):
             "started_at": started_at.isoformat(),
             "ended_at": ended["at"] if ended else None,
             "last_at": last_at.isoformat(),
-            "duration_seconds": latest["elapsed_seconds"],
+            "duration_seconds": (ended or latest)["elapsed_seconds"],
             "state": state,
             "state_label": STATE_LABELS[state],
             "end_fault": ended["data"]["fault"] if ended else "",
             "key": key,
             "raw": ended["data"]["raw"] if ended else None,
+            "issues": issues,
+            "event_digest": hashlib.sha256("".join(sorted(e["event_id"] for e in items)).encode()).hexdigest(),
+            "clock_skew": now - last_at < -STALE_AFTER,
+            "marker_count": sum(e["kind"] == "fault" and e["data"]["source"] == "incident" for e in items),
             "fault_count": sum(e["kind"] == "fault" for e in items),
             "faults": [e["data"] for e in items if e["kind"] == "fault"][-20:],
             "checkpoints": len(checkpoints),
             "event_count": len(items),
             "complete_start": started is not None,
         })
-    segments.sort(key=lambda s: (s["started_at"], s["segment_id"]))
+    segments.sort(key=lambda s: (time_key(s["started_at"]), s["segment_id"]))
     return segments
 
 
-def progress(segments, *, plan_task_hours=None, plan_hours=None):
+def with_prior_coverage(segments):
+    """For one SN, allocate overlaps before partitioning records by plan.
+
+    The reporting copy carries a lower bound for time credit. The actual start,
+    duration and raw events are unchanged even when all of a run overlaps.
+    """
+    starts = {}
+    measured_intervals(segments, credit_bounds=starts)
+    return [{**row, "_credit_from": starts[row["segment_id"]]} if row["segment_id"] in starts else row
+            for row in segments]
+
+
+def measured_intervals(segments, *, credit_bounds=None):
+    """One sample, once per instant. Keep all source rows for inspection."""
+    live = [s for s in segments if s["source_kind"] == "ros2"]
+    until = None
+    overlaps = excluded = 0.0
+    credited = []
+    for s in sorted(live or segments, key=lambda v: (time_key(v["started_at"]), v["segment_id"])):
+        key = s.get("key") or {}
+        duration = s["duration_seconds"]
+        if s.get("issues") or not s["complete_start"] or not key.get("observations") or key.get("missing_ratio") == 1:
+            excluded += duration
+            continue
+        start = s["started_at"]
+        if isinstance(start, str):
+            start = parse_at(start)
+        end = start + timedelta(seconds=duration)
+        begin = max(s.get("_credit_from", start), until or start, start)
+        if credit_bounds is not None and begin > start:
+            credit_bounds[s["segment_id"]] = begin
+        overlaps += max(0, (min(end, begin) - start).total_seconds())
+        if end > begin:
+            credited.append((s["action"], begin, end))
+            until = end
+    return credited, {
+        "source_kind": "ros2" if live else ("simulated" if segments else None),
+        "recorded_hours": sum(s["duration_seconds"] for s in live or segments) / 3600,
+        "simulated_hours": sum(s["duration_seconds"] for s in segments if s["source_kind"] == "simulated") / 3600,
+        "overlap_hours": overlaps / 3600,
+        "excluded_hours": excluded / 3600,
+    }
+
+
+def progress(segments, *, plan_task_hours=None, plan_hours=None, default_plan=True):
     """Hours per action of one sample's segments against its plan (default: plan V1.1)."""
-    plan = {code: float(hours) for code, hours in (plan_task_hours or PLAN_TASK_HOURS).items() if code in ACTIONS}
+    plan = {code: float(hours) for code, hours in (plan_task_hours or (PLAN_TASK_HOURS if default_plan else {})).items() if code in ACTIONS}
     done = {code: 0.0 for code in ACTIONS}
-    for segment in segments:
-        done[segment["action"]] += segment["duration_seconds"] / 3600
+    intervals, audit = measured_intervals(segments)
+    for action, start, end in intervals:
+        done[action] += (end - start).total_seconds() / 3600
     total = sum(done.values())
-    target = float(plan_hours or PLAN_SAMPLE_HOURS)
+    target = float(plan_hours) if plan_hours else (PLAN_SAMPLE_HOURS if default_plan else None)
     return {
+        **audit,
         "actions": [{"action": code, "label": label, "hours": done[code], "plan_hours": plan.get(code),
                      "completion": done[code] / plan[code] if plan.get(code) else None}
                     for code, label in ACTIONS.items()],

@@ -36,7 +36,7 @@ class MotorControlError(ValueError):
 def helper_source():
     root = Path(__file__).parent
     sources = []
-    for name in ("calibration_runtime", "postzero_reader", "gentle_motion", "torque_estimation",
+    for name in ("calibration_runtime", "rp24", "postzero_reader", "gentle_motion", "torque_estimation",
                  "motor_trajectory", "calibration_mapping", "preparation_gains", "preparation_control", "calibration_check",
                  "manual_check_plan", "manual_calibration_check"):
         source = (root / (name + ".py")).read_text(encoding="utf-8")

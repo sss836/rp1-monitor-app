@@ -108,9 +108,10 @@ def test_window_opens_mtbf_without_login_and_in_the_research_workspace_after(app
     wait_for(app, lambda: window.platform_worker is None)
     assert window.platform_stack.currentWidget() is window.mtbf_page
     assert window.mtbf_page.isAncestorOf(window.mtbf_panel) and window.mtbf_nav.isChecked()
-    assert service.calls[-1] == ("mtbf_view", {"robot": None, "plan_code": ""})
+    assert service.calls[-1] == ("mtbf_view", {"robot": None, "plan_code": "", "local_only": True})
     assert not window.mtbf_panel.start_button.isEnabled() and window.mtbf_panel.sync_button.isEnabled()
 
+    service.login_session["system"] = "RD"
     sign_in(app, window, service)
     window.mtbf_nav.click()
     wait_for(app, lambda: window.platform_worker is None)
@@ -119,3 +120,15 @@ def test_window_opens_mtbf_without_login_and_in_the_research_workspace_after(app
     assert window.workspace_tabs.isTabVisible(window.mtbf_tab_index)
     assert window.workspace_tabs.widget(window.mtbf_tab_index).isAncestorOf(window.mtbf_panel)
     assert service.calls[-1][0] == "mtbf_view" and window.mtbf_nav.isChecked()
+    assert service.calls[-1][1]["local_only"] is False
+    assert service.calls[-1][1]["session_generation"] == service.current_session["generation"]
+    panel = window.mtbf_panel
+    panel.auto.setChecked(True)
+    panel.plan.setEditText("PRIVATE")
+    panel.operator.setText("PREVIOUS")
+    panel.scene.setText("PRIVATE SCENE")
+    panel.sn.setText("PRIVATE SN")
+    window._set_session({"authenticated": False, "user": None})
+    assert not panel.auto.isChecked() and not panel.selected_plan()
+    assert not panel.operator.text() and not panel.scene.text() and not panel.sn.text()
+    assert not window._mtbf_online() and panel.view is None and window.mtbf_nav.isVisible()

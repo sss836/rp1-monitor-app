@@ -1,4 +1,4 @@
-"""Observe existing LRO Type1 feedback without requesting or controlling motors.
+"""Observe existing LRO Type1 or RP current feedback without requesting or controlling motors.
 
 Motor processes may keep running. No process is started, stopped or excluded.
 The 12.5-radian scale comes from reviewed local source, remains unverified on the
@@ -78,7 +78,7 @@ class PassiveControl(reader.SessionControl):
         self.deadline = started_ns + SESSION_LIMIT_NS
 
 
-def collect_round(connections, motors, control, previous_rx):
+def collect_round(connections, motors, control, previous_rx, *, rp=False):
     for connection in connections.values():
         for _ in range(DRAIN_LIMIT):
             control.check()
@@ -108,17 +108,25 @@ def collect_round(connections, motors, control, previous_rx):
             if len(packet) < 4:
                 continue
             can_id = struct.unpack_from("=I", packet)[0]
-            identity = can_id & reader.CAN_SFF_MASK
+            identity = (can_id & reader.CAN_SFF_MASK) - (0x410 if rp else 0)
             index = addresses.get((interfaces[connection], identity))
             if index is None or index in fresh:
                 continue
-            sample = decode_type1(
-                packet, ancillary, flags, motor_id=identity, window_realtime_ns=window_real,
-                window_monotonic_ns=window_mono, now_realtime_ns=time.time_ns(),
-                now_monotonic_ns=time.monotonic_ns(), previous_rx_monotonic_ns=previous_rx.get(index, 0),
-            )
+            if rp:
+                sample = reader.decode_response(
+                    packet, ancillary, flags, motor_id=identity, sent_realtime_ns=window_real,
+                    sent_monotonic_ns=max(window_mono, previous_rx.get(index, 0) + 1),
+                    now_realtime_ns=time.time_ns(), now_monotonic_ns=time.monotonic_ns(),
+                    rp=True, timeout_ns=ROUND_WINDOW_NS)
+                sample["enabled"] = None
+            else:
+                sample = decode_type1(
+                    packet, ancillary, flags, motor_id=identity, window_realtime_ns=window_real,
+                    window_monotonic_ns=window_mono, now_realtime_ns=time.time_ns(),
+                    now_monotonic_ns=time.monotonic_ns(), previous_rx_monotonic_ns=previous_rx.get(index, 0),
+                )
             samples[index] = sample
-            if sample["status"] == "fresh":
+            if sample["status"] == "fresh" or (rp and sample.get("fault") and sample.get("kernel_rx_timestamp")):
                 fresh.add(index)
                 previous_rx[index] = sample["rx_monotonic_ns"]
     result = []
@@ -142,26 +150,28 @@ def run_session(dof, session_id, *, stdin=None, output=None, live=False):
             control.deadline = started_ns + reader.LIVE_LIMIT_NS
         control.check()
         affinity = reader.restrict_affinity()
-        motors, digest = reader.load_configuration(dof)
+        motors, digest, profile = reader.observation(dof)
         for interface in dict.fromkeys(motor["interface"] for motor in motors):
             control.check()
             connections[interface] = reader.open_can(interface, [
-                motor["motor_id"] for motor in motors if motor["interface"] == interface
+                reader.reply_id(motor["motor_id"], profile) for motor in motors if motor["interface"] == interface
             ])
             connections[interface].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
         reader.emit(output, dict(
             type="metadata", schema="rp1.postzero.v1", session_id=session_id, dof=dof,
             motors=motors, configuration_sha256=digest, position_basis="motor_output_raw_deg",
-            source_kind="lro_type1_passive", mode="passive", affinity=affinity,
+            source_kind="rp_current_passive" if profile else "lro_type1_passive", mode="passive", affinity=affinity,
             timestamp_basis="kernel_so_timestampns", started_monotonic_ns=started_ns,
-            protocol_evidence="local_deploy_type1_firmware109_layout", firmware109_verified=False,
-            position_scale_rad=POSITION_SCALE_RAD, position_scale_verified=False,
+            firmware109_verified=False,
+            **(dict(protocol_evidence=reader.rp24.EVIDENCE, rp_profile=profile) if profile else
+               dict(protocol_evidence="local_deploy_type1_firmware109_layout",
+                    position_scale_rad=POSITION_SCALE_RAD, position_scale_verified=False)),
         ))
         previous_rx = {}
         for round_number in (reader.count(1) if live else range(1, 4)):
-            if live and reader.load_configuration(dof) != (motors, digest):
+            if reader.observation(dof) != (motors, digest, profile):
                 raise ValueError("读取期间电机配置已改变")
-            window_start, samples = collect_round(connections, motors, control, previous_rx)
+            window_start, samples = collect_round(connections, motors, control, previous_rx, **({"rp":True} if profile else {}))
             for motor, sample in zip(motors, samples):
                 if live:
                     sample["emitted_monotonic_ns"] = time.monotonic_ns()

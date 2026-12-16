@@ -1169,6 +1169,11 @@ def test_expanded_advanced_settings_keep_wizard_footer_inside_1366(app, ui, tmp_
     for item in window.research_flow.findChildren(Disclosure):
         item.toggle.setChecked(True)
     within(window.research_flow.next)
+    # Short placeholder text now fits. Exercise the same overflow invariant
+    # with an actual multi-line evidence listing, keeping the footer fixed.
+    window.export_evidence_label.setText("\n".join(
+        f"mock-monitor-{index:02}.csv · sha256 {'a' * 64}" for index in range(20)))
+    within(window.research_flow.next)
     assert window.research_flow.body.verticalScrollBar().maximum() > 0
 
 

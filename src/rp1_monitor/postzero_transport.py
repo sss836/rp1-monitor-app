@@ -5,11 +5,12 @@ import shlex
 import time
 from pathlib import Path
 
+from . import rp24
 from .calibration_mapping import version_bound_mapping
 from .joint_angle_monitor import ANKLE_SKEW_NS, RAW_FLOAT32_MAX, SESSION_LIMIT_NS, valid_raw_utc
-from .postzero_reader import supported_zero
 from .postzero import CONFIGURATION_SHA256 as CONFIGURATION_SHA256
 from .postzero import MAX_LINE_BYTES, _pairs, read_event, validate_session_id
+from .postzero_reader import supported_zero
 from .ssh_transport import parse_ssh_target
 
 MAX_STDOUT_BYTES = 512 * 1024
@@ -47,6 +48,9 @@ def helper_source(mode):
     if mode not in ("query", "passive", "joint_monitor"):
         raise ValueError("反馈读取方式无效")
     source = Path(__file__).with_name("postzero_reader.py").read_text(encoding="utf-8")
+    rp_source = Path(__file__).with_name("rp24.py").read_text(encoding="utf-8")
+    source = ("import sys,types\nsys.modules['rp24']=types.ModuleType('rp24')\n"
+              + f"exec(compile({rp_source!r}, '<rp24>', 'exec'), sys.modules['rp24'].__dict__)\n" + source)
     if mode == "query":
         return source
     if mode == "joint_monitor":
@@ -92,14 +96,17 @@ class _JointMonitorEvents:
         if not isinstance(event, dict) or event.get("session_id") != self.session_id:
             raise ValueError("角度反馈与当前会话不匹配")
         kind = event.get("type")
-        if not isinstance(kind, str) or kind not in MONITOR_FIELDS or set(event) != MONITOR_FIELDS[kind] | {
+        extra = {"rp_profile"} if kind == "metadata" and "rp_profile" in event else set()
+        if not isinstance(kind, str) or kind not in MONITOR_FIELDS or set(event) != MONITOR_FIELDS[kind] | extra | {
             "type", "session_id",
         }:
             raise ValueError("无法识别角度反馈事件")
         if kind == "metadata":
+            verified = (self.dof == 24 and rp24.digest(event["rp_profile"]) == event.get("configuration_sha256")
+                        if extra else supported_zero(self.dof, event.get("configuration_sha256")))
             if (self.metadata or self.failed or type(event.get("dof")) is not int or event["dof"] != self.dof
                     or event.get("joint_names") != self.binding["joint_names"]
-                    or not supported_zero(self.dof, event.get("configuration_sha256"))):
+                    or not verified):
                 raise ValueError("角度反馈机型或关节映射不匹配")
             self.metadata = True
         elif kind == "frame":

@@ -58,6 +58,43 @@ def text(value):
     return label
 
 
+class ReceiptLinkError(RuntimeError):
+    def __init__(self, message, retry):
+        super().__init__(message)
+        self.retry = retry
+
+
+class ReceiptRepair(QPushButton):
+    """Retry a local database link only. No worker, transport or hardware callback."""
+
+    def __init__(self, page):
+        super().__init__("仅修复回执关联（不执行硬件操作）", page)
+        self.page = page
+        self.pending = None
+        self.clicked.connect(self.repair)
+        self.hide()
+
+    def show_error(self, error):
+        if isinstance(error, ReceiptLinkError):
+            self.pending = (error.retry, str(error))
+            self.page.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.setToolTip(str(error))
+            self.show()
+
+    def repair(self):
+        if not self.pending or self.page.worker:
+            return
+        retry, original = self.pending
+        try:
+            message = retry()
+        except Exception as error:
+            self.page.status.setText(f"{original} 关联未完成。{error}")
+            return
+        self.pending = None
+        self.hide()
+        self.page.status.setText(message)
+
+
 def range_text(value):
     return " / ".join(f"{number:g}" for number in value)
 
@@ -119,6 +156,8 @@ class MotorParameterDialog(QDialog):
         body.addWidget(self.check)
         self.status = text("准备就绪。请先按原流程失能电机、停止deploy并退出标零等电机工具。")
         body.addWidget(self.status)
+        self.repair = ReceiptRepair(self)
+        body.addWidget(self.repair)
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(["更新 / 电机 / 型号", "固件（读取值）", "KP", "KD", "POS / rad", "SPD / rad/s", "TOR / N·m", "CAN超时 / ms", "结果"])
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -315,7 +354,8 @@ class MotorParameterDialog(QDialog):
             # Required before writing: the complete before image already lives on PC.
             self.save_report(self.sn, request, dict(state="requested", before=self.snapshot))
         except Exception as error:
-            self.status.setText(f"本机备份未保存，未发送参数操作：{error}")
+            self.repair.show_error(error)
+            self.status.setText(f"未发送参数操作。{error}")
             return
         self.request = request
         self.profile_edit.setEnabled(False)
@@ -341,7 +381,11 @@ class MotorParameterDialog(QDialog):
         except Exception as error:
             self.snapshot = None
             self.report_available = False
-            self.status.setText(f"操作回执在本次窗口，归档失败：{error}。请核对实际值，勿重复更新。")
+            self.repair.show_error(error)
+            detail = result.get("detail") or ""
+            state = {"updated": "已写入并回读", "checked": "检查已完成", "partial": "可能部分写入"}.get(
+                result.get("state"), "操作未确认")
+            self.status.setText(f"参数{state}。{detail} 归档失败。{error} 请先核对实际值。")
             return
         self.report_available = True
         self.snapshot = result if result["state"] == "checked" else None
@@ -363,7 +407,7 @@ class MotorParameterDialog(QDialog):
             if result.get("profile_version"):
                 label = "工位参数 " + result["profile_version"][:12] + " · 已按型号核对驱动编码量程"
             self.standard.setText(label)
-            self.standard.setToolTip(standard)
+            self.standard.setToolTip(standard + (" · " + result["profile_version"] if result.get("profile_version") else ""))
         else:
             self.standard.setText("本次回执缺少当前官网基准。请更新电脑后台后重新检查；当前仅可读取。")
             self.standard.setToolTip("")
@@ -393,6 +437,8 @@ class MotorParameterDialog(QDialog):
                 row_status = "扩展参数有差异"
             if row.get("profile_compatible") is False:
                 row_status += " · 驱动量程不匹配，仅可读"
+            if row.get("errors"):
+                row_status += " · " + str(row["errors"][0])
             cells += [str(row.get("can_timeout_ms", "未知")), row_status]
             for column, value in enumerate(cells, 1):
                 item = QTableWidgetItem(value)

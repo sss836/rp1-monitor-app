@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -155,7 +156,7 @@ class _CompletionDelegate(QStyledItemDelegate):
                 and index.flags() & Qt.ItemFlag.ItemIsUserCheckable and index.flags() & Qt.ItemFlag.ItemIsEnabled):
             role = Qt.ItemDataRole.CheckStateRole
             checked = Qt.CheckState(index.data(role)) == Qt.CheckState.Checked
-            return model.setData(index, Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked, role)
+            return model.setData(index, (Qt.CheckState.Unchecked if checked else Qt.CheckState.Checked).value, role)
         return super().editorEvent(event, model, option, index)
 
 
@@ -175,6 +176,80 @@ def create_factory_panel(source_provider, directory=None, deploy_context_provide
         return FactoryPanel(source_provider, directory, deploy_context_provider, free_test=free_test)
     except (OSError, sqlite3.Error, ValueError) as exc:
         return UnavailableFactoryPanel(exc)
+
+
+def _parameter_receipt_effect(request, result):
+    status = completed = None
+    note = ""
+    if result["state"] == "checked":
+        rows = result["rows"]
+        different = sum(row["status"] == "different" for row in rows)
+        unreadable = sum(row["status"] == "unreadable" for row in rows)
+        note = f"电机MIT量程检查：一致{len(rows)-different-unreadable}，差异{different}，未完成{unreadable}；固件版本与其他Pn参数未判定合规。"
+        if different or unreadable:
+            status, completed = ("fail" if different else "incomplete"), False
+    elif request["operation"] in {"update", "rewrite"}:
+        status, completed = "incomplete", False
+        note = f"电机量程更新：{result['state']}；需重新检查，未自动判定第1项通过。"
+    return note, status, completed
+
+
+def _link_pending_receipt(panel, sn, path, digest):
+    if sn != panel.sn or not sn or getattr(panel, "busy", False) or getattr(panel, "closing", False):
+        raise ValueError("请打开回执原 SN 并等待当前操作结束。")
+    parent = panel.store.directory
+    if (path.is_symlink() or path.parent.is_symlink() or path.parent.parent != parent
+            or path.parent.name not in {"motor-parameters", "motor-firmware"} or path.suffix != ".json"):
+        raise ValueError("回执位置与原工位不符。")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("回执内容有变化，已停止关联。")
+    data = json.loads(raw)
+    if data["sn"] != sn:
+        raise ValueError("回执与原 SN 不一致。")
+    request, result = data["request"], data["result"]
+    identity = panel.store.sn_identity(sn)
+    if identity and request.get("robot_id") and identity["robot_id"] != request["robot_id"]:
+        raise ValueError("回执中的机器人与此 SN 已绑定的机器人不一致。")
+    note, status, completed = ("", None, None)
+    if path.parent.name == "motor-parameters":
+        note, status, completed = _parameter_receipt_effect(request, result)
+    # Reusing the immutable receipt never re-enters the device workflow.
+    panel.store.attach_motor_receipt(sn, path, note=note, status=status, completed=completed, expected_sha256=digest)
+    marker = path.with_suffix(".unlinked")
+    if marker.is_file() and not marker.is_symlink() and marker.read_text().strip() == digest:
+        marker.unlink()
+    panel.refresh_local()
+    message = f"SN {sn} · 仅修复回执关联，未执行硬件操作。原件 {path}"
+    panel.notice.setText(message)
+    return message
+
+
+class _FactoryTabs(QTabWidget):
+    """Don't reserve the report's multi-screen height on unrelated tabs."""
+    def minimumSizeHint(self):
+        page = self.currentWidget()
+        if not page:
+            return super().minimumSizeHint()
+        size = page.minimumSizeHint().expandedTo(page.minimumSize())
+        height = max(size.height(), page.heightForWidth(max(1, self.width() - 4)))
+        size.setHeight(height + self.tabBar().sizeHint().height() + 8)
+        return size
+
+    def sizeHint(self):
+        return self.minimumSizeHint()
+
+    def heightForWidth(self, width):
+        page = self.currentWidget()
+        if not page:
+            return super().heightForWidth(width)
+        return max(self.minimumSizeHint().height(),
+                   page.heightForWidth(max(1, width - 4)) + self.tabBar().sizeHint().height() + 8)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.oldSize().width() != event.size().width():
+            self.updateGeometry()
 
 
 class FactoryPanel(QScrollArea):
@@ -211,6 +286,9 @@ class FactoryPanel(QScrollArea):
         self.remote_rows = []
         self.local_rows = []
         self.attachments = []
+        self._editing_key = None
+        self._edit_baseline = None
+        self._item_drafts = {}
         self.busy = False
         self.closing = False
         self.closed = False
@@ -228,10 +306,14 @@ class FactoryPanel(QScrollArea):
         """)
         page = QWidget()
         layout = QVBoxLayout(page)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(8)
         self.notice = _text("主控、标定、功能、运控分别测试。运控先开始记录，再到机器人端手动启动deploy，测试后读取数据。", label_type=_NoticeLabel)
         row = QHBoxLayout()
         self.sn_edit = QComboBox()
+        row.addWidget(_text("样品 SN" if not free_test else "临时记录"))
         self.sn_edit.setEditable(True)
+        self.sn_edit.lineEdit().setPlaceholderText("输入或扫描整机 SN")
         self.sn_edit.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.sn_edit.setPlaceholderText("输入或扫描整机SN")
         self.sn_edit.setAccessibleName("整机SN")
@@ -244,6 +326,7 @@ class FactoryPanel(QScrollArea):
             self.sn_edit.setPlaceholderText("选择已有临时记录")
         self.free_test_button = self._button(row, "新一轮自由测试" if free_test else "自由测试（无需 SN）",
                                              self.start_free_test)
+        self.free_test_button.setObjectName("factorySecondaryAction")
         self.model = QComboBox()
         self.model.addItem("RP1 · 24轴", 24)
         self.model.addItem("RP1 · 28轴", 28)
@@ -254,7 +337,9 @@ class FactoryPanel(QScrollArea):
         catalog_button.setObjectName("factorySecondaryAction")
         layout.addLayout(row)
         self.current_sn = _text("当前SN：未选择")
-        layout.addWidget(self.current_sn)
+        identity_strip = QHBoxLayout()
+        identity_strip.addWidget(self.current_sn, 1)
+        layout.addLayout(identity_strip)
 
         motion_connection = QWidget()
         connection_layout = QVBoxLayout(motion_connection)
@@ -293,35 +378,33 @@ class FactoryPanel(QScrollArea):
         self._button(buttons, "独立SSH连接", self.connect_ssh)
         form.addRow(buttons)
         connection_layout.addWidget(connection)
-        self.work_tabs = QTabWidget()
+        self.work_tabs = _FactoryTabs()
+        self.work_tabs.currentChanged.connect(self.work_tabs.updateGeometry)
         self.work_tabs.setObjectName("factoryTabs")
         self.work_tabs.tabBar().setObjectName("factoryTabBar")
-        layout.addWidget(self.work_tabs)
+        layout.addWidget(self.work_tabs, 1)
 
         record = QGroupBox("机器人本地测试记录")
         record.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         body = QVBoxLayout(record)
         body.setContentsMargins(0, 0, 0, 0)
-        body.setSpacing(12)
+        body.setSpacing(7)
         identity = QWidget()
         identity.setObjectName("factoryMotionIdentity")
         identity.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         identity_row = QHBoxLayout(identity)
-        identity_row.setContentsMargins(14, 9, 14, 9)
+        identity_row.setContentsMargins(0, 0, 0, 0)
+        identity_row.setSpacing(9)
         self.motion_sn_label = _text("未选择")
         self.motion_robot_label = _text("—")
         self.motion_connection_label = _text("未连接")
         self.motion_connection_label.setObjectName("factoryMotionConnection")
         for title, value in (("整机 SN", self.motion_sn_label), ("机器人", self.motion_robot_label)):
-            group = QVBoxLayout()
-            group.setSpacing(2)
             label = _text(title)
             label.setObjectName("factoryMotionCaption")
             value.setObjectName("factoryMotionIdentityValue")
-            group.addWidget(label)
-            group.addWidget(value)
-            group.setAlignment(Qt.AlignmentFlag.AlignTop)
-            identity_row.addLayout(group, 1)
+            identity_row.addWidget(label)
+            identity_row.addWidget(value, 1)
         identity_row.addWidget(self.motion_connection_label)
         body.addWidget(identity)
 
@@ -329,7 +412,7 @@ class FactoryPanel(QScrollArea):
         recording.setObjectName("factoryMotionCard")
         recording.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         recording_layout = QVBoxLayout(recording)
-        recording_layout.setContentsMargins(14, 12, 14, 12)
+        recording_layout.setContentsMargins(0, 0, 0, 0)
         recording_layout.setSpacing(10)
         recording_header = QHBoxLayout()
         self.motion_record_heading = _text("本轮记录")
@@ -355,32 +438,45 @@ class FactoryPanel(QScrollArea):
         entry.addWidget(_text("动作类型"))
         entry.addWidget(self.test_type)
         entry.addStretch(1)
-        recording_layout.addWidget(self.motion_type_options)
+        recording_header.insertWidget(1, self.motion_type_options)
         self.motion_type_options.hide()
 
         self.duration_label = _text("—")
         self.motion_valid_points = _text("—")
         self.motion_health_points = _text("—")
         self.motion_duration_caption = _text("记录时长（约）")
-        metrics = QHBoxLayout()
+        self.motion_segment = _text("—")
+        self.motion_metric_notes = []
+        band = QWidget()
+        band.setObjectName("factoryMotionMetrics")
+        metrics = QHBoxLayout(band)
+        metrics.setContentsMargins(15, 10, 15, 10)
+        metrics.setSpacing(13)
         for label, value in ((self.motion_duration_caption, self.duration_label),
                              (_text("运控有效点"), self.motion_valid_points),
-                             (_text("健康有效点"), self.motion_health_points)):
+                             (_text("健康有效点"), self.motion_health_points),
+                             (_text("当前片段"), self.motion_segment)):
             group = QVBoxLayout()
             group.setSpacing(2)
             label.setObjectName("factoryMotionCaption")
             value.setObjectName("factoryMotionValue")
             group.addWidget(label)
             group.addWidget(value)
+            note = _text("")
+            note.setObjectName("factoryMotionCaption")
+            self.motion_metric_notes.append(note)
+            group.addWidget(note)
             group.setAlignment(Qt.AlignmentFlag.AlignTop)
-            metrics.addLayout(group, 1)
-        recording_layout.addLayout(metrics)
+            metrics.addLayout(group, 5 if value is self.duration_label else 3)
+        band.setMinimumHeight(94)
+        self.motion_segment.setObjectName("factoryMotionId")
+        recording_layout.addWidget(band)
 
         actions = QHBoxLayout()
         self.start_button = self._button(actions, "开始记录", self.start_segment)
         self.read_button = self._button(actions, "结束记录并取回", self.read_data)
         self.read_button.setToolTip("结束并取回当前样品、机器人及测试项目的活动记录。")
-        actions.addStretch(1)
+        actions.insertWidget(0, _text("仅控制记录，策略由现场人员在机器人端手动启动。"), 1)
         advanced = QPushButton("高级设置")
         advanced.setCheckable(True)
         advanced.toggled.connect(motion_connection.setVisible)
@@ -393,7 +489,7 @@ class FactoryPanel(QScrollArea):
         self.motion_notice.setObjectName("factoryMotionNotice")
         self.motion_notice.setAccessibleName("动作日志连接、开始记录与导入结果")
         self.motion_notice.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        self.motion_notice.setStyleSheet("color:#294f86;background:#edf3ff;border:1px solid #cbdcf5;border-radius:6px;padding:8px;")
+        self.motion_notice.setText("取回后在“测试数据”查看曲线与关键统计，结论需人工核实。")
         self.notice.text_changed.connect(self.motion_notice.setText)
         recording_layout.addWidget(self.motion_notice)
         self.motion_recovery = QWidget()
@@ -429,14 +525,17 @@ class FactoryPanel(QScrollArea):
         history.setObjectName("factoryMotionCard")
         history.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         history_layout = QVBoxLayout(history)
-        history_layout.setContentsMargins(14, 12, 14, 12)
+        history_layout.setContentsMargins(0, 0, 0, 0)
         history_header = QHBoxLayout()
         history_label = _text("历史片段")
         history_label.setObjectName("factoryMotionHeading")
-        history_header.addWidget(history_label, 1)
+        history_header.addWidget(history_label)
+        self.history_counts = _text("等待连接")
+        self.history_counts.setObjectName("factoryMotionCaption")
+        history_header.addWidget(self.history_counts, 1)
         self.motion_history_button = self._button(history_header, "取回所选历史片段", self.import_motion_history)
         history_layout.addLayout(history_header)
-        self.remote_table = _table(["SN / 类型", "机器人 / 来源", "状态 / 片段ID", "有效点（健康 / 运动）"])
+        self.remote_table = _table(["SN / 类型", "机器人 / 来源", "状态 / 片段ID", "有效点（健康 / 运动）", "开始时间", "本机副本"])
         history_layout.addWidget(self.remote_table)
         body.addWidget(history)
         buttons = QHBoxLayout()
@@ -448,6 +547,8 @@ class FactoryPanel(QScrollArea):
         evidence = QGroupBox("电脑已保存日志（拔插网线不影响这些文件）")
         body = QVBoxLayout(evidence)
         self.local_table = _table(["类型 / 来源", "时间 / 状态", "片段ID", "有效点 / 缺失"])
+        self.local_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.local_table.setMaximumHeight(270)
         body.addWidget(self.local_table)
         controls = QHBoxLayout()
         self.metric_selector = QComboBox()
@@ -560,6 +661,10 @@ class FactoryPanel(QScrollArea):
         body.addLayout(controls)
         self.attachment_note = _text("可附现有工具导出的报告、标定记录和照片。")
         body.addWidget(self.attachment_note)
+        if not free_test:
+            repair = QPushButton("修复本机维护回执关联…")
+            repair.clicked.connect(self.repair_motor_receipt)
+            body.addWidget(repair)
         self.item.currentIndexChanged.connect(self.select_item)
         self.work_tabs.addTab(results, "临时结果" if free_test else "测试结果与报告")
         if not free_test:
@@ -570,12 +675,17 @@ class FactoryPanel(QScrollArea):
             from .desktop_robot_results import RobotResultsPanel
 
             self.robot_results = RobotResultsPanel(self)
-            layout.insertWidget(2, self.robot_results.status)
+            identity_strip.addWidget(self.robot_results.status, 2)
+            self.robot_results.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self.work_tabs.addTab(self.robot_results, "机器人最新结果")
             self.duration_timer.timeout.connect(self.robot_results.poll)
         layout.addWidget(self.notice)
-        layout.addWidget(_text(f"自由测试临时目录：{self.store.directory}" if free_test else
-                               f"本地目录：{self.store.directory}"))
+        self.storage_path = _text(f"自由测试临时目录：{self.store.directory}" if free_test else
+                                  f"本地目录：{self.store.directory}")
+        layout.addWidget(self.storage_path)
+        self.notice.hide()
+        self.storage_path.hide()
+        self.work_tabs.currentChanged.connect(self._fit_tab)
         if free_test:
             for button in (self.result_summary.export_button, self.result_summary.choose_directory_button,
                            self.result_summary.open_directory_button, self.result_summary.directory_label,
@@ -585,6 +695,12 @@ class FactoryPanel(QScrollArea):
         self.setWidget(page)
         self.select_stage(1)
         self.refresh_local()
+
+    def _fit_tab(self, index):
+        # Workbench views already show the current notice next to the action.
+        self.notice.setVisible(index != 0)
+        self.storage_path.setVisible(index != 0)
+        self.verticalScrollBar().setValue(0)
 
     def build_workflow(self, record):
         from .desktop_factory_workbench import FactoryWorkbench
@@ -791,7 +907,7 @@ class FactoryPanel(QScrollArea):
             self.notice.setText(str(exc))
             return
         model = self.model.currentData()
-        known = any(row["sn"] == sn for row in self.store.roster())
+        known = sn in self.store.sample_ids()
         if known:
             model = self.store.model_dof(sn)
         self._open_checked_sn(sn, model)
@@ -802,7 +918,7 @@ class FactoryPanel(QScrollArea):
             self.notice.setText(f"已连接机器人登记的样品 SN 为 {remote.sample}，请在本机测试记录中查看其他样品。")
             return
         try:
-            if sn not in {row["sn"] for row in self.store.roster()}:
+            if sn not in self.store.sample_ids():
                 self.store.set_model_dof(sn, model)
             rows = self.store.results(sn)
             if not any(row["history"] for row in rows) and not self.store.list_segments(sn):
@@ -865,9 +981,18 @@ class FactoryPanel(QScrollArea):
 
     def refresh_local(self):
         text = self.sn_edit.currentText()
-        self.sn_edit.clear()
-        self.sn_edit.addItems([row["sn"] for row in self.store.roster()])
-        self.sn_edit.setEditText(text)
+        choices = self.store.sample_ids()
+        if choices != [self.sn_edit.itemText(i) for i in range(self.sn_edit.count())]:
+            field = self.sn_edit.lineEdit()
+            cursor = field.cursorPosition()
+            previous = self.sn_edit.blockSignals(True)
+            try:
+                self.sn_edit.clear()
+                self.sn_edit.addItems(choices)
+                self.sn_edit.setEditText(text)
+                field.setCursorPosition(cursor)
+            finally:
+                self.sn_edit.blockSignals(previous)
         if not self.sn:
             if hasattr(self, "workbench"):
                 self.workbench.refresh_status([])
@@ -880,6 +1005,7 @@ class FactoryPanel(QScrollArea):
             from . import factory_deploy_revision as revision
             self.deploy_revision_label.setText("部署版本　" + revision.describe(revision.current(self.store, self.sn)))
         self.local_rows = self.store.list_segments(self.sn)
+        self._render_remote_rows(force=True)
         self.local_table.setRowCount(len(self.local_rows))
         for index, row in enumerate(self.local_rows):
             valid = row["valid_counts"]
@@ -1562,7 +1688,18 @@ class FactoryPanel(QScrollArea):
         for column, value in enumerate(values):
             table.setItem(row, column, QTableWidgetItem(str(value)))
 
+    def _edit_values(self):
+        return (self.status.currentData(), self.completed.isChecked(),
+                self.notes.toPlainText(), tuple(self.attachments))
+
     def select_item(self):
+        if self._editing_key:
+            values = self._edit_values()
+            if values != self._edit_baseline:
+                self._item_drafts[self._editing_key] = values
+            else:
+                self._item_drafts.pop(self._editing_key, None)
+        self._editing_key = None
         self.attachments = []
         self.functional_result_box.setVisible(self.item.currentData() == 4)
         self.attachment_note.setText("可附现有工具导出的报告、标定记录和照片。")
@@ -1572,6 +1709,16 @@ class FactoryPanel(QScrollArea):
             self.status.setCurrentIndex(self.status.findData(row["status"]))
             self.completed.setChecked(row["completed"])
             self.notes.setPlainText((row["latest"] or {}).get("notes", ""))
+            self._editing_key = self.sn, self.item.currentData()
+            self._edit_baseline = self._edit_values()
+            draft = self._item_drafts.get(self._editing_key)
+            if draft is not None:
+                status, completed, text, ids = draft
+                self.status.setCurrentIndex(self.status.findData(status))
+                self.completed.setChecked(completed)
+                self.notes.setPlainText(text)
+                self.attachments = list(ids)
+                self.attachment_note.setText(f"已恢复本窗口未保存草稿 · 待关联附件 {len(ids)} 个")
             self.update_model_controls()
 
     def use_current(self):
@@ -1727,18 +1874,7 @@ class FactoryPanel(QScrollArea):
             "motor-parameters", f"{request['request_id']}-{uuid4()}",
             dict(sn=sn, request=request, result=result, board_test_profile=profile),
         )
-        status = completed = None
-        note = ""
-        if result["state"] == "checked":
-            rows = result["rows"]
-            different = sum(row["status"] == "different" for row in rows)
-            unreadable = sum(row["status"] == "unreadable" for row in rows)
-            note = f"电机MIT量程检查：一致{len(rows)-different-unreadable}，差异{different}，未完成{unreadable}；固件版本与其他Pn参数未判定合规。"
-            if different or unreadable:
-                status, completed = ("fail" if different else "incomplete"), False
-        elif request["operation"] in {"update", "rewrite"}:
-            status, completed = "incomplete", False
-            note = f"电机量程更新：{result['state']}；需重新检查，未自动判定第1项通过。"
+        note, status, completed = _parameter_receipt_effect(request, result)
         self._attach_motor_receipt(sn, path, note=note, status=status, completed=completed)
         self.notice.setText(f"SN：{sn} · 电机参数记录已保存；" + (note or "原值先保存在电脑。"))
 
@@ -1759,16 +1895,72 @@ class FactoryPanel(QScrollArea):
         return path
 
     def _attach_motor_receipt(self, sn, path, *, note="", status=None, completed=None):
-        attachment = self.store.add_attachment(sn, 1, path)
-        previous = self.store.results(sn)[0]["latest"] or {}
-        if status is None:
-            status = previous.get("status", "incomplete")
-        if completed is None:
-            completed = previous.get("completed", False)
-        notes = previous.get("notes", "") + ("\n" + note if note else "")
-        self.store.save_result(sn, 1, status, notes, previous.get("segment_ids", []),
-                               [*previous.get("attachment_ids", []), attachment["attachment_id"]], completed=completed)
+        try:
+            self.store.attach_motor_receipt(sn, path, note=note, status=status, completed=completed)
+        except Exception as exc:
+            from .desktop_motor_parameters import ReceiptLinkError
+
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            marker = path.with_suffix(".unlinked")
+            hint = "可从「测试结果与报告」修复。"
+            try:
+                with marker.open("x") as stream:
+                    os.chmod(marker, 0o600)
+                    stream.write(digest)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except OSError:
+                hint = "待处理标记保存失败，请保留本窗口重试。"
+            error = ReceiptLinkError(
+                f"SN {sn} 的原始回执已保存到 {path}。关联失败（{exc}）。{hint}请勿重复写入。",
+                lambda: _link_pending_receipt(self, sn, path, digest),
+            )
+            self.notice.setText(str(error))
+            raise error from exc
         self.refresh_local()
+
+    def repair_motor_receipt(self):
+        sn = self.sn
+        if not sn or self.busy or self.closing:
+            self.notice.setText("请打开原 SN 并等待本机操作完成。")
+            return
+        try:
+            import logging
+
+            from .logging_setup import new_incident
+
+            choices = {}
+            damaged = []
+            for name in ("motor-firmware", "motor-parameters"):
+                directory = self.store.directory / name
+                if directory.is_symlink():
+                    continue
+                for marker in sorted(directory.glob("*.unlinked")):
+                    path = marker.with_suffix(".json")
+                    if path.is_symlink() or marker.is_symlink() or not path.is_file():
+                        continue
+                    try:
+                        data = json.loads(path.read_bytes())
+                        if not isinstance(data, dict) or not isinstance(data.get("result"), dict):
+                            raise ValueError("维护回执格式无效")
+                        if data.get("sn") == sn:
+                            state = data["result"].get("state", "未知")
+                            choices[f"{state} · {path}"] = (path, marker.read_text().strip())
+                    except (OSError, ValueError):
+                        incident = new_incident()
+                        damaged.append(incident)
+                        logging.getLogger("rp1.desktop").warning("desktop.unreadable_receipt",
+                                                               exc_info=True, extra={"incident": incident})
+            warning = f"另有 {len(damaged)} 份回执无法读取，保留原件（诊断编号 {damaged[0]}）。" if damaged else ""
+            if not choices:
+                self.notice.setText(f"SN {sn} 暂无可修复的维护回执。" + warning)
+                return
+            selected, ok = QInputDialog.getItem(self, "仅修复原回执关联", f"SN {sn} · 不执行硬件操作。{warning}",
+                                                 list(choices), 0, False)
+            if ok:
+                _link_pending_receipt(self, sn, *choices[selected])
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            self.notice.setText(f"关联未完成，请保留原回执。{exc}")
 
     def connected(self, value):
         client, identity, rows, tunnel = value
@@ -1914,11 +2106,23 @@ class FactoryPanel(QScrollArea):
         return [row for row in self.remote_rows
                 if row["state"] != "recording" and self._motion_row_key(row) == selection]
 
-    def _render_remote_rows(self):
+    def _render_remote_rows(self, *, force=False):
         rows = self._motion_history()
-        shown = getattr(self, "_motion_history_shown", [])
-        if rows == shown:
+        shown = getattr(self, "_motion_history_shown", None)
+        ready = self._motion_ready()
+        if not force and rows == shown and ready == getattr(self, "_history_ready", None):
             return
+        self._history_ready = ready
+        selection = self._motion_selection()
+        local_ids = {row["segment_id"] for row in self.local_rows if self._motion_row_key(row) == selection}
+        saved = sum(row["segment_id"] in local_ids for row in rows)
+        detail = f"已取回 {saved} 段　待取回 {len(rows) - saved} 段"
+        self.history_counts.setText(("上次确认 · " if not ready else "") + detail if rows else
+                                    "当前选择暂无片段" if ready else "等待连接核对")
+        if not force and rows == shown:
+            return
+        if shown is None:
+            shown = []
         index = self.remote_table.currentRow()
         selected = shown[index]["segment_id"] if 0 <= index < len(shown) else None
         self._motion_history_shown = rows
@@ -1927,7 +2131,16 @@ class FactoryPanel(QScrollArea):
         for index, row in enumerate(rows):
             valid = row["valid_counts"]
             state = states.get(row["state"], row["state"])
-            self._fill(self.remote_table, index, [f"{row['sn']} / {TYPES[row['test_type']]}", f"{row['robot_id']} / {row['source_kind']}", f"{state} / {row['segment_id']}", f"{valid.get('health',0)} / {valid.get('motion',0)}"])
+            started = datetime.fromisoformat(row["started_at"].replace("Z", "+00:00")).astimezone()
+            imported = row["segment_id"] in local_ids
+            self._fill(self.remote_table, index, [f"{row['sn']} / {TYPES[row['test_type']]}",
+                       f"{row['robot_id']} / {row['source_kind']}", f"{state} / {row['segment_id']}",
+                       f"{valid.get('health', '—')} / {valid.get('motion', '—')}", started.strftime("%m-%d %H:%M:%S"),
+                       "已取回" if imported else "待取回"])
+            for column in range(self.remote_table.columnCount()):
+                cell = self.remote_table.item(index, column)
+                cell.setToolTip(cell.text())
+            self.remote_table.item(index, 5).setForeground(QColor("#01836a" if imported else "#aa5707"))
             if row["segment_id"] == selected:
                 self.remote_table.selectRow(index)
 
@@ -1967,6 +2180,11 @@ class FactoryPanel(QScrollArea):
         self.motion_connection_label.setText("已连接 · 独立 SSH" if ready and self.tunnel else
                                              "已连接" if ready else "连接待确认" if self.identity else "等待连接")
         self.motion_state_label.setText(status)
+        state = "live" if ready and ours else "warn" if not ready or wrong_robot or active or self._motion_pending else ""
+        if state != self.motion_state_label.property("state"):
+            self.motion_state_label.setProperty("state", state)
+            self.motion_state_label.style().unpolish(self.motion_state_label)
+            self.motion_state_label.style().polish(self.motion_state_label)
         duration = "—"
         counts = {}
         if ours and self._motion_confirmed_wall is not None:
@@ -1983,6 +2201,24 @@ class FactoryPanel(QScrollArea):
             duration_caption = f"最后确认 {last_check}（约）"
         self.motion_duration_caption.setText(f"{duration_caption} · {requirement}")
         self.duration_label.setText(duration)
+        identifier = str(active["segment_id"]) if ours else ""
+        self.motion_segment.setText(identifier[:8] or "—")
+        self.motion_segment.setToolTip(identifier)
+        samples = active.get("sample_counts", {}) if ours else {}
+        self.motion_metric_notes[0].setText(start.astimezone().strftime("%H:%M:%S 开始")
+                                            if ours and self._motion_confirmed_wall is not None else "")
+        for i, channel in enumerate(("motion", "health"), start=1):
+            observed, good = samples.get(channel), counts.get(channel)
+            if observed is None or good is None:
+                note = ""
+            elif good > observed:
+                note = "计数待核对"
+            elif good == observed:
+                note = f"共 {observed:,} 个采样点"
+            else:
+                note = f"共 {observed:,} · 无效 {observed - good:,}"
+            self.motion_metric_notes[i].setText(note)
+        self.motion_metric_notes[3].setText(("尚未取回" if ready else "最后一次确认") if ours else "")
         self.motion_valid_points.setText(f"{counts['motion']:,}" if "motion" in counts else "—")
         self.motion_health_points.setText(f"{counts['health']:,}" if "health" in counts else "—")
         self.start_button.setEnabled(idle and ready and bool(self.sn) and supported and not wrong_robot
@@ -2374,6 +2610,13 @@ class FactoryPanel(QScrollArea):
             return
         sn, item = self.sn, self.item.currentData()
         def complete(result):
+            if self._editing_key != (sn, item):
+                old = self._item_drafts.get((sn, item))
+                if old is None:
+                    row = self.store.results(sn)[item - 1]
+                    old = (row["status"], row["completed"], (row["latest"] or {}).get("notes", ""), ())
+                self._item_drafts[sn, item] = (*old[:3], (*old[3], result["attachment_id"]))
+                return
             self.attachments.append(result["attachment_id"])
             self.attachment_note.setText(f"本项待保存附件{len(self.attachments)}个；已复制到本地，请保存人工结果关联。")
         self._job(lambda: self.store.add_attachment(sn, item, path), complete)
@@ -2392,8 +2635,14 @@ class FactoryPanel(QScrollArea):
         def operation():
             return self.store.save_result(sn, item, status, notes, segment_ids, attachments,
                                           completed=completed)
+        submitted = self._edit_values()
         def complete(saved):
-            self.attachments = []
+            if self._item_drafts.get((sn, item)) == submitted:
+                self._item_drafts.pop((sn, item))
+            if self._editing_key == (sn, item) and submitted == self._edit_values():
+                self.attachments = []
+                self._edit_baseline = self._edit_values()
+                self.attachment_note.setText("本项已保存，附件已关联。")
             self.refresh_local()
             self.notice.setText("人工结果已追加保存，历史结果保留。" +
                                 ("功能子项缺少明确结论，未标记完成。" if completed and not saved["completed"] else "缺失和未验证项在报告中保留。"))

@@ -4,6 +4,20 @@
 
 在上位机的「角度与标定」打开标零流程并核对机器人身份、SSH 绑定和机型。确认现场条件后，上位机使用机器人已安装的构建工具，优先复用与当前源码和安装产物匹配的记录。需要构建时，以普通机器人账号编译并写入记录。若运控、标零或其他电机工具仍在运行，退出这些工具后再开始。
 
+## SYS-005、SYS-006 与 Windows 压缩包
+
+`calibration_preflight.py` 在机器人上读取部署目录的文件。旧版直接比较文件字节，Windows 的 CRLF 比 Linux 的 LF 多一个回车字节，内容相同也可能被拒绝。
+
+- 对 `scripts/set_zero.py`、24/28 轴标零 YAML、RP1.3.4 配套 `robot.yaml` 和 LRO 的 `.cpp`、`.hpp`，先查原始 SHA-256。若未命中，只在内存中将 CRLF 换成 LF，再和原有审查值比较。允许混合换行，保留缩进、尾空格、空行、文件末尾换行和编码差异。不会改写任何部署文件。
+- 使用命中的审查值识别旧版或 RP1.3.4。原来的偏移配对、路径、进程、CAN、机型和二次确认检查继续执行。仍提示“重新审查”时按终端中的文件路径核对部署版本和内容，不能把现场文件的新哈希直接加入白名单。
+- `calibration_runtime.py` 对有 `.git` 的工作区继续按 Git 索引及子模块清点。仅在根目录没有 `.git` 时扫描解压目录，排除根目录的 `build/`、`install/`、`log/`，不套用 Git 忽略规则。请使用可信且完整的源码包，包含 motors、imu、inference 及所需子模块源码和本地依赖。嵌套 Git 元数据、源码符号链接、空的必需子模块或损坏的 Git 工作区会阻止核验。目录清点不证明 Git 提交号，也不会改变“同步部署版本”的校验规则。
+- 构建记录、安装产物、采集端工具和 ZIP 内文件仍按原始字节核对。已有构建后再改换行，可能要求重新核对或补编译。电机控制、限位动作等接口继续要求原始字节与审查版本一致。
+- 使用包含本修复的上位机后，须在允许维护的窗口通过「设备设置 → 机器人采集端管理」更新配套工具。即使采集程序版本号相同，仍需核对工具包。上位机的 `calibration.py` 会核对两个远端工具的原始 SHA-256，不匹配时拒绝执行。
+
+SYS-006 标零位复查使用上位机随 SSH 发送的只读工具。`joint_angle_monitor._read_binding` 在首次读取和每轮采样前，分别通过 `postzero_reader.load_configuration` 和 `calibration_mapping.encoder_observation_mapping` 核对标零 YAML、机器人配置以及关节换算相关的 C++ 源码和头文件。只读角度监控与 SYS-006 共用这条路径。先按原字节匹配，仅在未命中时尝试将 CRLF 转为 LF。界面和记录沿用命中的已审查版本，偏移、机型或映射不匹配仍会阻止继续采样。策略增益版本的只读换算仍然不授权电机控制。
+
+离线回归可运行 `python -m pytest -q tests/test_calibration_revision_preflight.py tests/test_calibration_diagnostics.py tests/test_sys006_line_endings.py tests/test_zero_reference_end_to_end.py`。这些测试使用合成脚本和配置，仅验证预检与构建记录判定，不启动标定或连接设备。
+
 ## 在机器人终端拉取并编译
 
 退出运控、标零和其他电机工具后，用机器人普通账号执行。以下命令用于 `/home/robo/roboparty_deploy` 尚未建立的情况。

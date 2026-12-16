@@ -11,8 +11,10 @@ pytest.importorskip("PySide6")
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from rp1_monitor import motor_firmware, motor_parameters, motor_parameters_remote as remote
+from rp1_monitor import motor_firmware, motor_parameters
+from rp1_monitor import motor_parameters_remote as remote
 from rp1_monitor.desktop_motor_maintenance import MotorMaintenancePanel
+
 
 @pytest.fixture(scope="module")
 def app():
@@ -154,3 +156,88 @@ def test_edit_profile_without_connection_and_reopen_by_model(app, tmp_path, monk
     reopened.models.setCurrentIndex(1)
     assert reopened.table.item(index, 1).text() == "385"
     reopened.close()
+
+
+@pytest.mark.parametrize("page_name", ["parameters", "firmware"])
+def test_receipt_repair_is_local_bound_and_idempotent(app, tmp_path, monkeypatch, page_name):
+    from contextlib import closing
+    from types import MethodType, SimpleNamespace
+
+    from PySide6.QtWidgets import QInputDialog, QLabel
+
+    from rp1_monitor.desktop_factory import FactoryPanel
+    from rp1_monitor.factory_store import FactoryStore
+
+    with closing(FactoryStore(tmp_path / "data")) as store:
+        store.set_model_dof("S01", 24)
+        store.save_result("S01", 1, "pass", "已核实", completed=True)
+        factory = SimpleNamespace(store=store, sn="S01", board_profile_values={}, notice=QLabel(),
+                                  refresh_local=lambda: None)
+        for name in ("_write_motor_receipt", "_attach_motor_receipt", "save_motor_parameter_report",
+                     "save_motor_firmware_report"):
+            setattr(factory, name, MethodType(getattr(FactoryPanel, name), factory))
+        panel = MotorMaintenancePanel()
+        panel.configure(dict(robot_id="test-robot", target="robo@fake"), factory.sn, 24,
+                        factory.save_motor_parameter_report, save_firmware_report=factory.save_motor_firmware_report)
+        panel.show_section(page_name)
+        panel.show()
+        page = getattr(panel, page_name)
+        page.request = {"operation": "check", "request_id": "demo", "robot_id": "test-robot"}
+
+        def fail(*a, **kw):
+            raise OSError("合成关联故障")
+
+        monkeypatch.setattr(motor_parameters, "perform", lambda *a: pytest.fail("unexpected parameter I/O"))
+        monkeypatch.setattr(motor_firmware, "perform", lambda *a: pytest.fail("unexpected firmware I/O"))
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "save_result", fail)
+            page.complete({"state": "completed" if page_name == "firmware" else "checked", "rows": []})
+        path, = store.directory.glob("motor-*/*.json")
+        raw = path.read_bytes()
+        assert str(path) in page.status.text() and page.repair.isVisible()
+        factory.sn = "S02"
+        page.repair.click()
+        assert "原 SN" in page.status.text()
+        factory.sn = "S01"
+        path.write_bytes(raw + b" ")
+        page.repair.click()
+        assert "变化" in page.status.text() and not store.results("S01")[0]["latest"]["attachment_ids"]
+        path.write_bytes(raw)
+        retry = page.repair.pending[0]
+        page.repair.click()
+        assert "仅修复" in page.status.text() and page.repair.isHidden()
+        retry()
+        # A different failed receipt survives closing the maintenance panel. Retry via the report page.
+        panel.close()
+        page.request = dict(page.request, request_id="reopen")
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "save_result", fail)
+            page.complete({"state": "unknown", "detail": "未确认原操作"})
+        marker, = store.directory.glob("motor-*/*.unlinked")
+        reopened = SimpleNamespace(store=store, sn="S01", notice=QLabel(), busy=False, closing=False,
+                                   refresh_local=lambda: None)
+        monkeypatch.setattr(QInputDialog, "getItem", lambda *args: (args[3][0], True))
+        broken = marker.with_name("broken.unlinked")
+        broken.write_text("unreadable")
+        broken.with_suffix(".json").write_text("{")
+        FactoryPanel.repair_motor_receipt(reopened)
+        assert broken.exists()
+        assert "仅修复" in reopened.notice.text() and not marker.exists()
+        result = store.results("S01")[0]["latest"]
+        assert len(result["attachment_ids"]) == 2 and result["status"] == "pass"
+        assert path.read_bytes() == raw and not path.with_suffix(".unlinked").exists()
+        panel.close()
+
+
+def test_receipt_change_during_manual_repair_is_rejected(tmp_path):
+    from contextlib import closing
+
+    from rp1_monitor.factory_store import FactoryStore
+
+    receipt = tmp_path / "test.json"
+    receipt.write_text('{"sn":"S01"}')
+    with closing(FactoryStore(tmp_path / "local")) as store:
+        store.set_model_dof("S01", 24)
+        with pytest.raises(ValueError, match="有变化"):
+            store.attach_motor_receipt("S01", receipt, expected_sha256="0" * 64)
+        assert store.db.execute("SELECT count(*) FROM attachments").fetchone()[0] == 0
