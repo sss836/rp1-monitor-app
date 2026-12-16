@@ -35,7 +35,7 @@
     el('refresh-curves').disabled = false;
   }
   function fallbackMetric(key) {
-    const tail = key.split('.').pop(), names = {motor_temperature: ['电机温度', '°C'], mos_temperature: ['MOS温度', '°C'], temperature: ['温度', '°C'], torque: ['上报力矩', 'N·m'], voltage: ['反馈电压', 'V'], current: ['电流', 'A'], soc: ['电量', '%'], position: ['反馈位置', 'rad'], velocity: ['反馈速度', 'rad/s'], tracking_rms: ['配对跟踪 RMS', 'rad'], policy_target: ['策略目标', 'rad']};
+    const tail = key.split('.').pop(), names = {motor_temperature: ['电机温度', '°C'], mos_temperature: ['MOS温度', '°C'], temperature: ['温度', '°C'], torque: ['关节 effort', '单位待核'], voltage: ['反馈电压', 'V'], current: ['电流', 'A'], soc: ['电量', '%'], position: ['反馈位置', 'rad'], velocity: ['反馈速度', 'rad/s'], tracking_rms: ['配对跟踪 RMS', 'rad'], policy_target: ['策略目标', 'rad']};
     const [name, unit] = names[tail] || [tail, ''];
     const prefix = key.startsWith('joint.') ? `关节 ${key.split('.')[1]} · ` : key.startsWith('battery.') ? '电池 · ' : '';
     return {key, label: prefix + name, unit};

@@ -33,7 +33,7 @@ def test_raw_monitor_runs_past_three_rounds_and_expires(monkeypatch, tmp_path, m
         session.ingest(event)
 
     monkeypatch.setattr(reader, "restrict_affinity", lambda: [1])
-    monkeypatch.setattr(reader, "load_configuration", lambda _: (motors, CONFIGURATION_SHA256[dof]))
+    monkeypatch.setattr(reader, "load_configuration", lambda _, **kwargs: (motors, CONFIGURATION_SHA256[dof]))
     monkeypatch.setattr(reader, "open_can", lambda *args: SimpleNamespace(close=lambda: None, setsockopt=lambda *a: None))
     monkeypatch.setattr(reader, "emit", receive)
     monkeypatch.setattr(reader, "MOTOR_CONTROL_LOCK", str(tmp_path / "reader.lock"))

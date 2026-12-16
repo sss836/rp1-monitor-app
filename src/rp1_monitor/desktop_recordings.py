@@ -242,7 +242,7 @@ class RecordingsPanel(QWidget):
         right_metrics.addWidget(self.search)
         presets = QGridLayout()
         self.presets = []
-        for i, (title, quantity) in enumerate((("温度", "temperature"), ("力矩", "torque"), ("SOC", "soc"), ("关节电压", "voltage"), ("电池电流", "current"))):
+        for i, (title, quantity) in enumerate((("温度", "temperature"), ("effort", "torque"), ("SOC", "soc"), ("关节电压", "voltage"), ("电池电流", "current"))):
             b = QPushButton(title)
             b.setObjectName("secondary")
             b.clicked.connect(lambda checked=False, q=quantity: self.preset(q))

@@ -10,7 +10,7 @@ from .calibration_mapping import version_bound_mapping
 from .joint_angle_monitor import ANKLE_SKEW_NS, RAW_FLOAT32_MAX, SESSION_LIMIT_NS, valid_raw_utc
 from .postzero import CONFIGURATION_SHA256 as CONFIGURATION_SHA256
 from .postzero import MAX_LINE_BYTES, _pairs, read_event, validate_session_id
-from .postzero_reader import supported_zero
+from .postzero_reader import supported_observation
 from .ssh_transport import parse_ssh_target
 
 MAX_STDOUT_BYTES = 512 * 1024
@@ -103,7 +103,7 @@ class _JointMonitorEvents:
             raise ValueError("无法识别角度反馈事件")
         if kind == "metadata":
             verified = (self.dof == 24 and rp24.digest(event["rp_profile"]) == event.get("configuration_sha256")
-                        if extra else supported_zero(self.dof, event.get("configuration_sha256")))
+                        if extra else supported_observation(self.dof, event.get("configuration_sha256")))
             if (self.metadata or self.failed or type(event.get("dof")) is not int or event["dof"] != self.dof
                     or event.get("joint_names") != self.binding["joint_names"]
                     or not verified):

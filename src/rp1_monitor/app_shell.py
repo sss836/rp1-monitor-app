@@ -407,7 +407,7 @@ class AppMonitorWindow(MonitorWindow):
         self.shell_ready = True
         self.motor_table.cellActivated.connect(self.activate_motor_temperature)
         self.motor_table.setToolTip("双击关节或按Enter，查看电机/MOS曲线与告警时间")
-        self.group.setCurrentIndex(5)
+        self.group.setCurrentText("温度 / °C")
         self.render_health(None)
 
     def home_page(self):

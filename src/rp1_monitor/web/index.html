@@ -162,10 +162,10 @@
       </div>
     </section>
     <section class="page-panel component-page" data-page-panel="joints" hidden aria-labelledby="joints-page-title">
-      <div class="component-page-heading"><div><h2 id="joints-page-title">逐关节运行状态</h2><p>从完整关节配置选择测点。上报力矩、温度与统计保留来源，不推断缺失的关节状态。</p></div><a class="component-page-link" href="./robots" data-page="temperature">逐关节热成像 <span aria-hidden="true">↗</span></a></div>
+      <div class="component-page-heading"><div><h2 id="joints-page-title">逐关节运行状态</h2><p>从完整关节配置选择测点。关节 effort、温度与统计保留来源，不推断缺失的关节状态。</p></div><a class="component-page-link" href="./robots" data-page="temperature">逐关节热成像 <span aria-hidden="true">↗</span></a></div>
       <div class="component-controls"><div class="component-joint-field"><label for="joints-page-select">当前关节</label><select id="joints-page-select"><option value="">等待关节配置</option></select></div><div><label for="joints-range">时间范围</label><select id="joints-range"><option value="600">最近 10 分钟</option><option value="3600">最近 1 小时</option></select></div><button id="joints-refresh" type="button">刷新数据</button></div>
       <p id="joints-status" class="component-page-status" role="status">等待查询当前机器人的观测数据。</p>
-      <div class="component-kpis component-kpis-joints"><article><span class="label">当前电机温度</span><strong id="joints-page-temperature">—</strong><small>按当前选择的关节读取</small></article><article><span class="label">当前 MOS 温度</span><strong id="joints-page-mos">—</strong><small>驱动功率器件上报温度</small></article><article><span class="label">当前上报力矩</span><strong id="joints-page-torque">—</strong><small>反馈观测，非策略目标</small></article><article><span class="label">策略目标跟踪 RMS（所选时段）</span><strong id="joints-page-rms">—</strong><small id="joints-rms-note">同批反馈位置与策略目标误差；需有效配对样本，非最终电机目标</small></article><article><span class="label">电机 / MOS 最高温（时段）</span><strong id="joints-page-temperature-max">—</strong><small>所选时段已上报温度摘要的最大值</small></article><article><span class="label">力矩绝对峰值（时段）</span><strong id="joints-page-torque-peak">—</strong><small>所选时段上报力矩的绝对峰值</small></article></div>
+      <div class="component-kpis component-kpis-joints"><article><span class="label">当前电机温度</span><strong id="joints-page-temperature">—</strong><small>按当前选择的关节读取</small></article><article><span class="label">当前 MOS 温度</span><strong id="joints-page-mos">—</strong><small>驱动功率器件上报温度</small></article><article><span class="label">当前关节 effort</span><strong id="joints-page-torque">—</strong><small>反馈观测，非策略目标</small></article><article><span class="label">策略目标跟踪 RMS（所选时段）</span><strong id="joints-page-rms">—</strong><small id="joints-rms-note">同批反馈位置与策略目标误差；需有效配对样本，非最终电机目标</small></article><article><span class="label">电机 / MOS 最高温（时段）</span><strong id="joints-page-temperature-max">—</strong><small>所选时段已上报温度摘要的最大值</small></article><article><span class="label">effort 绝对峰值（时段）</span><strong id="joints-page-torque-peak">—</strong><small>所选时段关节 effort的绝对峰值</small></article></div>
       <div class="component-chart-grid">
         <section class="panel component-chart-panel" aria-labelledby="joints-temperature-title">
           <div class="component-chart-heading"><div><h3 id="joints-temperature-title">电机温度</h3><span class="component-chart-subtitle">°C · 每秒摘要，非完整高频曲线</span></div></div>
@@ -180,9 +180,9 @@
           <p id="joints-mos-empty" class="component-chart-empty">尚无所选范围的观测，缺失值保持未知。</p><p id="joints-mos-resolution" class="component-chart-resolution">等待查询</p>
         </section>
         <section class="panel component-chart-panel" aria-labelledby="joints-torque-title">
-          <div class="component-chart-heading"><div><h3 id="joints-torque-title">上报力矩</h3><span class="component-chart-subtitle">N·m · 每秒摘要，非完整高频曲线</span></div></div>
+          <div class="component-chart-heading"><div><h3 id="joints-torque-title">关节 effort</h3><span class="component-chart-subtitle">单位待核 · 每秒摘要，非完整高频曲线</span></div></div>
           <div class="chart-legend"><span class="legend-line">窗口最后值</span><span class="legend-range">窗口极值</span></div>
-          <svg id="joints-torque-chart" class="component-chart" viewBox="0 0 560 250" role="img" aria-label="上报力矩历史摘要曲线"></svg>
+          <svg id="joints-torque-chart" class="component-chart" viewBox="0 0 560 250" role="img" aria-label="关节 effort历史摘要曲线"></svg>
           <p id="joints-torque-empty" class="component-chart-empty">尚无所选范围的观测，缺失值保持未知。</p><p id="joints-torque-resolution" class="component-chart-resolution">等待查询</p>
         </section>
         <section class="panel component-chart-panel" aria-labelledby="joints-rms-title">
@@ -256,7 +256,7 @@
       </section>
     
       <details class="inspector-section"><summary>关节实时状态 <span>反馈、策略目标与温度</span></summary>
-<section class="panel joints-panel"><div class="panel-heading"><div><span class="eyebrow">JOINT FEEDBACK</span><h2>关节实时状态</h2></div><span class="muted">规范索引与 ROS 名称 · 物理映射待实机核对</span></div><div class="table-scroll"><table><thead><tr><th>关节索引</th><th>反馈位置 <small>rad</small></th><th>反馈速度 <small>rad/s</small></th><th>上报力矩 <small>N·m</small></th><th>策略目标 <small>rad</small></th><th>电机温度 <small>°C</small></th><th>MOS温度 <small>°C</small></th><th>原始故障码</th></tr></thead><tbody id="joints-body"></tbody></table></div></section>
+<section class="panel joints-panel"><div class="panel-heading"><div><span class="eyebrow">JOINT FEEDBACK</span><h2>关节实时状态</h2></div><span class="muted">规范索引与 ROS 名称 · 物理映射待实机核对</span></div><div class="table-scroll"><table><thead><tr><th>关节索引</th><th>反馈位置 <small>rad</small></th><th>反馈速度 <small>rad/s</small></th><th>关节 effort <small>单位待核</small></th><th>策略目标 <small>rad</small></th><th>电机温度 <small>°C</small></th><th>MOS温度 <small>°C</small></th><th>原始故障码</th></tr></thead><tbody id="joints-body"></tbody></table></div></section>
       </details>
     </section>
     <section class="page-panel" data-page-panel="processes" hidden aria-label="核心进程">

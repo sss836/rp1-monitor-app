@@ -19,7 +19,7 @@ from uuid import UUID
 
 from .manual_calibration_check import validate_report as validate_manual_report
 from .postzero_reader import CONFIGURATIONS as CONFIGURATIONS
-from .postzero_reader import QUERY_TIMEOUT_NS, supported_zero
+from .postzero_reader import QUERY_TIMEOUT_NS, supported_observation
 from .ssh_transport import parse_ssh_target
 
 PASSWORD_PROMPT = b"RP1_MOTOR_CONTROL_SUDO_PASSWORD:"
@@ -38,7 +38,7 @@ def helper_source():
     sources = []
     for name in ("calibration_runtime", "rp24", "postzero_reader", "gentle_motion", "torque_estimation",
                  "motor_trajectory", "calibration_mapping", "preparation_gains", "preparation_control", "calibration_check",
-                 "manual_check_plan", "manual_calibration_check"):
+                 "manual_check_plan", "manual_calibration_check", "software_zero"):
         source = (root / (name + ".py")).read_text(encoding="utf-8")
         sources.append(
             f"module = types.ModuleType({name!r})\n"
@@ -189,7 +189,7 @@ def validate_event(raw, session_id, dof):
     if kind == "metadata":
         motors = event.get("motors")
         if (event.get("dof") != dof or event.get("position_basis") != "motor_output_sdk_rad"
-                or not supported_zero(dof, event.get("configuration_sha256"))
+                or not supported_observation(dof, event.get("configuration_sha256"))
                 or not isinstance(motors, list) or len(motors) != dof):
             raise MotorControlError("控制端机型或配置不匹配")
         identities = set()
@@ -207,17 +207,24 @@ def validate_event(raw, session_id, dof):
             identities.add(identity)
     elif kind == "feedback":
         if (not _numbers(event.get("positions_rad"), dof)
+                or ("feedback_time" in event and not _numbers([event["feedback_time"]], 1))
                 or not _numbers(event.get("torques_nm"), dof)
                 or type(event.get("enabled")) is not bool
                 or type(event.get("progress")) not in (int, float)
                 or not math.isfinite(event["progress"]) or not 0 <= event["progress"] <= 1):
             raise MotorControlError("实时电机反馈缺失或数值无效")
+    elif kind == "software_zero":
+        if (event.get("phase") not in ("approach", "settle", "hold")
+                or not _numbers(event.get("angles_deg"), dof)
+                or not _numbers([event.get("progress"), event.get("remaining_s")], 2)
+                or not 0 <= event["progress"] <= 1 or not 0 <= event["remaining_s"] <= 30):
+            raise MotorControlError("一键零位回执无效")
     elif kind == "encoder_position":
         _validate_encoder_position(event, dof)
     elif kind == "joint_encoder_positions":
         _validate_joint_encoder_positions(event, dof)
     elif kind == "state":
-        if event.get("state") not in {"ready", "enabled", "preparing", "prepared", "running", "disabled", "stopping", "fault"}:
+        if event.get("state") not in {"ready", "enabled", "preparing", "prepared", "running", "disabled", "stopping", "fault", "zeroing"}:
             raise MotorControlError("未知电机控制状态")
     elif kind == "manual_state":
         try:
@@ -504,7 +511,7 @@ def run_motor_session(connection, password, dof, session_id, on_event, commands,
                     value = None
                 if value:
                     if value.get("command") not in {"enable", "disable", "run", "stop",
-                                                     "prepare_check", "check", "continue_check", "manual_check",
+                                                     "prepare_check", "check", "continue_check", "manual_check", "software_zero",
                                                      "manual_pause", "manual_retest", "manual_skip", "manual_confirm_pin",
                                                      "read_encoder", "read_joint_encoders"}:
                         raise MotorControlError("桌面控制命令无效")

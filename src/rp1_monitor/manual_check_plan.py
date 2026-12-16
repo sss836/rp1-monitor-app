@@ -10,9 +10,9 @@ import hashlib
 import json
 import math
 if __package__:
-    from .calibration_mapping import RP134_ZERO, RP134_OFFSETS
+    from .calibration_mapping import HIP_OFFSETS, HIP_ZERO, RP134_ZERO, RP134_OFFSETS
 else:  # In-memory SSH helper.
-    from calibration_mapping import RP134_ZERO, RP134_OFFSETS
+    from calibration_mapping import HIP_OFFSETS, HIP_ZERO, RP134_ZERO, RP134_OFFSETS
 
 
 # Derived once from the version-bound deploy offsets/closed-chain mapping and
@@ -62,11 +62,12 @@ def legacy_pin_manual_plan(dof):
 def builtin_manual_plan(dof, configuration_sha256=None):
     plan = legacy_pin_manual_plan(dof)
     plan.pop("plan_sha256")
-    if configuration_sha256 == RP134_ZERO[dof]:
+    if configuration_sha256 in (RP134_ZERO[dof], HIP_ZERO[dof]):
+        offsets = HIP_OFFSETS if configuration_sha256 == HIP_ZERO[dof] else RP134_OFFSETS
         plan["zero_configuration_sha256"] = configuration_sha256
         for row in plan["outcomes"]:
-            if row["joint"] in RP134_OFFSETS:
-                radians = RP134_OFFSETS[row["joint"]]
+            if row["joint"] in offsets:
+                radians = offsets[row["joint"]]
                 limits = plan["original_ranges_rad"][row["joint_index"]]
                 zero_stop = limits[0 if row["zero_direction"] == "lower" else 1]
                 row["zero_pose_deg"] = math.degrees(radians)

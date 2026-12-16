@@ -8,7 +8,7 @@ import json
 import shlex
 from pathlib import Path
 
-from .postzero_reader import LEGACY_ZERO, RP134_ROBOT, RP134_ZERO
+from .postzero_reader import HIP_INTERFACE, HIP_ROBOT, HIP_ZERO, LEGACY_ZERO, RP134_ROBOT, RP134_ZERO
 from .ssh_transport import parse_ssh_target
 
 CALIBRATION_ROOT = "/home/robo/roboparty_deploy"
@@ -58,8 +58,10 @@ def run():
     except FileNotFoundError as error:
         raise ValueError("机器人尚未安装配套标定工具，请更新一次机器人采集端") from error
     source=Path(ROBOT_CONFIG)
-    installed = (Path(ROOT) / "install/roboparty_inference/share/roboparty_inference/robots"
-                 / source.parent.name / "robot.yaml")
+    prefix = Path(ROOT) / "install"
+    if not (prefix / "share/roboparty_inference").exists():
+        prefix = prefix / "roboparty_inference"
+    installed = prefix / "share/roboparty_inference/robots" / source.parent.name / "robot.yaml"
     if source.exists() or source.is_symlink() or installed.exists() or installed.is_symlink():
         import yaml
         try:
@@ -107,6 +109,9 @@ def preflight_parameters(robot_id, dof=24):
         "CONFIG_SHA256": CALIBRATION_CONFIG_SHA256 if dof == 24 else CALIBRATION_CONFIG_28_SHA256,
         "NEW_CONFIG_SHA256": RP134_ZERO[dof],
         "NEW_ROBOT_SHA256": RP134_ROBOT[dof],
+        "HIP_CONFIG_SHA256": HIP_ZERO[dof],
+        "HIP_ROBOT_SHA256": HIP_ROBOT[dof],
+        "HIP_INTERFACE_SHA256": HIP_INTERFACE,
         "ROBOT_CONFIG": CALIBRATION_ROOT + "/src/inference/robots/"
                         + ("rp1_24dof" if dof == 24 else "rp1") + "/robot.yaml",
         "CONFIRMATION": f"CALIBRATE {dof}",

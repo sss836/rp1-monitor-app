@@ -162,3 +162,50 @@ def test_git_still_uses_index_and_ignore_rules(unpacked_deploy):
     assert "ignored.py" not in sources
     assert "src/inference/CMakeLists.txt" in sources
     assert sources["new.py"] == hashlib.sha256(b"pass\r\n").hexdigest()
+
+
+def test_merged_install_requires_package_evidence(tmp_path, monkeypatch):
+    from rp1_monitor import rp24
+    from rp1_monitor.factory_deploy_revision import validate, describe
+    monkeypatch.setattr(runtime, "_MERGED_ROOT", tmp_path)
+    root = tmp_path / "install"
+    (root / "share/roboparty_inference").mkdir(parents=True)
+    assert rp24.inference_prefix(tmp_path) == root
+    paths = runtime._artifact_paths(tmp_path)
+    assert all(path.is_relative_to(root / "lib") for path in paths.values())
+    for p in paths.values():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"simulated")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps(dict(bundle_version="20261203+ci.26-1", arch="arm64", ros_distro="jazzy")))
+    files = [*paths.values(), manifest]
+    verification = b""
+
+    def fake(args, **kwargs):
+        if "--control-show" in args:
+            data = "\n".join("a"*32 + "  " + str(p)[1:] for p in files)
+        elif "-W" in args:
+            data = "install ok installed 20261203+ci.26-1 arm64"
+        else:
+            assert "--verify" in args
+            data = verification
+        return subprocess.CompletedProcess(args, 0, data, b"")
+
+    monkeypatch.setattr(subprocess, "run", fake)
+    result = runtime.verify_runtime_receipt(tmp_path)
+    assert result["status"] == "code_built" and result["hardware_ready"] is False
+    verification = b"changed"
+    assert runtime.verify_runtime_receipt(tmp_path)["status"] == "needs_build"
+    verification = b""
+    files.pop()
+    assert runtime.verify_runtime_receipt(tmp_path)["status"] == "needs_build"
+    with pytest.raises(ValueError, match="合并安装"):
+        runtime._build_runtime(tmp_path)
+    (root / "roboparty_inference").mkdir()
+    with pytest.raises(ValueError, match="冲突"):
+        rp24.inference_prefix(tmp_path)
+    value = dict(source="deb", commit_id=None, config_sha256={"rp1": "a"*64},
+                 version="20261203+ci.26-1", architecture="arm64")
+    assert "待复核" in describe(validate(value))
+    with pytest.raises(ValueError):
+        validate(dict(value, commit_id="a"*40))

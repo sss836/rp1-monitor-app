@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import UUID
 
 from . import rp24
-from .postzero_reader import LEGACY_ZERO, supported_zero
+from .postzero_reader import LEGACY_ZERO, supported_observation
 
 CONFIGURATION_SHA256 = LEGACY_ZERO
 
@@ -117,7 +117,7 @@ def validate_metadata(event, dof=None, session_id=None, capture_mode=None):
         if (event["dof"] != 24 or rp24.digest(profile) != event.get("configuration_sha256")
                 or event.get("motors") != rp24.entries(profile)):
             raise ValueError("自研 RP 机型、总线或配置摘要不一致")
-    elif not supported_zero(event["dof"], event.get("configuration_sha256")):
+    elif not supported_observation(event["dof"], event.get("configuration_sha256")):
         raise ValueError("复查配置哈希无效")
     _integer(event.get("started_monotonic_ns"), 1, 2**63 - 1)
     affinity = event.get("affinity")

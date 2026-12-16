@@ -28,13 +28,40 @@ FIELDS = (
 KIN = ("motor_sign", "urdf2motor", "close_chain_motor_idx")
 
 
-def _file(root, relative):
+def inference_prefix(root):
+    """Resolve one colcon layout. A mixed tree has no trustworthy active prefix."""
+    install = root / "install"
+    marker = install / ".colcon_install_layout"
+    layout = marker.read_text().strip() if marker.is_file() else None
+    if marker.is_symlink() or layout not in (None, "isolated", "merged"):
+        raise ValueError("无法识别 Deploy 安装布局")
+    isolated = install / "roboparty_inference"
+    merged = install / "share/roboparty_inference"
+    if (layout == "merged" or merged.exists() or merged.is_symlink()):
+        if isolated.exists() or isolated.is_symlink() or layout == "isolated":
+            raise ValueError("Deploy 安装布局冲突，无法确认生效配置")
+        return install
+    return isolated
 
+
+def installed_robot(root, model):
+    prefix = inference_prefix(root)
+    installed = prefix / "share/roboparty_inference/robots" / model / "robot.yaml"
+    source = root / "src/inference/robots" / model / "robot.yaml"
+    if installed.exists() or installed.is_symlink():
+        if (not installed.is_file() or installed.resolve(strict=True) not in {installed, source}
+                or installed.stat().st_size > 262144):
+            raise ValueError("Deploy 安装配置路径无效")
+    elif prefix.exists() or (root / "install/.colcon_install_layout").exists():
+        raise ValueError("Deploy 安装目录缺少对应的24/28轴机型配置")
+    return installed
+
+
+def _file(root, relative):
     path = root / relative
-    source = root / (ROBOT if relative == INSTALLED else ROBOT.replace("rp1_24dof", "rp1"))
     expected = {path}
-    if relative in (INSTALLED, INSTALLED.replace("rp1_24dof", "rp1")):
-        expected.add(source)
+    if relative.startswith("install/"):
+        expected.add(root / "src/inference/robots" / path.parent.name / "robot.yaml")
     if (
         not path.is_file()
         or path.resolve(strict=True) not in expected
@@ -162,7 +189,7 @@ def load(root, dof, *, for_zero=False):
     if type(dof) is not int or dof not in (24, 28):
         raise ValueError("电机轴数无效")
     rel = ROBOT if dof == 24 else ROBOT.replace("rp1_24dof", "rp1")
-    installed = INSTALLED if dof == 24 else INSTALLED.replace("rp1_24dof", "rp1")
+    installed = installed_robot(root, Path(rel).parent.name).relative_to(root).as_posix()
     if not (root / rel).exists() and not (root / rel).is_symlink():
         if (root / installed).exists() or (root / installed).is_symlink() or for_zero:
             raise ValueError("找不到 Deploy 源机型配置，无法确认协议")
@@ -182,6 +209,8 @@ def load(root, dof, *, for_zero=False):
                 ["LRO"] * 4,
             ):
                 raise ValueError("已安装与源码电机协议不一致")
+            if inst.get("motors") != motors or inst.get("robot") != robot.get("robot"):
+                raise ValueError("LRO 源码与安装目录电机配置或关节映射不一致")
         return None
     if dof != 24:
         raise ValueError("自研 RP 只支持 24 轴")

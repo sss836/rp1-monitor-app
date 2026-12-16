@@ -33,6 +33,7 @@ try:
     from . import motor_trajectory as trajectory
     from . import postzero_reader as reader
     from .gentle_motion import SmoothMove
+    from .software_zero import SoftwareZero
     from .preparation_control import PreparationController, interpolate_gains
     from .preparation_gains import preparation_gain_profile
     from .torque_estimation import estimate_output_torque
@@ -45,6 +46,7 @@ except ImportError:  # Explicit modules supplied by the SSH bootstrap.
     import motor_trajectory as trajectory
     import postzero_reader as reader
     from gentle_motion import SmoothMove
+    from software_zero import SoftwareZero
     from preparation_control import PreparationController, interpolate_gains
     from preparation_gains import preparation_gain_profile
     from torque_estimation import estimate_output_torque
@@ -145,7 +147,7 @@ class InputPump:
                     self.stop.set()
                 elif name == "disable":
                     self.disable_requested.set()
-                elif name in {"enable", "run", "prepare_check", "check", "continue_check",
+                elif name in {"enable", "run", "software_zero", "prepare_check", "check", "continue_check",
                               "manual_check", "manual_pause", "manual_retest", "manual_skip", "manual_confirm_pin",
                               "read_encoder", "read_joint_encoders"}:
                     self.commands.put_nowait(command)
@@ -407,7 +409,9 @@ class MotorDriver:
             raise ValueError("手动阻尼Kd须在0至0.5之间")
         root = Path(reader.ROOT)
         version = "python%d.%d" % sys.version_info[:2]
-        site = root / "install/roboparty_motors/lib" / version / "site-packages"
+        install = root / "install"
+        prefix = install if reader.rp24.inference_prefix(root) == install else install / "roboparty_motors"
+        site = prefix / "lib" / version / "site-packages"
         if not site.is_dir():
             raise ValueError("已有deploy电机SDK不存在，请先独立构建；此入口不会安装")
         # Native SDK RX/TX threads explicitly choose ROBOT_CAN_CPU and can
@@ -416,8 +420,11 @@ class MotorDriver:
         if not cpus:
             raise ValueError("没有可用的非CPU0控制核")
         os.environ["ROBOT_CAN_CPU"] = str(7 if 7 in cpus else max(cpus))
+        expected = verifier._artifact_paths(root)["motors_py"].resolve(strict=True)
         sys.path.insert(0, str(site))
         sdk = importlib.import_module("motors_py")
+        if Path(sdk.__file__).resolve(strict=True) != expected:
+            raise ValueError("电机 SDK 加载路径与核对的构建产物不一致")
         self.feedback = CanFeedback(self.entries)
         groups = {}
         for entry in self.entries:
@@ -562,6 +569,7 @@ class ControlSession:
         self.manual_run_id = None
         self._last_encoder_query = float("-inf")
         self.encoder_mapping = encoder_mapping
+        self.inspection_mapping = self.digest = self.zero = None
 
     def state(self, state, message):
         self.emit({"type": "state", "state": state, "message": message})
@@ -586,6 +594,7 @@ class ControlSession:
         self.driver.command(positions, **gains)
 
     def disable(self):
+        self.zero = None
         self.state("stopping", "正在结束目标发送并发送失能指令")
         if self.manual_engine is not None:
             self.manual_engine.interrupt("控制会话结束；本轮记录保留，未完成项目不判通过")
@@ -612,7 +621,13 @@ class ControlSession:
 
     def handle(self, command):
         name = command.get("command")
-        if name == "read_encoder":
+        if self.zero is not None:
+            raise ValueError("一键零位执行中，不能叠加其他操作")
+        if self.digest == reader.HIP_ZERO[self.dof] and name in {"run", "prepare_check", "check", "continue_check"}:
+            raise ValueError("新版髋偏航配置未开放其他轨迹")
+        if name == "software_zero":
+            self._start_zero(command)
+        elif name == "read_encoder":
             self._read_encoder(command)
         elif name == "read_joint_encoders":
             self._read_joint_encoders(command)
@@ -722,7 +737,7 @@ class ControlSession:
         if now - self._last_encoder_query < reader.QUERY_TIMEOUT_NS / 1_000_000_000:
             raise ValueError("位置读取过于频繁，请稍后再试")
         self._last_encoder_query = now
-        if reader.load_configuration(self.dof)[0] != self.motors:
+        if reader.load_configuration(self.dof, inspection=True)[0] != self.motors:
             raise ValueError("控制会话中电机配置发生改变")
         check_other_writers(check_cancel=control.check)
         return control
@@ -797,6 +812,46 @@ class ControlSession:
         logical, _ = joint_mapping.motor_to_logical(positions, torques, mapping)
         return plan, options, mapping, positions, logical
 
+    def _start_zero(self, command):
+        if (not self.enabled or self.plan or self.manual_engine or self.preparation
+                or self.check_engine or self.check_handoff or not self.inspection_mapping):
+            raise ValueError("一键零位需要空闲、已使能且映射已核对的标定会话")
+        if (set(command) != {"session_id", "command", "confirmed", "digest", "start", "feedback_time"}
+                or command["confirmed"] is not True or command["digest"] != self.digest
+                or type(command["feedback_time"]) not in (int, float)
+                or not 0 <= self.clock() - command["feedback_time"] <= 1.0):
+            raise ValueError("一键零位确认无效或已超时")
+        if reader.load_configuration(self.dof, inspection=True) != (self.motors, self.digest):
+            raise ValueError("会话中电机配置已改变")
+        validate_driver_sources(reader.ROOT)
+        verified = joint_mapping.version_bound_mapping(
+            self.dof, self.motors, root=reader.ROOT, configuration_sha256=self.digest, inspection=True)
+        if verified != self.inspection_mapping:
+            raise ValueError("标定检查映射发生变化")
+        self.control.check()
+        positions, torques = self.driver.feedback.snapshot()
+        if self.clock() - command["feedback_time"] > 1.0:
+            raise ValueError("一键零位确认超时")
+        start = command["start"]
+        if (not isinstance(start, list) or len(start) != self.dof
+                or any(type(x) not in (int, float) or not math.isfinite(x)
+                       or abs(x - y) > math.radians(1) for x, y in zip(start, positions))):
+            raise ValueError("确认后起始姿态已变化，未开始回位")
+        self.zero = SoftwareZero(verified, self.digest, positions, torques, self.clock(), self.damping_kd)
+        self.state("zeroing", "正在低速回到软件零位")
+
+    def _tick_zero(self, now, positions, torques):
+        zero = self.zero
+        target, kp, kd = zero.step(now, positions, torques)
+        if zero.remaining <= 0:
+            self.disable()
+            return
+        self._send_target(target, kp=kp, kd=kd)
+        if now - self.last_emit >= 0.2:
+            self.last_emit = now
+            self.emit(dict(type="software_zero", phase=zero.phase, progress=zero.progress,
+                           remaining_s=zero.remaining, angles_deg=list(map(math.degrees, zero.actual))))
+
     def _start_manual(self, command):
         if (not self.enabled or self.plan or self.check_engine is not None
                 or self.manual_engine is not None and self.manual_engine.phase != "complete"
@@ -806,7 +861,8 @@ class ControlSession:
             raise ValueError("请先核对关节映射和本次限位参考")
         plan = manual_check_plan.validate_manual_plan(command.get("plan"), self.dof)
         self.tick()
-        mapping = joint_mapping.version_bound_mapping(self.dof, self.motors, root=reader.ROOT)
+        mapping = joint_mapping.version_bound_mapping(
+            self.dof, self.motors, root=reader.ROOT, configuration_sha256=self.digest, inspection=True)
         if plan["zero_configuration_sha256"] not in mapping["source_sha256"].values():
             raise ValueError("人工检查计划与当前标零配置不符")
         self.tick()
@@ -1312,6 +1368,9 @@ class ControlSession:
         self.last_tick = now
         if abort_torque_nm is not None and any(abs(value) >= abort_torque_nm for value in torques):
             raise ValueError("姿态准备电机输出力矩达到本次中止值")
+        if self.zero is not None:
+            self._tick_zero(now, positions, torques)
+            return
         if self.manual_engine is not None:
             self._tick_manual(now, positions, torques)
             return
@@ -1349,7 +1408,7 @@ class ControlSession:
         if now - self.last_emit >= 0.2:
             self.last_emit = now
             self.emit({"type": "feedback", "positions_rad": positions, "torques_nm": torques,
-                       "progress": progress, "enabled": self.enabled})
+                       "progress": progress, "enabled": self.enabled, "feedback_time": now})
 
 
 def run_session(dof, session_id):
@@ -1366,9 +1425,10 @@ def run_session(dof, session_id):
         control.start()  # Every helper/SDK thread inherits the non-CPU0 affinity.
         lock = acquire_lock()
         check_other_writers()
-        motors, digest = reader.load_configuration(dof)
+        motors, digest = reader.load_configuration(dof, inspection=True)
         try:
-            mapping = joint_mapping.version_bound_mapping(dof, motors, root=reader.ROOT)
+            mapping = joint_mapping.version_bound_mapping(
+                dof, motors, root=reader.ROOT, configuration_sha256=digest, inspection=True)
             check_ready, check_reason = True, ""
             mapping_summary = {"rows": mapping["rows"], "joint_names": mapping["joint_names"]}
         except (OSError, ValueError) as error:
@@ -1388,6 +1448,8 @@ def run_session(dof, session_id):
         if report["status"] != "code_built":
             raise ValueError("现有驱动缺少匹配的构建记录，请先独立构建：" + "；".join(report["reasons"]))
         session = ControlSession(motors, dof, control, emit, encoder_mapping=encoder_mapping)
+        session.digest = digest
+        session.inspection_mapping = mapping if check_ready else None
         session.state("ready", "配置核对完成；尚未导入SDK、使能或发送电机指令")
         began, next_tick = time.monotonic(), time.monotonic()
         last_process_check = began
@@ -1418,7 +1480,7 @@ def run_session(dof, session_id):
             if command:
                 if command["command"] == "enable":
                     check_other_writers()
-                    if reader.load_configuration(dof)[1] != digest:
+                    if not check_ready or reader.load_configuration(dof, inspection=True)[1] != digest:
                         raise ValueError("控制会话中配置发生改变")
                 try:
                     session.handle(command)

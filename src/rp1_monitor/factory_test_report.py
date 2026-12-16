@@ -172,7 +172,7 @@ def _motion(store, segment, motion_files):
         torque.append((label, stat.get("unit"), *(_number(stat.get(k)) if stat["valid"] else None
                                                 for k in ("minimum", "mean", "maximum")),
                        stat["valid"], stat["missing"], status))
-    parts.append("<h4>逐关节上报力矩</h4>")
+    parts.append("<h4>逐关节上报力矩通道（ROS effort）</h4><p>归档单位按原件保留。此字段为关节反馈，实际物理单位待核，不作为实测力矩判定。</p>")
     parts.append(_table(("关节", "归档单位", "最小值", "均值", "最大值", "有效次数", "缺失次数", "证据状态"),
                         torque, "", "stats"))
     if report.get("exception_windows"):

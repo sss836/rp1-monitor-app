@@ -71,7 +71,7 @@ def metric_spec(key: str) -> dict[str, str]:
         label, unit = {
             "position": ("反馈位置", "rad"),
             "velocity": ("反馈速度", "rad/s"),
-            "torque": ("上报力矩", "N·m"),
+            "torque": ("关节 effort", "单位待核"),
             "policy_target": ("策略目标", "rad"),
             "tracking_rms": ("反馈相对策略目标误差 RMS（同采样配对）", "rad"),
             "motor_temperature": ("电机温度", "°C"),

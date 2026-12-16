@@ -51,6 +51,7 @@ def load_bundle(path=None):
 def _command(request, vendor):
     validate_request(request)
     module_sources = {
+        "rp1_monitor.rp24": Path(__file__).with_name("rp24.py").read_bytes(),
         "rp1_monitor.motor_parameters_remote": Path(__file__).with_name("motor_parameters_remote.py").read_bytes(),
         "rp1_monitor.motor_firmware_remote": Path(__file__).with_name("motor_firmware_remote.py").read_bytes(),
     }

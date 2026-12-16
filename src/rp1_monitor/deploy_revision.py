@@ -107,6 +107,24 @@ def _raise_walk_error(error):
     raise error
 
 
+def deb_observation(root):
+    if root != Path("/home/robo/roboparty_deploy") or not (root / "install/share/roboparty_inference").is_dir():
+        return {"commit_id": None, "source": "missing"}
+    result = subprocess.run(
+        ["/usr/bin/dpkg-query", "-W", "-f=${Status}\\t${Version}\\t${Architecture}", "roboparty-deploy"],
+        capture_output=True, text=True, timeout=8, check=False)
+    fields = result.stdout.strip().split("\t")
+    if result.returncode or len(fields) != 3 or fields[0] != "install ok installed":
+        return {"commit_id": None, "source": "missing"}
+    digests = {}
+    for model in ("rp1_24dof", "rp1"):
+        path = root / "install/share/roboparty_inference/robots" / model / "robot.yaml"
+        if path.is_file() and path.resolve().is_relative_to(root) and path.stat().st_size <= 262144:
+            digests[model] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {"commit_id": None, "source": "deb", "version": fields[1], "architecture": fields[2],
+            "config_sha256": digests}
+
+
 def inspect(directory):
     root = Path(directory)
     if root.is_symlink() or not root.is_dir():
@@ -119,7 +137,7 @@ def inspect(directory):
                 return {"commit_id": None, "source": "missing"}
     marker = root / MARKER
     if not os.path.lexists(marker):
-        return {"commit_id": None, "source": "missing"}
+        return deb_observation(root)
     try:
         if not stat.S_ISREG(marker.lstat().st_mode):
             raise ValueError("无效清单")

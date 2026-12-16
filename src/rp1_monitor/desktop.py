@@ -52,6 +52,7 @@ from .desktop_theme import DIALOG_STYLE, install_light_theme
 from .health_view import build_health
 from .joint_display import indexed_joint_name, reported_joints
 from .models import metric_max_age_ms
+from .imu_attitude import ATTITUDE, attitude_degrees
 
 _PROBES = set()
 _RETIRED_READERS = set()
@@ -438,9 +439,10 @@ class MonitorWindow(QMainWindow):
             [
                 "位置与策略目标 / rad",
                 "关节速度 / rad/s",
-                "上报力矩 / N·m",
+                "effort / 单位待核",
                 "IMU角速度 / rad/s",
                 "IMU四元数",
+                "IMU姿态角 / °",
                 "温度 / °C",
                 "电池电压 / V",
                 "电池电流 / A",
@@ -492,6 +494,20 @@ class MonitorWindow(QMainWindow):
         chart_caption.setObjectName("subtitle")
         chart_header.addWidget(chart_caption)
         right_layout.addLayout(chart_header)
+        attitude_row = QHBoxLayout()
+        attitude_row.addWidget(QLabel("IMU 姿态"))
+        self.attitude_labels = {}
+        for key, title in ATTITUDE.items():
+            label = QLabel()
+            label.setAccessibleName(title)
+            label.setToolTip("由 IMU 四元数按 ZYX 换算，相对于上报参考系。偏航绕 Z，横滚绕 X，俯仰绕 Y。"
+                             "俯仰为 ±90° 时偏航与横滚无法独立确定。缺失或过期显示 —。")
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            label.setStyleSheet("background:#eef4ff;color:#234274;padding:5px;border-radius:5px;font-weight:600;")
+            attitude_row.addWidget(label, 1)
+            self.attitude_labels[key] = label
+        self.render_attitude()
+        right_layout.addLayout(attitude_row)
         pg.setConfigOptions(antialias=False, background="#ffffff", foreground="#576c88")
         self.plot = pg.PlotWidget()
         self.plot.showGrid(x=True, y=True, alpha=0.08)
@@ -503,7 +519,7 @@ class MonitorWindow(QMainWindow):
         right_layout.addWidget(self.joint_feedback_title)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(
-            ["关节索引", "位置 / rad", "速度 / rad/s", "上报力矩 / N·m", "策略目标 / rad"]
+            ["关节索引", "位置 / rad", "速度 / rad/s", "effort / 单位待核", "策略目标 / rad"]
         )
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
@@ -1261,6 +1277,7 @@ class MonitorWindow(QMainWindow):
                 self.thermal_dialog.close()
             self.last_frame = None
             self.last_received = 0
+            self.render_attitude()
             self.health_expired = False
             self.render_health(None)
             self.joint_inspection_panel.mark_disconnected()
@@ -1357,6 +1374,7 @@ class MonitorWindow(QMainWindow):
         self.ssh_password.clear()
         self.last_received = 0
         self.last_frame = None
+        self.render_attitude()
         self._buffer_resume = True
         self.health_expired = False
         self.connect_button.setEnabled(True)
@@ -1430,7 +1448,8 @@ class MonitorWindow(QMainWindow):
         self.metric_list.blockSignals(True)
         self.metric_list.clear()
         group = self.group.currentIndex()
-        candidates = []
+        candidates = ([{"key": key, "label": title + " / °"} for key, title in ATTITUDE.items()]
+                      if group == 5 else [])
         for entry in self.catalog:
             key = entry["key"]
             match = (
@@ -1444,21 +1463,21 @@ class MonitorWindow(QMainWindow):
                 or (group == 3 and key.startswith("imu.angular_velocity."))
                 or (group == 4 and key.startswith("imu.quaternion."))
                 or (
-                    group == 5
+                    group == 6
                     and key.endswith((".temperature", ".motor_temperature", ".mos_temperature"))
                 )
-                or (group == 6 and key == "battery.voltage")
-                or (group == 7 and key == "battery.current")
-                or (group == 8 and key in {"battery.soc", "host.cpu.usage", "host.memory.usage"})
-                or (group == 9 and key.startswith("process.") and key.endswith(".cpu_percent"))
-                or (group == 10 and key.startswith("process.") and key.endswith(".rss_mib"))
-                or (group == 11 and key.startswith("process.") and key.endswith(".threads"))
+                or (group == 7 and key == "battery.voltage")
+                or (group == 8 and key == "battery.current")
+                or (group == 9 and key in {"battery.soc", "host.cpu.usage", "host.memory.usage"})
+                or (group == 10 and key.startswith("process.") and key.endswith(".cpu_percent"))
+                or (group == 11 and key.startswith("process.") and key.endswith(".rss_mib"))
+                or (group == 12 and key.startswith("process.") and key.endswith(".threads"))
                 or (
-                    group == 12
+                    group == 13
                     and key.startswith("process.")
                     and key.endswith(".observed_restarts")
                 )
-                or (group == 13 and key.startswith("process.") and key.endswith(".alive"))
+                or (group == 14 and key.startswith("process.") and key.endswith(".alive"))
             )
             if match:
                 candidates.append(entry)
@@ -1477,11 +1496,18 @@ class MonitorWindow(QMainWindow):
             item.setToolTip(label)
             item.setData(Qt.ItemDataRole.UserRole, entry["key"])
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            selected = key in checked if checked is not None else index < 2
+            selected = key in checked if checked is not None else index < (3 if group == 5 else 2)
             item.setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
             self.metric_list.addItem(item)
         self.metric_list.blockSignals(False)
         self.redraw()
+
+    def render_attitude(self, frame=None, elapsed_ms=0):
+        angles = attitude_degrees(frame, elapsed_ms)
+        for (key, title), angle in zip(ATTITUDE.items(), angles):
+            value = "—" if angle is None else f"{angle:z.2f}°"
+            self.attitude_labels[key].setText(f"{title}   {value}")
+        return angles
 
     def on_frame(self, frame):
         self.joint_inspection_panel.set_frame(frame)
@@ -1573,7 +1599,12 @@ class MonitorWindow(QMainWindow):
         values = frame["values"]
         ages = frame.get("ages_ms", {})
         connected = frame.get("upload", {}).get("collector_connected", True)
-        for key in self.buffers.keys() | values.keys():
+        for key, angle in zip(ATTITUDE, self.render_attitude(frame)):
+            buf = self.buffers[key]
+            if angle is not None and buf and abs(buf[-1][1] - angle) > 180:
+                buf.append((timestamp, np.nan))  # Do not draw across the ±180° wrap.
+            buf.append((timestamp, np.nan if angle is None else angle))
+        for key in (self.buffers.keys() | values.keys()) - ATTITUDE.keys():
             value = values.get(key)
             age = ages.get(key)
             valid = (
@@ -1668,6 +1699,8 @@ class MonitorWindow(QMainWindow):
         self.plot.setXRange(-60, 0, padding=0)
 
     def check_stale(self):
+        if self.reader and self.last_received:
+            self.render_attitude(self.last_frame, max(0, time.monotonic() - self.last_received) * 1000)
         if self.reader and self.last_received and time.monotonic() - self.last_received > 2:
             self.connection_label.setText("预览已过期 · 当前健康数据不可用")
             if not self.health_expired:

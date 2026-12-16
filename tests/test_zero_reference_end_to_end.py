@@ -7,7 +7,7 @@ import pytest
 import math
 
 from rp1_monitor import calibration_mapping, joint_angle_monitor
-from rp1_monitor.postzero_reader import RP134_ZERO
+from rp1_monitor.postzero_reader import HIP_ZERO, RP134_ZERO
 from rp1_monitor.factory_store import FactoryStore
 from rp1_monitor.postzero import CONFIGURATION_SHA256
 from rp1_monitor.postzero_transport import _JointMonitorEvents
@@ -15,11 +15,11 @@ from rp1_monitor.zero_reference_check import ZeroReferenceCheck
 
 
 @pytest.mark.parametrize("dof", [24, 28])
-@pytest.mark.parametrize("revision", ["legacy", "RP1.3.4"])
+@pytest.mark.parametrize("revision", ["legacy", "RP1.3.4", "hip"])
 def test_recheck_from_stream_and_archive_independently(tmp_path, dof, revision):
     sn, robot = "TEST-ZERO", "RP1-TEST-REPLAY"
     session = str(uuid4())
-    digest = (RP134_ZERO if revision == "RP1.3.4" else CONFIGURATION_SHA256)[dof]
+    digest = {"legacy": CONFIGURATION_SHA256, "RP1.3.4": RP134_ZERO, "hip": HIP_ZERO}[revision][dof]
     binding = calibration_mapping._encoder_observation_binding(
         calibration_mapping.version_bound_mapping(dof, configuration_sha256=digest), policy_gains=False
     )
@@ -53,7 +53,7 @@ def test_recheck_from_stream_and_archive_independently(tmp_path, dof, revision):
     assert report["phase"] == "complete"
     assert all(row["status"] == "passed" and row["sample_count"] == 3 for row in report["results"])
     by_joint = {row["joint"]: row for row in report["results"]}
-    knee, wrist = (0.0374, 2.5879) if revision == "RP1.3.4" else (0.0723, 2.7881)
+    knee, wrist = (0.0374, 2.5879) if revision != "legacy" else (0.0723, 2.7881)
     for name, radians in (("left_knee", knee), ("right_knee", -knee),
                           ("left_wrist_roll", wrist), ("right_wrist_roll", -wrist)):
         assert by_joint[name + "_joint"]["logical_reference_deg"] == pytest.approx(math.degrees(radians))

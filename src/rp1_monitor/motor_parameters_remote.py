@@ -18,6 +18,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
+if __package__:
+    from .rp24 import inference_prefix, installed_robot
+else:
+    from rp24 import inference_prefix, installed_robot
+
 ROOT = Path("/home/robo/roboparty_deploy")
 # Official LRO table pinned to the motors submodule of deploy main 95be350.
 PARAMETER_STANDARD = "roboparty_motors@a5c930a06a1648c2bc15c2c83ad0512ee9185258"
@@ -201,7 +206,7 @@ def configuration(dof):
 
     robot = "rp1_24dof" if dof == 24 else "rp1"
     source = ROOT / "src/inference/robots" / robot / "robot.yaml"
-    installed = ROOT / "install/roboparty_inference/share/roboparty_inference/robots" / robot / "robot.yaml"
+    installed = installed_robot(ROOT, robot)
     raw = source.read_bytes()
     motors = yaml.safe_load(raw)["motors"]
     drivers = motors.get("motor_type")
@@ -233,7 +238,9 @@ def configuration(dof):
         offset += count
     if len({row["address"] for row in targets}) != dof:
         raise ValueError("电机地址重复")
-    executable = ROOT / "install/roboparty_inference/lib/roboparty_inference/inference_node"
+    executable = inference_prefix(ROOT) / "lib/roboparty_inference/inference_node"
+    if not executable.resolve(strict=True).is_relative_to(ROOT):
+        raise ValueError("Deploy 推理产物路径超出安装目录")
     binary_hash, limits = compiled_limits(executable, ROOT / "src/motors/src/drivers/lro")
     return targets, hashlib.sha256(raw).hexdigest(), binary_hash, limits
 

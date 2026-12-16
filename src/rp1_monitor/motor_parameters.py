@@ -15,7 +15,10 @@ from .ssh_transport import parse_ssh_target
 
 def command(request):
     request = validate_request(dict(request))
-    source = Path(__file__).with_name("motor_parameters_remote.py").read_text()
+    layout = Path(__file__).with_name("rp24.py").read_text()
+    source = ("import sys,types\nsys.modules['rp24']=types.ModuleType('rp24')\n"
+              + f"exec(compile({layout!r}, '<rp24>', 'exec'), sys.modules['rp24'].__dict__)\n"
+              + Path(__file__).with_name("motor_parameters_remote.py").read_text())
     source += "\nentry(" + repr(request) + ")\n"
     return shlex.join(["sudo", "-S", "-p", "RP1_PARAMETER_SUDO:", "--", "/usr/bin/taskset",
                        "-c", "1-3,7", "/usr/bin/nice", "-n", "10", "/usr/bin/python3", "-B", "-u", "-c", source])

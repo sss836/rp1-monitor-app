@@ -34,7 +34,7 @@ def observation(dof, *, allow_crlf=False):
     profile = rp24.load(ROOT, dof)
     if profile is not None:
         return rp24.entries(profile), rp24.digest(profile), profile
-    motors, digest = load_configuration(dof, allow_crlf=True) if allow_crlf else load_configuration(dof)
+    motors, digest = load_configuration(dof, allow_crlf=allow_crlf, inspection=True)
     return motors, digest, None
 
 
@@ -55,6 +55,22 @@ RP134_ROBOT = {
     24: "cd9dd7fd1abec8c593c2f8619e9be79d98e8412b8a8df9552878b0114605d2f4",
     28: "77f70675c864ed6ff0309d07da40c746b95991dce5bf67a092fbb19f88593a65",
 }
+
+
+# Deploy 3199d57 / inference fe97848. Keep independent of arbitrary trajectory commands.
+HIP_ZERO = {
+    24: "e4c7d88de7ae21f75c829945aec44ba2018364439b2c9d33c31fb80a5cd4c526",
+    28: "2f4814e666d4d99eb9cf9f3779e3237eefd4a0e499efdef1a4418d2a03620e22",
+}
+HIP_ROBOT = {
+    24: "9c9894269184f33e1915f7ae1fe51386ec3cdff38525192a5070e76ee7b978f0",
+    28: "ed69b5d5524db4dbd32f39cf846ad51c70b58ae86712c7dcb5914168969a7d18",
+}
+HIP_INTERFACE = "c64b305d0a3bad3b47e41453886ffc8b3ca62eb0bd4a968a3d2ecc14dfc7a901"
+
+
+def supported_observation(dof, digest):
+    return supported_zero(dof, digest) or (dof in HIP_ZERO and digest == HIP_ZERO[dof])
 
 
 def supported_zero(dof, digest):
@@ -104,7 +120,7 @@ def reviewed_text_digest(raw, expected, *, allow_crlf=False):
     return None
 
 
-def load_configuration(dof, *, allow_crlf=False):
+def load_configuration(dof, *, allow_crlf=False, inspection=False):
     if type(dof) is not int or dof not in CONFIGURATIONS:
         raise ValueError("仅支持24或28电机配置")
     if rp24.load(ROOT, dof) is not None:
@@ -114,9 +130,24 @@ def load_configuration(dof, *, allow_crlf=False):
     if not path.is_file() or str(path.resolve()) != filename:
         raise ValueError("配置文件路径与审查版本不符")
     raw = path.read_bytes()
-    digest = reviewed_text_digest(raw, (expected, RP134_ZERO[dof]), allow_crlf=allow_crlf)
+    revisions = (expected, RP134_ZERO[dof])
+    if inspection:
+        revisions += (HIP_ZERO[dof],)
+    digest = reviewed_text_digest(raw, revisions, allow_crlf=allow_crlf)
     if digest is None:
         raise ValueError("标零配置SHA256与审查版本不符")
+    robot = Path(ROOT) / "src/inference/robots" / ("rp1_24dof" if dof == 24 else "rp1") / "robot.yaml"
+    if digest == HIP_ZERO[dof] or robot.exists():
+        if robot.resolve() != robot or not robot.is_file():
+            raise ValueError("推理配置路径与审查版本不符")
+        latest = reviewed_text_digest(robot.read_bytes(), (HIP_ROBOT[dof],), allow_crlf=True)
+        if (digest == HIP_ZERO[dof]) != bool(latest):
+            raise ValueError("髋偏航标零配置与推理配置版本不一致")
+        if latest:
+            source = Path(ROOT) / "src/inference/src/robot_interface.cpp"
+            if (source.resolve() != source or not source.is_file()
+                    or not reviewed_text_digest(source.read_bytes(), (HIP_INTERFACE,), allow_crlf=allow_crlf)):
+                raise ValueError("髋偏航版本推理接口与审查版本不符")
     try:
         import yaml  # Runtime data parser only; no project or motor modules.
 

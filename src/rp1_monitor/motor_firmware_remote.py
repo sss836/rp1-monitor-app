@@ -15,6 +15,7 @@ from pathlib import Path
 from uuid import UUID
 
 from .motor_parameters_remote import digest, guard_processes, maintenance_window
+from .rp24 import installed_robot
 
 DEPLOY_ROOT = Path("/home/robo/roboparty_deploy")
 FIRMWARE = {
@@ -114,7 +115,7 @@ def configuration(dof, root=None):
     root = DEPLOY_ROOT if root is None else root
     model = "rp1_24dof" if dof == 24 else "rp1"
     source = root / "src/inference/robots" / model / "robot.yaml"
-    installed = root / "install/roboparty_inference/share/roboparty_inference/robots" / model / "robot.yaml"
+    installed = installed_robot(root, model)
     targets = _read_map(source, dof)
     if installed.exists() and sorted(_read_map(installed, dof), key=_address) != sorted(targets, key=_address):
         raise ValueError("部署源码和已安装程序的电机配置不同，请先核对")

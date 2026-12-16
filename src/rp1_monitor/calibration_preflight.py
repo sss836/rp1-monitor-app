@@ -97,12 +97,15 @@ def check_files(*, require_driver=True):
         return raw, digest
 
     reviewed_bytes(SCRIPT, (SCRIPT_SHA256,))
-    raw, digest = reviewed_bytes(CONFIG, (CONFIG_SHA256, NEW_CONFIG_SHA256))
+    raw, digest = reviewed_bytes(CONFIG, (CONFIG_SHA256, NEW_CONFIG_SHA256, HIP_CONFIG_SHA256))
     import yaml  # Parse data only; never import motors_py during preflight.
     config = yaml.safe_load(raw)
     validate_configuration(config)
     robot = Path(ROBOT_CONFIG)
-    if digest == NEW_CONFIG_SHA256:
+    if digest == HIP_CONFIG_SHA256:
+        reviewed_bytes(ROBOT_CONFIG, (HIP_ROBOT_SHA256,))
+        reviewed_bytes(str(Path(ROOT) / "src/inference/src/robot_interface.cpp"), (HIP_INTERFACE_SHA256,))
+    elif digest == NEW_CONFIG_SHA256:
         reviewed_bytes(ROBOT_CONFIG, (NEW_ROBOT_SHA256,))
     elif robot.exists():
         if robot.resolve() != robot or not robot.is_file():
@@ -111,7 +114,17 @@ def check_files(*, require_driver=True):
         motors = document.get("motors") if isinstance(document, dict) else None
         if not isinstance(motors, dict) or motors.get("motor_zero_offset") != config["motor_zero_offset"]:
             raise ValueError("标零配置与 inference 的电机偏移不匹配")
-    driver = (Path(ROOT) / "install/roboparty_motors/lib"
+    install = Path(ROOT) / "install"
+    merged = (install / "share/roboparty_inference").exists()
+    if merged and (install / "roboparty_inference").exists():
+        raise ValueError("Deploy 安装布局冲突")
+    prefix = install if merged else install / "roboparty_inference"
+    installed = prefix / "share/roboparty_inference/robots" / robot.parent.name / "robot.yaml"
+    if prefix.exists() or installed.is_symlink():
+        if (not installed.is_file() or installed.resolve(strict=True) not in {installed, robot}
+                or installed.read_bytes().replace(b"\r\n", b"\n") != robot.read_bytes().replace(b"\r\n", b"\n")):
+            raise ValueError("推理安装配置缺失或与源码不一致")
+    driver = ((install if merged else install / "roboparty_motors") / "lib"
               / ("python%d.%d" % sys.version_info[:2]) / "site-packages")
     if require_driver and not any(driver.glob("motors_py*.so")):
         raise ValueError("当前 Python 版本的已编译电机驱动不存在")
@@ -131,6 +144,8 @@ def check_runtime(*, build_if_needed=False):
     exec(compile(RUNTIME_HELPER_BYTES, RUNTIME_HELPER_PATH, "exec"), runtime)
     verify = runtime["verify_runtime_receipt"]
     result = verify(root, RUNTIME_RECEIPT)
+    if result["status"] == "needs_build" and (root / "install/share/roboparty_inference").exists():
+        raise ValueError("合并安装缺少匹配的产物核验记录，不在原目录补编译")
     if result["status"] == "needs_build" and build_if_needed:
         print("正在核对已有 colcon 构建。需要补编译时请保持终端打开。", flush=True)
         subprocess.run([
@@ -151,6 +166,8 @@ def main():
     check_runtime(build_if_needed=True)
     confirmed_digest = check_files()
     revision = "RP1.3.4" if confirmed_digest == NEW_CONFIG_SHA256 else "旧版"
+    if confirmed_digest == HIP_CONFIG_SHA256:
+        revision = "2026-12-16 髋偏航"
     print("标零偏移配置：" + revision + "，请与实物修订号核对。", flush=True)
     print("\n目标标签：" + ROBOT_ID + "；远端主机：" + socket.gethostname(), flush=True)
     print("上位机核对的%d关节LRO配置：" % DOF + CONFIG, flush=True)
@@ -171,6 +188,9 @@ def main():
     check_processes()
     check_runtime()
     os.chdir(ROOT)
+    if (Path(ROOT) / "install/share/roboparty_inference").exists():
+        os.environ["PYTHONPATH"] = str(Path(ROOT) / "install/lib" /
+                                      ("python%d.%d" % sys.version_info[:2]) / "site-packages")
     os.execv(sys.executable, [sys.executable, "-B", SCRIPT, "--config", CONFIG])
 
 

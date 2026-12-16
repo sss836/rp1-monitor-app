@@ -123,7 +123,7 @@ class Feedback(QFrame):
         root.addLayout(bar)
         self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(["关节", "反馈状态", "故障码", "电机 °C", "MOS °C",
-                                               "目标 rad", "反馈 rad", "速度 rad/s", "力矩 N·m"])
+                                               "目标 rad", "反馈 rad", "速度 rad/s", "effort 单位待核"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)

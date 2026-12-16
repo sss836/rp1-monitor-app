@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from .desktop_joint_angle_monitor import JointAngleMonitor
 from .desktop_manual_check import joint_title
 from .desktop_postzero import _label
-from .postzero_reader import RP134_ZERO
+from .postzero_reader import HIP_ZERO, RP134_ZERO
 from .zero_reference_check import ZeroReferenceCheck
 
 STATUSES = {
@@ -181,6 +181,8 @@ class ZeroReferenceCheckDialog(QDialog):
             self.configuration_sha256 = event["configuration_sha256"]
             self.engine = ZeroReferenceCheck(self.dof, self.configuration_sha256, rp_profile=event.get("rp_profile"))
             revision = "RP1.3.4" if self.configuration_sha256 == RP134_ZERO[self.dof] else "旧版"
+            if self.configuration_sha256 == HIP_ZERO[self.dof]:
+                revision = "2026-12-16 髋偏航"
             if "rp_profile" in event:
                 revision = "自研 RP"
             self.archive_status.setText(f"已核对 {self.dof} 轴 · {revision} 标零配置")

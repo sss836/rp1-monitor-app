@@ -188,10 +188,14 @@ def _artifact_paths(root):
     suffix = sysconfig.get_config_var("EXT_SUFFIX")
     if not suffix:
         raise ValueError("无法确认当前Python扩展ABI")
+    install = root / "install"
+    merged = (install / "share/roboparty_inference").exists()
+    motors = install if merged else install / "roboparty_motors"
+    inference = install if merged else install / "roboparty_inference"
     return {
-        "motors_py": root / "install/roboparty_motors/lib" / version / "site-packages" / ("motors_py" + suffix),
-        "robot_py": root / "install/roboparty_inference/lib" / version / "site-packages" / ("robot_py" + suffix),
-        "inference_node": root / "install/roboparty_inference/lib/roboparty_inference/inference_node",
+        "motors_py": motors / "lib" / version / "site-packages" / ("motors_py" + suffix),
+        "robot_py": inference / "lib" / version / "site-packages" / ("robot_py" + suffix),
+        "inference_node": inference / "lib/roboparty_inference/inference_node",
     }
 
 
@@ -255,11 +259,47 @@ def _build_environment(root):
     return env
 
 
+_MERGED_ROOT = Path("/home/robo/roboparty_deploy")
+
+
+def _verify_merged_package(root):
+    if root != _MERGED_ROOT or any(
+            os.path.lexists(root / "install" / name) for name in BUILD_PACKAGES):
+        raise ValueError("Deploy 合并安装路径不匹配或存在混合布局")
+    package = "roboparty-deploy"
+    def query(*args):
+        result = subprocess.run(["/usr/bin/dpkg-query", *args, package], check=True,
+                                capture_output=True, text=True, timeout=10)
+        return result.stdout.strip()
+    if query("-W", "-f=${Status} ${Version} ${Architecture}") != "install ok installed 20261203+ci.26-1 arm64":
+        raise ValueError("未核对的 Deploy 安装包版本或架构")
+    checksums = subprocess.run(["/usr/bin/dpkg-query", "--control-show", package, "md5sums"],
+                               capture_output=True, text=True, check=True, timeout=10)
+    files = {"/" + line[34:] for line in checksums.stdout.splitlines()
+             if re.fullmatch(r"[a-f0-9]{32}  .+", line)}
+    paths = _artifact_paths(root)
+    for path in [*paths.values(), root / "manifest.json"]:
+        if str(path) not in files or not path.is_file() or path.resolve() != path:
+            raise ValueError("合并安装缺少包内产物：" + path.name)
+    manifest = json.loads((root / "manifest.json").read_bytes())
+    if (not isinstance(manifest, dict) or manifest.get("bundle_version") != "20261203+ci.26-1"
+            or manifest.get("arch") != "arm64" or manifest.get("ros_distro") != "jazzy"):
+        raise ValueError("Deploy 安装清单不匹配")
+    if list(paths["motors_py"].parent.glob("motors_py*")) != [paths["motors_py"]]:
+        raise ValueError("电机驱动扩展不唯一")
+    result = subprocess.run(["/usr/bin/dpkg", "--verify", package], check=True, capture_output=True, timeout=45)
+    if result.stdout.strip() or result.stderr.strip():
+        raise ValueError("Deploy 安装包校验失败，禁止补编译或使能")
+
+
 def verify_runtime_receipt(root, receipt_path=None):
     """Read-only remote gate: no build, hardware import, service or CAN access."""
     report = {"status": "needs_build", "hardware_ready": False, "reasons": []}
     try:
         root = Path(root).resolve(strict=True)
+        if (root / "install/share/roboparty_inference").exists():
+            _verify_merged_package(root)
+            return dict(report, status="code_built", origin="dpkg")
         receipt = json.loads(Path(receipt_path or default_receipt_path()).read_text(encoding="utf-8"))
         if (not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int
                 or receipt["schema_version"] != 1 or receipt.get("build_succeeded") is not True
@@ -299,7 +339,7 @@ def verify_runtime_receipt(root, receipt_path=None):
             report["reasons"].append("已安装二进制检查未完成：" + str(error))
         if not report["reasons"]:
             report["status"] = "code_built"
-    except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
         report["reasons"].append(str(error))
     return report
 
@@ -378,6 +418,8 @@ def prepare_runtime(root):
         existing = verify_runtime_receipt(root)
         if existing["status"] == "code_built":
             return existing
+        if (root / "install/share/roboparty_inference").exists():
+            raise ValueError("合并安装校验未通过，不在原目录补编译")
         try:
             sources = source_fingerprint(root)
             artifacts = artifact_inventory(root)
@@ -401,6 +443,8 @@ def build_runtime(root, *, lock_fd=None):
 
 
 def _build_runtime(root):
+    if (root / "install/share/roboparty_inference").exists():
+        raise ValueError("拒绝覆盖合并安装")
     env = _build_environment(root)
     cpus = sorted(os.sched_getaffinity(0) - {0})
     if not cpus:

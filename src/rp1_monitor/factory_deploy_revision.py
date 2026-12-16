@@ -1,5 +1,6 @@
 """Record a robot deployment observation in the existing per-SN test ledger."""
 import json
+import re
 import shlex
 from pathlib import Path
 from uuid import uuid4
@@ -25,6 +26,17 @@ def validate(value):
         raise ValueError("部署版本回执格式无效")
     source = value.get("source")
     commit = value.get("commit_id")
+    if source == "deb":
+        configs = value.get("config_sha256")
+        version = value.get("version")
+        if (commit is not None or not isinstance(version, str)
+                or not re.fullmatch(r"[0-9][a-zA-Z0-9.+:~-]{0,100}", version)
+                or value.get("architecture") not in ("amd64", "arm64")
+                or not isinstance(configs, dict) or set(configs) - {"rp1", "rp1_24dof"}
+                or any(not isinstance(h, str) or not re.fullmatch(r"[a-f0-9]{64}", h) for h in configs.values())):
+            raise ValueError("Deploy 软件包信息无效")
+        return dict(source=source, commit_id=None, version=version,
+                    architecture=value["architecture"], config_sha256=configs)
     if not isinstance(source, str) or source not in LABELS or (source in ("missing", "mismatch") and commit is not None):
         raise ValueError("无效的部署版本回执")
     if source not in ("missing", "mismatch") and not (isinstance(commit, str) and deploy_revision.OID.fullmatch(commit)):
@@ -33,6 +45,8 @@ def validate(value):
 
 
 def describe(value):
+    if value and value.get("source") == "deb":
+        return f"roboparty-deploy {value['version']} / {value['architecture']}（deb，提交号待复核）"
     return f"{value['commit_id'] or '未确认'}（{LABELS[value['source']]}）" if value else "未采集"
 
 

@@ -402,7 +402,7 @@ class BatchVerification(QDialog):
                         continue
                     expected = segment["expected_axes"]
                     missing, unknown = segment["missing_axes"], segment["unknown_axes"]
-                    lines.append(f"  有效力矩覆盖 {expected - len(missing) - len(unknown)}/{expected} 轴。")
+                    lines.append(f"  有效力矩覆盖 {expected - len(missing) - len(unknown)}/{expected} 轴。仅统计 effort 通道，单位待核。")
                     for title, axes in (("整段无有效值", missing), ("无力矩通道", unknown),
                                         ("部分采样缺失", segment["partial_axes"])):
                         if axes:

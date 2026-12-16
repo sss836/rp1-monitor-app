@@ -219,8 +219,40 @@ def test_corrupt_local_report_is_not_displayed_or_forwarded(tmp_path):
             read()
 
 
-def test_local_api_requires_explicit_request_and_rejects_cross_origin(tmp_path):
-    from rp1_monitor.agent import AgentSettings, create_agent_app
+@pytest.fixture
+def write_headers():
+    return {"Authorization": "Bearer test-device-key-" + "a" * 32}
+
+
+@pytest.fixture
+def read_headers():
+    return {"Authorization": "Bearer test-viewer-key-" + "b" * 32}
+
+
+@pytest.fixture
+def client(tmp_path, write_headers, read_headers):
+    from rp1_monitor.backend import BackendSettings, create_app
+    devices = tmp_path / "devices.json"
+    devices.write_text(json.dumps([dict(robot_id="RP1-TEST", name="测试设备", source_kind="simulated",
+                                        token=write_headers["Authorization"][7:])]))
+    settings = BackendSettings("sqlite:///:memory:", devices, read_headers["Authorization"][7:])
+    with TestClient(create_app(settings)) as connection:
+        yield connection
+    connection.app.state.store.engine.dispose()
+
+
+def test_local_api_requires_explicit_request_and_rejects_cross_origin(tmp_path, monkeypatch):
+    # The split PC tree ships the observer as a wheel inside its offline bundle.
+    import zipfile
+    bundle = Path(__file__).resolve().parents[1] / "src/rp1_monitor/data/collector-bundle.zip"
+    with zipfile.ZipFile(bundle) as archive:
+        [name] = [p for p in archive.namelist() if Path(p).name.startswith("rp1_monitor_robot-") and p.endswith(".whl")]
+        wheel = tmp_path / Path(name).name
+        data = archive.read(name)
+        assert hashlib.sha256(data).hexdigest() == json.loads(archive.read("manifest.json"))["files"][name]
+        wheel.write_bytes(data)
+    monkeypatch.syspath_prepend(str(wheel))
+    from rp1_robot.agent import AgentSettings, create_agent_app
 
     path, log = executor(tmp_path)
     app = create_agent_app(

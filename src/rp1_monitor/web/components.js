@@ -160,7 +160,7 @@
     const torque = robot?.metrics?.[`joint.${index}.torque`];
     const elapsed = window.rp1RobotView?.observationAgeMs(robot) ?? (robot?.transport ? Number.isFinite(robot.transport.elapsed_seconds) ? robot.transport.elapsed_seconds*1000 : Infinity : ((robot?.age_seconds||0)+Math.max(0,robot?.clock_offset_seconds||0))*1000);
     const fresh = available && robot?.online && realtimeAllowed && torque && Number.isFinite(torque.age_ms) && torque.age_ms+elapsed <= 1000;
-    if (mode('joints') === 'live') text('joints-page-torque',number(fresh ? torque.last : null,'N·m',3));
+    if (mode('joints') === 'live') text('joints-page-torque',number(fresh ? torque.last : null,'单位待核',3));
     if (!available) for (const kind of kinds) if (mode(kind) === 'live') text(kind+'-status','平台连接中断，实时读数未知；已有曲线为查询快照。');
     if (active() && !document.hidden) refresh();
   }
@@ -182,7 +182,7 @@
       for (const [suffix,metric] of [['temperature','motor_temperature'],['mos','mos_temperature'],['torque','torque'],['rms','tracking_rms']]) draw('joints-'+suffix,base+metric);
       text('joints-page-rms',number(data.stats.tracking_rms,'rad',5));
       text('joints-page-temperature-max',`${number(data.stats.motor_temperature_max,'°C')} / ${number(data.stats.mos_temperature_max,'°C')}`);
-      text('joints-page-torque-peak',number(data.stats.torque_peak_abs,'N·m',3));
+      text('joints-page-torque-peak',number(data.stats.torque_peak_abs,'单位待核',3));
       text('joints-rms-note',`${data.stats.tracking_samples || 0} 个有效配对样本 · 策略目标对照`);
       if (!data.stats.tracking_samples) text('joints-rms-empty','尚无同步反馈/策略目标配对样本；不从摘要末值推算 RMS。');
     } else {
@@ -233,7 +233,7 @@
     if (data.component === 'battery') {
       for (const [id,key,unit,digits] of [['soc','soc','%',1],['temp','temperature','°C',1],['voltage','voltage','V',2],['current','current','A',2]]) text('battery-page-'+id,number(last('battery.'+key),unit,digits));
     } else if (data.component === 'joints') {
-      for (const [id,key,unit,digits] of [['temperature','motor_temperature','°C',1],['mos','mos_temperature','°C',1],['torque','torque','N·m',3]]) text('joints-page-'+id,number(last(`joint.${data.joint}.${key}`),unit,digits));
+      for (const [id,key,unit,digits] of [['temperature','motor_temperature','°C',1],['mos','mos_temperature','°C',1],['torque','torque','单位待核',3]]) text('joints-page-'+id,number(last(`joint.${data.joint}.${key}`),unit,digits));
     } else {
       text('host-page-cpu',number(last('host.cpu.usage'),'%')); text('host-page-memory',number(last('host.memory.usage'),'%'));
       text('host-page-temperature',number(last(data.selected_thermal || el('host-thermal-select').value),'°C'));
