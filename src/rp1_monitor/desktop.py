@@ -45,6 +45,7 @@ from .desktop_connection import (
     StationConnector,
     StationDisconnector,
     StationStateProbe,
+    confirm_host_key_change,
     local_endpoint,
     ssh_arguments,
 )
@@ -383,7 +384,7 @@ class MonitorWindow(QMainWindow):
         self.ssh_password.setAccessibleName("机器人SSH密码")
         self.ssh_password.setPlaceholderText("仅用于本次认证，不保存密码")
         form.addRow("SSH密码", self.ssh_password)
-        self.ssh_fingerprint = QLabel("首次连接时显示")
+        self.ssh_fingerprint = QLabel("首次连接或指纹变化时显示")
         self.ssh_fingerprint.setWordWrap(True)
         self.ssh_fingerprint.setTextFormat(Qt.TextFormat.PlainText)
         self.ssh_fingerprint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -393,7 +394,7 @@ class MonitorWindow(QMainWindow):
         form.addRow("主机指纹", self.ssh_fingerprint)
         self.ssh_fingerprint_help = QLabel(
             "用于确认连接的是正确机器人。首次连接时，请与机器人本机显示的 SSH 指纹核对；"
-            "一致后勾选确认。指纹改变时请先核实设备身份。"
+            "一致后勾选确认。刷机后若指纹改变，可在核对后直接更新并连接。"
         )
         self.ssh_fingerprint_help.setWordWrap(True)
         self.ssh_fingerprint_help.setObjectName("cardCaption")
@@ -409,12 +410,13 @@ class MonitorWindow(QMainWindow):
         self.ssh_port = QSpinBox()
         self.ssh_port.setRange(1, 65535)
         self.ssh_port.setValue(8891)
+        self.ssh_port.valueChanged.connect(self.clear_station_fingerprint)
         form.addRow("机器人采集端口", self.ssh_port)
         self.connection_form = form
         self.connection_help = QLabel()
         self.connection_help.setWordWrap(True)
         self.connection_help.setObjectName("subtitle")
-        self.connection_mode.currentIndexChanged.connect(self.update_connection_mode)
+        self.connection_mode.currentIndexChanged.connect(self.clear_station_fingerprint)
         self.update_connection_mode()
         left_layout.addLayout(form)
         left_layout.addWidget(self.connection_help)
@@ -961,7 +963,7 @@ class MonitorWindow(QMainWindow):
     def clear_station_fingerprint(self):
         self.station_fingerprint = ""
         self.ssh_trust.setChecked(False)
-        self.ssh_fingerprint.setText("首次连接时显示")
+        self.ssh_fingerprint.setText("首次连接或指纹变化时显示")
         if hasattr(self, "connection_form"):
             self.update_connection_mode()
 
@@ -1121,7 +1123,7 @@ class MonitorWindow(QMainWindow):
         self.connection_label.setText("正在只读预检服务身份与机器人来源…")
         self.preflight_source(url, mode, self.connection_generation)
 
-    def connect_station(self):
+    def connect_station(self, *, renewal=None):
         if not self.station_url or not self.station_token_file:
             self.connection_label.setText("请用 start-monitor.sh 或 desktop --quick-connect 启动密码连接后台")
             return
@@ -1132,6 +1134,14 @@ class MonitorWindow(QMainWindow):
         body = {"target": self.ssh_target.text(), "password": self.ssh_password.text(),
                 "collector_port": self.ssh_port.value(),
                 "confirmed_fingerprint": self.station_fingerprint if self.ssh_trust.isChecked() else ""}
+        endpoint = (body["target"], body["collector_port"], self.test_robot)
+        if renewal:
+            body["previous_fingerprint"] = renewal["previous_fingerprint"]
+            body["confirmed_fingerprint"] = renewal["fingerprint"]
+            if renewal.get("robot_id"):
+                body["expected_robot_id"] = renewal["robot_id"]
+            if renewal.get("previous_address_fingerprint"):
+                body["previous_address_fingerprint"] = renewal["previous_address_fingerprint"]
         self.connection_generation += 1
         if self.probe:
             self.probe.requestInterruption()
@@ -1149,8 +1159,30 @@ class MonitorWindow(QMainWindow):
 
             return isValid(self) and not self._closing and generation == self.connection_generation
 
+        def same_endpoint():
+            return (self.connection_mode.currentData() == "ssh_station"
+                    and endpoint == (self.ssh_target.text(), self.ssh_port.value(), self.test_robot))
+
         def complete(result):
             if not current():
+                return
+            if result.get("status") in ("host_key_required", "host_key_changed") and not same_endpoint():
+                fail("连接目标已变更，请重新连接并核对指纹")
+                return
+            if result.get("status") == "host_key_changed":
+                self.clear_station_fingerprint()
+                old, new = result["previous_fingerprint"], result["fingerprint"]
+                self.ssh_fingerprint.setText(f"原指纹  {old}\n新指纹  {new}")
+                approved = confirm_host_key_change(self, result["host"], old, new,
+                                                   robot_id=result.get("robot_id"),
+                                                   authenticated=result["authenticated"])
+                if current() and same_endpoint() and approved:
+                    if result["authenticated"] and renewal:
+                        # The address and robot can have two different old pins on a shared wire.
+                        result["previous_address_fingerprint"] = renewal["previous_fingerprint"]
+                    self.connect_station(renewal=result)
+                else:
+                    fail("已取消连接，保留原主机指纹")
                 return
             if result.get("status") == "host_key_required":
                 self.station_fingerprint = result["fingerprint"]
@@ -1167,6 +1199,9 @@ class MonitorWindow(QMainWindow):
                 fail("电脑后台连接信息无效，请刷新后台连接后重试")
                 return
             self.ssh_password.clear()
+            self.clear_station_fingerprint()
+            if renewal:
+                self.ssh_fingerprint.setText("已核对并更新  " + renewal["fingerprint"])
             self.update_station_connections(result, result.get("robot", {}).get("robot_id"))
             self.operations_panel.server.setText(self.station_url)
             self.operations_panel.token.setText(token)
@@ -1433,7 +1468,9 @@ class MonitorWindow(QMainWindow):
             "known_hosts": self.station_host_file(row),
         }
         if (dialog is not None and not dialog.isVisible() and not dialog.worker
-                and dialog.target.text().strip() != context["target"]):
+                and (dialog.target.text().strip() != context["target"]
+                     or dialog.known_hosts != context["known_hosts"]
+                     or dialog.bound_robot_id != context["robot_id"])):
             dialog.deleteLater()
             dialog = None
         if dialog is None:

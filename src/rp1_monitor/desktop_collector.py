@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from .logging_setup import new_incident, registry, scrub
-from .ssh_transport import HostKeyRequired
+from .ssh_transport import HostKeyChanged, HostKeyRequired
 
 _WORKERS = set()
 _MANAGED_ROOT = "~/.local/share/rp1-collector-managed"
@@ -40,14 +40,15 @@ def label(value):
 class CollectorWorker(QThread):
     completed = Signal(object)
     failed = Signal(str)
-    host_key_required = Signal(str, str)
+    host_key_required = Signal(str, str, str)
 
     def __init__(self, target, password, known_hosts, confirmed_fingerprint, action, bundle, robot_id,
-                 **sample_fields):
+                 *, previous_fingerprint="", **sample_fields):
         # A pending operation must survive the owner widget until finished.
         super().__init__()
         self.target, self.password = target, password
         self.known_hosts, self.confirmed_fingerprint = known_hosts, confirmed_fingerprint
+        self.previous_fingerprint = previous_fingerprint
         self.action, self.bundle, self.robot_id = action, bundle, robot_id
         self.sample_fields = sample_fields
 
@@ -57,14 +58,17 @@ class CollectorWorker(QThread):
             from .collector_manager import CollectorManager
 
             manager = CollectorManager(self.target, self.password, self.known_hosts,
-                                       confirmed_fingerprint=self.confirmed_fingerprint)
+                                       confirmed_fingerprint=self.confirmed_fingerprint,
+                                       previous_fingerprint=self.previous_fingerprint)
             result = manager.run(self.action, bundle_path=self.bundle, robot_id=self.robot_id,
                                  confirm_delete=self.action == "uninstall", **self.sample_fields)
             if not isinstance(result, dict):
                 raise ValueError("机器人采集端返回格式无效；请刷新状态核对实际结果")
             self.completed.emit(result)
         except HostKeyRequired as error:
-            self.host_key_required.emit(error.host, error.fingerprint)
+            self.host_key_required.emit(error.host, error.fingerprint, "")
+        except HostKeyChanged as error:
+            self.host_key_required.emit(error.host, error.fingerprint, error.previous)
         except Exception as error:
             incident = new_incident()
             with registry.using(self.password):
@@ -90,6 +94,8 @@ class CollectorDialog(QDialog):
         context = context or {}
         self.worker = None
         self.fingerprint = ""
+        self.previous_fingerprint = ""
+        self.bound_robot_id = context.get("robot_id", "")
         self.snapshot = None
         self.operation_succeeded = False
         self.known_hosts = Path(context.get("known_hosts", Path("runtime/station/known_hosts")))
@@ -186,12 +192,15 @@ class CollectorDialog(QDialog):
         self.robot_id.textChanged.connect(lambda: setattr(self, "snapshot", None))
         self.robot_id.textEdited.connect(self.sample_sn.clear)
 
-    def target_changed(self):
-        self.snapshot = None
-        self.fingerprint = ""
+    def reset_trust(self):
+        self.fingerprint = self.previous_fingerprint = ""
         self.trust.setChecked(False)
         self.trust.hide()
         self.trust_label.hide()
+
+    def target_changed(self):
+        self.snapshot = None
+        self.reset_trust()
         self.password.clear()
         self.robot_id.clear()
         self.sample_sn.clear()
@@ -239,6 +248,9 @@ class CollectorDialog(QDialog):
     def request(self, action):
         if self.worker:
             return
+        if self.previous_fingerprint and action != "status":
+            self.status.setText("指纹已改变，请先核对新指纹并刷新状态。")
+            return
         if not self.target.text().strip() or not self.password.text():
             self.status.setText("请填写本次操作的 SSH目标和密码。")
             return
@@ -276,7 +288,8 @@ class CollectorDialog(QDialog):
             return
         worker = CollectorWorker(self.target.text().strip(), self.password.text(), self.known_hosts,
                                  self.fingerprint if self.trust.isChecked() else "", action,
-                                 Path(bundle) if bundle else None, self.robot_id.text().strip(), **sample_fields)
+                                 Path(bundle) if bundle else None, self.robot_id.text().strip(),
+                                 previous_fingerprint=self.previous_fingerprint, **sample_fields)
         self.worker = worker
         self.operation_succeeded = False
         _WORKERS.add(worker)
@@ -291,6 +304,9 @@ class CollectorDialog(QDialog):
 
     def completed(self, result):
         self.operation_succeeded = True
+        if self.fingerprint:
+            self.fingerprint_label.setText("已核对  " + self.fingerprint)
+            self.reset_trust()
         self.log.appendPlainText(json.dumps(result, ensure_ascii=False, indent=2))
         if result.get("robot_id") and not self.robot_id.text().strip():
             self.robot_id.setText(str(result["robot_id"]))
@@ -327,17 +343,30 @@ class CollectorDialog(QDialog):
     def failed(self, detail):
         self.operation_succeeded = False
         self.snapshot = None
+        if self.previous_fingerprint:
+            self.reset_trust()
+            self.fingerprint_label.setText("未更新指纹，请刷新状态重新核对。")
         self.status.setText("操作未确认完成：" + detail)
         self.log.appendPlainText("操作未确认完成：" + detail)
 
-    def need_host_key(self, host, fingerprint):
+    def need_host_key(self, host, fingerprint, previous=""):
         self.operation_succeeded = False
+        self.snapshot = None
         self.fingerprint = fingerprint
-        self.fingerprint_label.setText(f"{host}\n{fingerprint}")
+        self.previous_fingerprint = previous
+        self.fingerprint_label.setText(f"{host}\n原指纹  {previous}\n新指纹  {fingerprint}" if previous
+                                       else f"{host}\n{fingerprint}")
         self.trust.setChecked(False)
+        if previous and self.bound_robot_id:
+            self.trust.hide()
+            self.trust_label.hide()
+            self.status.setText("已绑定机器人的指纹改变，请在设备设置断开原连接，重新核对后连接。")
+            return
+        self.trust.setText("已核对机器人本机的新指纹，刷新状态后更新" if previous else "已核对上方主机指纹")
         self.trust.show()
         self.trust_label.show()
-        self.status.setText("尚未执行操作。请核对上方主机指纹，确认后重新点击操作。")
+        self.status.setText("尚未发送密码。刷机或换机后，请核对新指纹并点击“刷新状态”。" if previous
+                            else "尚未执行操作。请核对上方主机指纹，确认后重新点击操作。")
 
     def worker_finished(self):
         worker, self.worker = self.worker, None
@@ -357,6 +386,7 @@ class CollectorDialog(QDialog):
             self.status.setText("正在完成采集端操作，请等待结果后关闭。")
             return False
         self.password.clear()
+        self.trust.setChecked(False)
         return True
 
     def reject(self):

@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import secrets
-import shutil
 import socket
 import subprocess
 import sys
@@ -31,7 +30,9 @@ from .logging_setup import add_database_secret, configure, new_incident, registr
 from .models import DeviceRegistration, PreviewFrame, RobotId
 from .relay import RelaySettings, create_relay_app, read_json
 from .ssh_transport import (
+    HostKeyChanged,
     HostKeyRequired,
+    PendingHostKeys,
     SshTunnel,
     check_host_key,
     fingerprint,
@@ -74,6 +75,8 @@ class ConnectRequest(BaseModel):
     collector_port: int = Field(default=8891, ge=1, le=65535)
     expected_robot_id: RobotId | None = None
     confirmed_fingerprint: str = Field(default="", max_length=128)
+    previous_fingerprint: str = Field(default="", max_length=128)
+    previous_address_fingerprint: str = Field(default="", max_length=128)
 
 
 class DisconnectRequest(BaseModel):
@@ -223,8 +226,37 @@ class StationManager:
             return {**self._projection(connection),
                     "connections": [self._projection(item) for item in self.connections.values()]}
 
+    def _stage_peer_key(self, pending, query, address, key, robot_id):
+        """Keep the address and robot pins in sync without taking over a different robot."""
+        import paramiko
+
+        if query.expected_robot_id and not query.previous_fingerprint:
+            return
+        peer = pending.stage(station_host_file(self.directory, None if query.expected_robot_id else robot_id))
+        keys = paramiko.HostKeys(str(peer)) if peer.exists() else paramiko.HostKeys()
+        known = keys.lookup(address)
+        if known and keys.check(address, key):
+            return
+        previous = query.previous_address_fingerprint or query.previous_fingerprint
+        same_old = known and len(known) == 1 and fingerprint(next(iter(known.values()))) == previous
+        if query.previous_address_fingerprint and not same_old:
+            raise ValueError("确认期间地址指纹已变化，请重新连接并核对")
+        if query.expected_robot_id and known and not same_old:
+            # Another robot can share the wire. Never replace a different address pin.
+            return
+        try:
+            if check_host_key(keys, address, key, fingerprint(key),
+                              previous=previous if same_old else ""):
+                keys.save(str(peer))
+        except HostKeyChanged as exc:
+            # The address was verified, but this robot has an independent older pin.
+            exc.robot_id = robot_id
+            raise
+
     def connect(self, query):
         _, host = parse_ssh_target(query.target)
+        if query.previous_address_fingerprint and not (query.expected_robot_id and query.previous_fingerprint):
+            raise ValueError("请先核对机器人编号和新旧主机指纹")
         collector = (host.lower(), query.ssh_port, query.collector_port)
         if not self.lock.acquire(blocking=False):
             raise ValueError("已有连接任务，请等待完成后再操作")
@@ -233,20 +265,16 @@ class StationManager:
         try:
             with self.state_lock:
                 for item in self.connections.values():
-                    if item.collector == collector:
+                    if item.collector == collector or (query.previous_fingerprint and item.collector[:2] == collector[:2]):
                         raise ValueError(f"该采集端已有连接（{item.identity['robot_id']}）。请在原窗口的设备设置断开该后台连接，再切换连接。机器人上的运控记录继续。")
             trusted = station_host_file(self.directory, query.expected_robot_id)
-            key_file = trusted
-            if query.expected_robot_id:
-                # Publish a newly accepted host key only after the collector confirms its identity.
-                pending_trust = tempfile.TemporaryDirectory(dir=self.directory)
-                key_file = Path(pending_trust.name) / "known_hosts"
-                if trusted.exists():
-                    shutil.copyfile(trusted, key_file)
+            pending_trust = PendingHostKeys(self.directory)
+            key_file = pending_trust.stage(trusted)
             candidate = self.tunnel_factory(
                 query.target, query.password.get_secret_value(), key_file,
                 ssh_port=query.ssh_port, collector_port=query.collector_port,
                 confirmed_fingerprint=query.confirmed_fingerprint,
+                previous_fingerprint=query.previous_fingerprint,
             )
             try:
                 with httpx.Client(timeout=5, trust_env=False, follow_redirects=False) as client:
@@ -259,23 +287,6 @@ class StationManager:
                 raise ValueError("SSH已连接，但未读到正确采集端；请确认机器人监听程序已开启及8891端口") from None
             if query.expected_robot_id and identity["robot_id"] != query.expected_robot_id:
                 raise ValueError(f"当前连接为 {identity['robot_id']}，本窗口指定 {query.expected_robot_id}；请核对机器人。")
-            if not pending_trust and key_file.exists():
-                # Preserve the first robot's verified address key when its window later becomes bound.
-                import paramiko
-
-                robot_file = station_host_file(self.directory, identity["robot_id"])
-                keys = paramiko.HostKeys(str(robot_file)) if robot_file.exists() else paramiko.HostKeys()
-                address = host if query.ssh_port == 22 else f"[{host}]:{query.ssh_port}"
-                key = candidate.transport.get_remote_server_key()
-                if check_host_key(keys, address, key, fingerprint(key)):
-                    with tempfile.TemporaryDirectory(dir=self.directory) as temp:
-                        new_file = Path(temp) / "known_hosts"
-                        keys.save(str(new_file))
-                        new_file.chmod(0o600)
-                        new_file.replace(robot_file)
-            if pending_trust and key_file.exists():
-                key_file.chmod(0o600)
-                key_file.replace(trusted)
             with self.state_lock:
                 if identity["robot_id"] in self.connections:
                     raise ValueError("该机器人已有连接，请先断开原连接，避免两个接收器争用摘要")
@@ -303,6 +314,10 @@ class StationManager:
                 raise ValueError("同一机器人编号的数据来源改变，拒绝混入已有历史")
             if registered and (not device or registered.token_digest != token_digest(device["token"])):
                 raise ValueError("PostgreSQL已有该机器人登记，但本机缺少匹配设备凭据；请复用既有relay或由管理员导入绑定凭据，不会自动覆盖")
+            if key_file.exists():
+                address = host if query.ssh_port == 22 else f"[{host}]:{query.ssh_port}"
+                self._stage_peer_key(pending_trust, query, address,
+                                     candidate.transport.get_remote_server_key(), identity["robot_id"])
             if device is None:
                 registration = DeviceRegistration(
                     **identity, name=identity["robot_id"], token=secrets.token_urlsafe(32),
@@ -316,11 +331,13 @@ class StationManager:
                     os.fsync(stream.fileno())
                 Path(stream.name).replace(self.directory / "devices.json")
             self.store.configure([device], authoritative=False)
+            # A later address change must not change the key used by an active robot's tools.
             connection = StationConnection(candidate, identity, query.target.strip(), collector,
-                                           scoped_host=bool(query.expected_robot_id))
+                                           scoped_host=key_file.exists())
             candidate = None
             try:
                 self._start_relay(connection, device)
+                pending_trust.commit()
             except Exception:
                 try:
                     self._stop_connection(connection)
@@ -338,7 +355,7 @@ class StationManager:
             if candidate:
                 candidate.close()
             if pending_trust:
-                pending_trust.cleanup()
+                pending_trust.close()
             self.lock.release()
 
     def _start_relay(self, connection, device):
@@ -876,6 +893,10 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
                 return manager.connect(query)
             except HostKeyRequired as exc:
                 return {"status": "host_key_required", "host": exc.host, "fingerprint": exc.fingerprint}
+            except HostKeyChanged as exc:
+                return {"status": "host_key_changed", "host": exc.host, "fingerprint": exc.fingerprint,
+                        "previous_fingerprint": exc.previous, "robot_id": exc.robot_id or query.expected_robot_id,
+                        "authenticated": exc.robot_id is not None}
             except ValueError as exc:
                 raise failure("connect_robot", "E-STATION-CONNECT", 422, str(exc), query.expected_robot_id) from None
             except Exception:

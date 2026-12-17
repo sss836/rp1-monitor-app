@@ -6,7 +6,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import QMessageBox
 
 from .operations_client import validate_url
 
@@ -28,6 +29,27 @@ def local_endpoint(value):
 def station_control_token(viewer_token_file):
     """Only native PC controls read the separate local operation credential."""
     return Path(viewer_token_file).with_name("station-token.txt").read_text().strip()
+
+
+def confirm_host_key_change(parent, host, previous, observed, *, robot_id=None, authenticated=False):
+    device = f"{host}  ·  {robot_id}" if robot_id else host
+    status = ("地址已通过 SSH 认证，但该机器人编号下保存的指纹不同。"
+              if authenticated else "尚未向机器人发送密码。")
+    box = QMessageBox(QMessageBox.Icon.Warning, "机器人 SSH 指纹已改变", "",
+                      QMessageBox.StandardButton.Cancel, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    box.setStyleSheet("QLabel#qt_msgbox_label { min-width: 32em; }")
+    box.setText(f"{device}\n{status}\n\n"
+                f"原指纹  {previous}\n新指纹  {observed}\n\n"
+                "刷写镜像或更换机器人都可能导致指纹改变。请与机器人本机显示的 SSH 新指纹核对。"
+                "如果无法确认，请取消连接。")
+    approve = box.addButton("已核对，更新指纹并连接", QMessageBox.ButtonRole.AcceptRole)
+    box.button(QMessageBox.StandardButton.Cancel).setText("取消")
+    box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+    box.setEscapeButton(QMessageBox.StandardButton.Cancel)
+    box.exec()
+    return box.clickedButton() == approve
 
 
 def ssh_arguments(target, key, local_port, remote_port):

@@ -7,9 +7,10 @@ import socket
 import stat
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 
-from .ssh_transport import check_host_key, parse_ssh_target
+from .ssh_transport import PendingHostKeys, check_host_key, parse_ssh_target
 
 ACTIONS = {"status", "install", "update", "start", "stop", "uninstall", "set_sample_sn"}
 MAX_BUNDLE_BYTES = 128 * 1024 * 1024
@@ -58,14 +59,15 @@ def _runtime_command(*, deployment=False, helpers=()):
 class CollectorManager:
     """No credentials are persisted; no control of deploy, TUI or motors."""
 
-    def __init__(self, target, password, known_hosts, *, confirmed_fingerprint=""):
+    def __init__(self, target, password, known_hosts, *, confirmed_fingerprint="", previous_fingerprint=""):
         self.username, self.host = parse_ssh_target(target)
         self.password = password
         self.known_hosts = Path(known_hosts)
         self.confirmed_fingerprint = confirmed_fingerprint
+        self.previous_fingerprint = previous_fingerprint
         self.transport = None
 
-    def _connect(self):
+    def _connect(self, key_file=None):
         if self.transport is not None and self.transport.is_active():
             return
         import paramiko
@@ -78,10 +80,12 @@ class CollectorManager:
             transport.auth_timeout = 10
             transport.start_client(timeout=8)
             keys = paramiko.HostKeys()
-            if self.known_hosts.is_file():
-                keys.load(str(self.known_hosts))
+            key_file = key_file or self.known_hosts
+            if key_file.is_file():
+                keys.load(str(key_file))
             changed = check_host_key(
                 keys, self.host, transport.get_remote_server_key(), self.confirmed_fingerprint,
+                previous=self.previous_fingerprint,
             )
             try:
                 transport.auth_password(self.username, self.password, fallback=True)
@@ -92,9 +96,9 @@ class CollectorManager:
             if not transport.is_authenticated():
                 raise ValueError("SSH认证失败")
             if changed:
-                self.known_hosts.parent.mkdir(parents=True, exist_ok=True)
-                keys.save(str(self.known_hosts))
-                self.known_hosts.chmod(0o600)
+                key_file.parent.mkdir(parents=True, exist_ok=True)
+                keys.save(str(key_file))
+                key_file.chmod(0o600)
             transport.set_keepalive(10)
         except Exception:
             if self.transport is not None:
@@ -236,6 +240,18 @@ class CollectorManager:
         from .logging_setup import registry
 
         with registry.using(self.password):
+            if self.previous_fingerprint:
+                if action != "status" or self.known_hosts.name != "known_hosts":
+                    raise ValueError("请先在未绑定机器人的管理窗口刷新状态并核对新指纹")
+                with closing(PendingHostKeys(self.known_hosts.parent)) as pending:
+                    self._connect(pending.stage(self.known_hosts))
+                    result = self._request(request)
+                    if (type(result.get("installed")) is not bool
+                            or (result["installed"] and not result.get("robot_id"))
+                            or (robot_id and result.get("robot_id") not in (None, robot_id))):
+                        raise ValueError("采集端身份与填写的编号不一致或状态无效，未更新指纹")
+                    pending.commit()
+                    return result
             self._connect()
             if bundle is not None:
                 request.update(self._upload(bundle, robot_id))
