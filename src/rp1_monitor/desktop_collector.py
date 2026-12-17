@@ -360,7 +360,8 @@ class CollectorDialog(QDialog):
         if previous and self.bound_robot_id:
             self.trust.hide()
             self.trust_label.hide()
-            self.status.setText("已绑定机器人的指纹改变，请在设备设置断开原连接，重新核对后连接。")
+            self.status.setText(f"仍绑定机器人 {self.bound_robot_id}。请关闭后重新打开本窗口同步连接状态。"
+                                "若原连接仍在线，请先在设备设置核对并断开原连接。无需删除指纹文件。")
             return
         self.trust.setText("已核对机器人本机的新指纹，刷新状态后更新" if previous else "已核对上方主机指纹")
         self.trust.show()

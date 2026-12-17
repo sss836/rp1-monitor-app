@@ -118,3 +118,49 @@ def test_collector_rotation_requires_read_only_refresh(tmp_path):
         assert not widget.password.text()
     finally:
         widget.close()
+
+
+def test_collector_rechecks_selected_binding_when_opened(tmp_path, monkeypatch):
+    from rp1_monitor.desktop_connection import StationStateProbe
+    from rp1_monitor.ssh_transport import station_host_file
+
+    app = QApplication.instance() or QApplication([])
+    window = AppMonitorWindow("http://127.0.0.1:1", factory_directory=tmp_path)
+    window.station_url = "http://127.0.0.1:18980"
+    window.station_token_file = tmp_path / "viewer-token.txt"
+    rid = "SIM-ONE"
+    row = dict(robot={"robot_id": rid, "source_kind": "simulated"}, connected=True,
+               target="robo@synthetic", scoped_host=True, relay_url="http://127.0.0.1:12345")
+    state = {"connected": True, "connections": [row]}
+
+    def refresh(worker):
+        worker.done.emit(state)
+        worker.finished.emit()
+
+    monkeypatch.setattr(StationStateProbe, "start", refresh)
+    window.update_station_connections(state)
+    try:
+        window.open_collector_manager()
+        original = window.collector_dialog
+        assert original.bound_robot_id == rid
+        assert original.known_hosts == station_host_file(tmp_path, rid)
+        original.need_host_key("synthetic", "SHA256:new", "SHA256:old")
+        assert original.trust.isHidden()
+        original.close()
+        state = {"connected": False, "connections": [dict(row, connected=False)]}
+        window.open_collector_manager()
+        app.processEvents()
+        fresh = window.collector_dialog
+        assert fresh is not original and not fresh.bound_robot_id
+        assert fresh.known_hosts == tmp_path / "known_hosts"
+        assert fresh.target.text() == row["target"] and not fresh.robot_id.text()
+        assert not fresh.password.text() and not fresh.previous_fingerprint
+        fresh.need_host_key("synthetic", "SHA256:new", "SHA256:old")
+        assert fresh.trust.isVisible() and not fresh.trust.isChecked()
+        fresh.close()
+        window.test_robot = rid
+        window.open_collector_manager()
+        assert not window.collector_dialog.isVisible()
+        assert rid in window.connection_label.text()
+    finally:
+        window.close()

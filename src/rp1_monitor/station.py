@@ -174,6 +174,7 @@ class StationManager:
         self.state_lock = threading.Lock()
         self.connections = {}
         self.selected_robot_id = None
+        self.recorder = None
 
     def _selected_connection(self):
         with self.state_lock:
@@ -253,6 +254,20 @@ class StationManager:
             exc.robot_id = robot_id
             raise
 
+    def _release_offline_receiver(self, connection):
+        """Retire an idle, dead tunnel only after the replacement has been verified."""
+        robot_id = connection.identity["robot_id"]
+        if self._projection(connection)["connected"] or connection.deploy_lock.locked():
+            raise ValueError(f"{robot_id} 仍在线或正在操作，未切换后台连接")
+        if self.recorder and self.recorder.state(robot_id)["active"]:
+            raise ValueError(f"{robot_id} 仍在记录，未切换后台连接")
+        if connection.relay_server:
+            runtime = connection.relay_server.config.app.state.runtime
+            status = runtime.spool.status()
+            if status["pending_windows"] or status["review_windows"] or runtime.board_journal.pending():
+                raise ValueError(f"{robot_id} 仍有待上传或待核对的数据，请先核对旧后台连接")
+        self._stop_connection(connection)
+
     def connect(self, query):
         _, host = parse_ssh_target(query.target)
         if query.previous_address_fingerprint and not (query.expected_robot_id and query.previous_fingerprint):
@@ -262,9 +277,13 @@ class StationManager:
             raise ValueError("已有连接任务，请等待完成后再操作")
         candidate = connection = None
         pending_trust = None
+        offline = None
         try:
             with self.state_lock:
                 for item in self.connections.values():
+                    if item.collector == collector and not self._projection(item)["connected"]:
+                        offline = item
+                        continue
                     if item.collector == collector or (query.previous_fingerprint and item.collector[:2] == collector[:2]):
                         raise ValueError(f"该采集端已有连接（{item.identity['robot_id']}）。请在原窗口的设备设置断开该后台连接，再切换连接。机器人上的运控记录继续。")
             trusted = station_host_file(self.directory, query.expected_robot_id)
@@ -288,7 +307,8 @@ class StationManager:
             if query.expected_robot_id and identity["robot_id"] != query.expected_robot_id:
                 raise ValueError(f"当前连接为 {identity['robot_id']}，本窗口指定 {query.expected_robot_id}；请核对机器人。")
             with self.state_lock:
-                if identity["robot_id"] in self.connections:
+                existing = self.connections.get(identity["robot_id"])
+                if existing is not None and existing is not offline:
                     raise ValueError("该机器人已有连接，请先断开原连接，避免两个接收器争用摘要")
             if self.store.engine.dialect.name != "postgresql" and identity["source_kind"] == "ros2":
                 raise ValueError("真机数据应统一写入PostgreSQL，请先配置长期历史库；旧SQLite历史保留，不会迁移或删除")
@@ -318,6 +338,8 @@ class StationManager:
                 address = host if query.ssh_port == 22 else f"[{host}]:{query.ssh_port}"
                 self._stage_peer_key(pending_trust, query, address,
                                      candidate.transport.get_remote_server_key(), identity["robot_id"])
+            if offline is not None:
+                self._release_offline_receiver(offline)
             if device is None:
                 registration = DeviceRegistration(
                     **identity, name=identity["robot_id"], token=secrets.token_urlsafe(32),
@@ -795,6 +817,7 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
                 for row in manager.status()["connections"]]
 
     recorder = FleetRecorder(app.state.store, directory, recording_source, recording_roster)
+    manager.recorder = recorder
     app.state.recorder = recorder
     register_recordings(app, recorder, recording_source, reader, record_control)
 

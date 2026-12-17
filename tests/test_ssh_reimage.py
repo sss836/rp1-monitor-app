@@ -151,6 +151,63 @@ def test_missing_address_with_existing_robot_pin(site):
     assert site.connect().json()["status"] == "connected"
 
 
+def offline_receiver(site):
+    site.wire.key = site.old
+    assert site.connect().json()["status"] == "connected"
+    old = site.manager.connections[ROBOT]
+    old.tunnel.transport.is_active.return_value = False
+    site.wire.key = site.new
+    return old
+
+
+@pytest.mark.parametrize("replacement", [ROBOT, "SIM-OTHER"])
+def test_dead_receiver_allows_verified_reconnection_after_address_removal(site, replacement):
+    old = offline_receiver(site)
+    old_transport = old.tunnel.transport
+    site.wire.robot = replacement
+    site.shared.write_text("")
+    assert site.connect().json()["status"] == "host_key_required"
+    assert site.manager.connections[ROBOT] is old
+    answer = site.connect(confirmed_fingerprint=fingerprint(site.new)).json()
+    if replacement == ROBOT:
+        assert answer["status"] == "host_key_changed" and answer["robot_id"] == ROBOT
+        assert site.manager.connections[ROBOT] is old
+        old.tunnel.transport.close.assert_not_called()
+        answer = site.connect(expected_robot_id=ROBOT, **site.approval).json()
+    assert answer["status"] == "connected"
+    assert list(site.manager.connections) == [replacement]
+    old_transport.close.assert_called_once()
+    assert old.tunnel is None
+    assert paramiko.HostKeys(str(site.shared)).check(HOST, site.new)
+    assert paramiko.HostKeys(str(site.scoped)).check(HOST, site.new if replacement == ROBOT else site.old)
+
+
+@pytest.mark.parametrize("blocker", ["live", "busy", "recording", "pending_windows", "review_windows", "board"])
+def test_reimage_never_replaces_in_use_receiver(site, blocker, monkeypatch):
+    old = offline_receiver(site)
+    if blocker == "live":
+        old.tunnel.transport.is_active.return_value = True
+    elif blocker == "busy":
+        old.deploy_lock.acquire()
+    elif blocker == "recording":
+        monkeypatch.setattr(site.manager.recorder, "state", lambda rid: {"active": {"robot_id": rid}})
+    else:
+        old.relay_server = Mock()
+        runtime = old.relay_server.config.app.state.runtime
+        runtime.spool.status.return_value = {k: int(k == blocker) for k in ("pending_windows", "review_windows")}
+        runtime.board_journal.pending.return_value = [{}] if blocker == "board" else []
+    try:
+        answer = site.connect(**site.approval)
+        assert answer.status_code == 422
+        assert site.manager.connections[ROBOT] is old
+        old.tunnel.transport.close.assert_not_called()
+        assert all(paramiko.HostKeys(str(f)).check(HOST, site.old) for f in (site.shared, site.scoped))
+    finally:
+        if blocker == "busy":
+            old.deploy_lock.release()
+        old.relay_server = None
+
+
 def test_changed_key_does_not_authorize_collector_actions(site, monkeypatch):
     from rp1_monitor.collector_manager import CollectorManager
     from rp1_monitor.ssh_transport import HostKeyChanged

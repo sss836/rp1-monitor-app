@@ -1013,7 +1013,7 @@ class MonitorWindow(QMainWindow):
         self.connection_mode.setCurrentIndex(0)
         self.begin_preview(relay_url, "relay")
 
-    def restore_station_connection(self, attach=True, *, preferred=None):
+    def restore_station_connection(self, attach=True, *, preferred=None, on_refreshed=None):
         """Read the background list; refreshing never changes background connections."""
         if self._closing or not self.station_url or not self.station_token_file:
             return
@@ -1039,6 +1039,8 @@ class MonitorWindow(QMainWindow):
             self.connect_button.setEnabled(True)
             if not attach:
                 self.connection_label.setText("后台连接列表已只读刷新；本窗口预览保持不变")
+                if on_refreshed is not None:
+                    on_refreshed()
                 return
             wanted = self.test_robot or preferred
             row = (self.station_connections.get(wanted, {}) if wanted else
@@ -1454,18 +1456,30 @@ class MonitorWindow(QMainWindow):
         }
 
     def open_collector_manager(self):
+        selected = self.station_robots.currentData() or self.station_robot_id
+        if selected and self.station_url and self.station_token_file:
+            # A robot can go offline or be replaced while this window stays open.
+            self.restore_station_connection(
+                attach=False, preferred=selected,
+                on_refreshed=lambda: self._show_collector_manager(selected),
+            )
+            return
+        self._show_collector_manager(selected)
+
+    def _show_collector_manager(self, selected):
         from .desktop_collector import CollectorDialog
 
         dialog = getattr(self, "collector_dialog", None)
-        selected = self.station_robots.currentData() or self.station_robot_id
         row = self.station_connections.get(selected, {})
         if self.test_robot and not row.get("connected"):
             self.connection_label.setText(f"请先在此窗口连接并核对 {self.test_robot}，再管理采集端。")
             return
+        # A disconnected row retains a relay reservation, not a verified SSH identity.
+        bound = row if row.get("connected") else {}
         context = {
             "target": row.get("target") or self.ssh_target.text().strip(),
-            "robot_id": selected if row else "",
-            "known_hosts": self.station_host_file(row),
+            "robot_id": selected if bound else "",
+            "known_hosts": self.station_host_file(bound),
         }
         if (dialog is not None and not dialog.isVisible() and not dialog.worker
                 and (dialog.target.text().strip() != context["target"]
