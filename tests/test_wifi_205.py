@@ -143,7 +143,8 @@ def test_cancel_always_closes_and_awaits_restoration(monkeypatch):
     tunnel = SimpleNamespace(transport=SimpleNamespace(getpeername=lambda: ("192.0.2.1", 22),
                              open_session=lambda **kw: channel), url="http://127.0.0.1")
     monkeypatch.setattr(session, "FactoryClient", lambda url: SimpleNamespace(
-        probe=lambda: dict(robot_id="fixture", source_kind="ros2")))
+        probe=lambda: dict(robot_id="fixture", source_kind="ros2"),
+        list_segments=lambda: dict(active_segment_id=None, segments=[])))
     monkeypatch.setattr(session, "inventory", lambda: [])
     monkeypatch.setattr(session, "wired", lambda *a: None)
     monkeypatch.setattr(session.Link, "start", lambda *a: state.append("start"))
@@ -245,3 +246,18 @@ def test_scan_station_uses_only_native_read_and_rejects_control(tmp_path, monkey
     assert client.post(path, headers=headers, json=body).json()["networks"] == []
     assert calls == [(dict(action="scan", image=body["image"]), "")]
     app.state.station.connections.clear()
+
+
+@pytest.mark.parametrize("action", ["scan", "sta", "ap"])
+def test_active_recording_blocks_wifi_changes_before_ssh_command(monkeypatch, action):
+    tunnel = SimpleNamespace(url="http://127.0.0.1", transport=SimpleNamespace(
+        getpeername=lambda: ("192.0.2.1", 22),
+        open_session=lambda **kw: pytest.fail("must not change the radio during motion")))
+    monkeypatch.setattr(session, "inventory", lambda: [])
+    monkeypatch.setattr(session, "wired", lambda *a: None)
+    monkeypatch.setattr(session, "FactoryClient", lambda url: SimpleNamespace(
+        probe=lambda: dict(robot_id="fixture", source_kind="ros2"),
+        list_segments=lambda: dict(active_segment_id="other-sn", segments=[])))
+    with pytest.raises(ValueError, match="正在记录运控"):
+        session.run(dict(connected=True, robot_id="fixture", tunnel=tunnel), dict(action=action), "",
+                    dict(robot_id="fixture"), threading.Event(), threading.Event(), lambda *a: None)

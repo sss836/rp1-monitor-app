@@ -99,7 +99,7 @@ class FactoryClient:
                 raise FactoryClientError("工厂采集服务响应必须是JSON对象")
             return result
         except httpx.HTTPError as exc:
-            raise FactoryClientError("无法连接工厂采集服务；请检查网线、SSH隧道和采集端", 503) from exc
+            raise FactoryClientError("无法连接工厂采集服务，请检查网络、SSH 隧道和采集端", 503) from exc
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise FactoryClientError("工厂采集服务没有返回有效JSON") from exc
 
@@ -171,6 +171,16 @@ class FactoryClient:
             self._probe(client)
             return self._info(self._json(client, "GET", f"{SEGMENTS_PATH}/{identifier}"), identifier)
 
+    def live_page(self, segment_id, offsets):
+        identifier = UUID(str(segment_id))
+        with self._client() as client:
+            page = self._json(client, "GET", f"{SEGMENTS_PATH}/{identifier}/live", params=offsets)
+        info = self._info(page.get("info"), identifier)
+        rows = page.get("rows")
+        if info["state"] != "recording" or not isinstance(rows, list) or len(rows) > 384:
+            raise FactoryClientError("实时记录状态或数据格式无效", 409)
+        return {"info": info, "rows": rows}
+
     def seal(self, segment_id):
         """End exactly this recording segment; never stop a robot policy or motor."""
         identifier = UUID(str(segment_id))
@@ -224,8 +234,11 @@ class FactoryClient:
                 raise FactoryClientError("片段清单与已核对的历史片段不一致；请重新读取", 409)
             count = 0
             try:
+                # The local relay stages the original before sending headers. A long
+                # recording over Wi-Fi can take more than a normal JSON request.
+                timeout = httpx.Timeout(self._timeout, read=max(10, min(180, 10 + manifest["bytes"] / 262144)))
                 with client.stream("GET", self.url + f"{SEGMENTS_PATH}/{identifier}/data",
-                                   headers={"Accept-Encoding": "identity"}) as response:
+                                   timeout=timeout, headers={"Accept-Encoding": "identity"}) as response:
                     self._status(response)
                     if response.headers.get("content-encoding", "identity").lower() != "identity":
                         raise FactoryClientError("片段下载不接受压缩响应")

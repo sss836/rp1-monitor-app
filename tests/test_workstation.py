@@ -136,7 +136,13 @@ def test_reviewed_schema_includes_long_term_recording_migration():
 
 def test_same_wire_keeps_robot_trust_and_records_separate(tmp_path, monkeypatch):
     import paramiko
-    from rp1_monitor.ssh_transport import HostKeyRequired, check_host_key, fingerprint, station_host_file
+
+    from rp1_monitor.ssh_transport import (
+        HostKeyRequired,
+        check_host_key,
+        fingerprint,
+        station_host_file,
+    )
     from rp1_monitor.station import ConnectRequest
 
     directory = tmp_path / "station"
@@ -175,7 +181,7 @@ def test_same_wire_keeps_robot_trust_and_records_separate(tmp_path, monkeypatch)
     with pytest.raises(ValueError, match="SIM-A"):
         connect("SIM-B")
     manager.disconnect("SIM-A")
-    with pytest.raises(ValueError, match="网线接到 SIM-A"):
+    with pytest.raises(ValueError, match="当前连接为 SIM-A"):
         connect("SIM-B", confirm=True)
     assert not station_host_file(directory, "SIM-B").exists()
     wire = "SIM-B"

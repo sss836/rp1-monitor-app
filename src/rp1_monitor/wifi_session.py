@@ -278,11 +278,18 @@ def run(context, request, password, result, cancel, confirm, progress):
         peer = tunnel.transport.getpeername()[0]
         result["pc"] = inventory()
         wired(peer, result["pc"])
-        probe = FactoryClient(tunnel.url).probe()
+        client = FactoryClient(tunnel.url)
+        probe = client.probe()
         if (probe["source_kind"] != "ros2" or probe["robot_id"] != result["robot_id"]
                 or (result.get("stream_id") and probe.get("stream_id") and result["stream_id"] != probe["stream_id"])
                 or cancel.is_set()):
             raise ValueError("SSH 对端身份不一致或会话已变化")
+        # A scan or a temporary AP can drop a different workstation's live link.
+        # Ask this robot, even if our local page shows another SN or a stale list.
+        if request["action"] in ("scan", "sta", "ap"):
+            listing = client.list_segments()
+            if listing["active_segment_id"] or any(row["state"] == "recording" for row in listing["segments"]):
+                raise ValueError("机器人正在记录运控数据，请结束记录并保存后再进行无线扫描或测试")
         channel = tunnel.transport.open_session(timeout=5)
         link = Link(channel, result)
         link.cancel = cancel
