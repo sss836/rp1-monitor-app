@@ -66,6 +66,7 @@ from .factory_test_catalog import (
     standalone_catalog,
     test_catalog,
 )
+from .motion_sync import MotionSync, check_match, sync_problem
 
 _WORKERS = set()
 TYPES = {"standing": "站立", "walking": "行走", "running": "跑步", "stunt": "特技"}
@@ -276,6 +277,9 @@ class FactoryPanel(QScrollArea):
         self.identity = None
         self._motion_epoch = 0
         self._motion_worker = None
+        self.motion_sync = MotionSync(self.store)
+        self._sync_progress = None
+        self._sync_retry = self.motion_sync.path.exists()
         self._motion_next_poll = 0.0
         self._motion_confirmed_at = None
         self._motion_confirmed_wall = None
@@ -310,7 +314,7 @@ class FactoryPanel(QScrollArea):
         layout = QVBoxLayout(page)
         layout.setContentsMargins(1, 1, 1, 1)
         layout.setSpacing(8)
-        self.notice = _text("主控、标定、功能、运控分别测试。运控先开始记录，再到机器人端手动启动deploy，测试后读取数据。", label_type=_NoticeLabel)
+        self.notice = _text("主控、标定、功能、运控分别测试。运控先开始记录，再到机器人端手动启动deploy，结束记录后自动校验保存。", label_type=_NoticeLabel)
         row = QHBoxLayout()
         self.sn_edit = QComboBox()
         row.addWidget(_text("样品 SN" if not free_test else "临时记录"))
@@ -476,22 +480,24 @@ class FactoryPanel(QScrollArea):
 
         actions = QHBoxLayout()
         self.start_button = self._button(actions, "开始记录", self.start_segment)
-        self.read_button = self._button(actions, "结束记录并取回", self.read_data)
-        self.read_button.setToolTip("结束并取回当前样品、机器人及测试项目的活动记录。")
+        self.read_button = self._button(actions, "结束记录", self.read_data)
+        self.read_button.setToolTip("结束本段并自动校验保存，机器人原件保留，不停止策略。")
         actions.insertWidget(0, _text("仅控制记录，策略由现场人员在机器人端手动启动。"), 1)
         advanced = QPushButton("高级设置")
         advanced.setCheckable(True)
         advanced.toggled.connect(motion_connection.setVisible)
         actions.addWidget(advanced)
         self.action_buttons.append(advanced)
+        self.motion_sync_label = _text("")
+        self.motion_sync_label.setAccessibleName("运控记录同步状态")
+        recording_layout.addWidget(self.motion_sync_label)
         recording_layout.addLayout(actions)
         recording_layout.addWidget(motion_connection)
 
-        self.motion_notice = _text("测试期间可接网线查看实时趋势。取回后在“测试数据”查看曲线和关键统计。")
+        self.motion_notice = _text("记录中可切换到「实时趋势」，结束后在「测试数据」查看曲线与关键统计。")
         self.motion_notice.setObjectName("factoryMotionNotice")
         self.motion_notice.setAccessibleName("动作日志连接、开始记录与导入结果")
         self.motion_notice.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        self.motion_notice.setText("取回后在“测试数据”查看曲线与关键统计，结论需人工核实。")
         self.notice.text_changed.connect(self.motion_notice.setText)
         recording_layout.addWidget(self.motion_notice)
         self.motion_recovery = QWidget()
@@ -508,7 +514,11 @@ class FactoryPanel(QScrollArea):
         self.duration_timer.timeout.connect(self.update_duration)
         self.duration_timer.timeout.connect(self._poll_motion)
         self.duration_timer.start(1000)
-        self.manual_deploy_guide = _text("确认样品 SN 与机器人后开始记录。现场人员在机器人端手动启动策略，站立期间可接网线查看实时趋势。站立记录达到2小时后取回；行走、跑步和特技无两小时时长要求。结束记录后在“测试数据”查看曲线和关键统计。24轴特技使用UFO，28轴不适用。结论由人员填写。")
+        self.manual_deploy_guide = _text(
+            "核对 SN 后开始记录，策略由现场人员在机器人端手动启动。可用网线或稳定的 Wi-Fi 连接，"
+            "在「实时趋势」查看数据。断线后请重新连接同一机器人，电脑将自动补传。"
+            "点击「结束记录」后自动校验并保存到本 SN。站立要求达到 2 小时，行走、跑步和特技不设时长门槛。"
+            "仅 24 轴使用 UFO，28 轴不适用。结论由人员填写。")
         body.addWidget(self.manual_deploy_guide)
         self.functional_check_box = QGroupBox("整机功能必测 · 24轴 / 28轴")
         function_layout = QVBoxLayout(self.functional_check_box)
@@ -535,7 +545,7 @@ class FactoryPanel(QScrollArea):
         self.history_counts = _text("等待连接")
         self.history_counts.setObjectName("factoryMotionCaption")
         history_header.addWidget(self.history_counts, 1)
-        self.motion_history_button = self._button(history_header, "取回所选历史片段", self.import_motion_history)
+        self.motion_history_button = self._button(history_header, "补读所选历史片段", self.import_motion_history)
         history_layout.addLayout(history_header)
         self.remote_table = _table(["SN / 类型", "机器人 / 来源", "状态 / 片段ID", "有效点（健康 / 运动）", "开始时间", "本机副本"])
         history_layout.addWidget(self.remote_table)
@@ -546,7 +556,7 @@ class FactoryPanel(QScrollArea):
         body.addLayout(buttons)
         self.work_tabs.addTab(self.build_workflow(record), "测试项目")
 
-        evidence = QGroupBox("电脑已保存日志（拔插网线不影响这些文件）")
+        evidence = QGroupBox("电脑已保存日志（断开连接后仍可查看）")
         body = QVBoxLayout(evidence)
         self.local_table = _table(["类型 / 来源", "时间 / 状态", "片段ID", "有效点 / 缺失"])
         self.local_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
@@ -842,9 +852,9 @@ class FactoryPanel(QScrollArea):
                                     self._motion_active_id = None
                             self.update_motion_controls()
                     if exc.sealed_info:
-                        self.notice.setText(f"片段{exc.identifier}的记录已结束（{exc.sealed_info['state']}）；导入失败：{exc}。机器人原件保留，可重新导入；后续测试需新开记录段。电脑已有文件保留。")
+                        self.notice.setText(f"片段{exc.identifier}的记录已结束（{exc.sealed_info['state']}）；保存未完成：{exc}。原件保留，恢复连接后自动重试，也可在历史片段补读。")
                     else:
-                        self.notice.setText(f"片段{exc.identifier}的结束结果待确认：{exc}。请接线刷新核对，不应假定仍在记录或已经结束；电脑已有文件保留。")
+                        self.notice.setText(f"片段{exc.identifier}的结束结果待确认：{exc}。请重新连接后核对，不应假定仍在记录或已经结束；电脑已有文件保留。")
                 elif isinstance(exc, HostKeyRequired):
                     self.notice.setText(f"首次连接 {exc.host}，观察到主机指纹：{exc.fingerprint}。请与机器人实际指纹核对后填入“已核对的SSH指纹”，再连接。")
                 else:
@@ -937,6 +947,9 @@ class FactoryPanel(QScrollArea):
             self.notice.setText("正在保存或导出当前结果，请完成后再切换SN。")
             return
         if self.sn != sn:
+            self._sync_progress = None
+            self._sync_retry = self.motion_sync.path.exists()
+            self._motion_next_poll = 0.0
             self.image_reading = None
             self.completion_notice.hide()
             self.plot.clear()
@@ -2038,7 +2051,8 @@ class FactoryPanel(QScrollArea):
 
         if self.busy or self.closing or self._motion_worker is not None:
             return
-        if not force and (self._motion_paused or not self.motion_record_box.isVisible()
+        watching = bool(self.sn and (self._motion_active_id or self._sync_retry))
+        if not force and (self._motion_paused or not (self.motion_record_box.isVisible() or watching)
                           or time.monotonic() < self._motion_next_poll):
             return
         target = self._motion_target(main_only=main_only)
@@ -2046,7 +2060,9 @@ class FactoryPanel(QScrollArea):
             if force:
                 self.notice.setText("请在设备设置连接机器人，或使用高级设置中的独立 SSH。")
             return
-        self._motion_next_poll = time.monotonic() + 3
+        self._motion_next_poll = time.monotonic() + (1 if watching else 3)
+        sn = self.sn
+        expected_robot = self.test_robot
         epoch = self._motion_epoch
         url, robot_id, source_kind, tunnel = target
         client = self.client if self.client and self.client.url == url else None
@@ -2059,7 +2075,17 @@ class FactoryPanel(QScrollArea):
             listing = connection.list_segments()
             if (connection.robot_id, connection.source_kind) != (robot_id, source_kind):
                 raise ValueError("动作记录服务与主界面的机器人身份不一致，请核对设备连接。")
-            return connection, {"robot_id": robot_id, "source_kind": source_kind}, listing, tunnel
+            value = connection, {"robot_id": robot_id, "source_kind": source_kind}, listing, tunnel
+            if (not sn or (expected_robot and robot_id != expected_robot)
+                    or (not listing["active_segment_id"] and not self._sync_retry)):
+                return value, "", None, False
+            try:
+                progress, completed = self.motion_sync.poll(connection, listing, sn)
+                retry = any(item["sn"] == sn for item in self.motion_sync.pending().values())
+                return value, progress, completed, retry
+            except (ValueError, TypeError, KeyError, OSError, sqlite3.Error) as exc:
+                # An unavailable mirror must not prevent ending an active record.
+                return value, sync_problem(exc), None, True
 
         def current():
             return (not self.closing and not self.busy and self._motion_epoch == epoch
@@ -2068,7 +2094,18 @@ class FactoryPanel(QScrollArea):
         def received(value):
             if current():
                 try:
-                    self.connected(value)
+                    connection, progress, completed, retry = value
+                    if self.sn != sn:
+                        self._motion_next_poll = 0.0
+                        return
+                    self._sync_retry = retry
+                    self._sync_progress = (sn, connection[2]["active_segment_id"], progress)
+                    self.connected(connection)
+                    if completed:
+                        self.refresh_local()
+                        state = "已结束" if completed["state"] == "sealed" else "记录异常中断，请复核"
+                        self.notice.setText(f"{sn} · {TYPES[completed['test_type']]} · {state}。"
+                                            "电脑已自动校验保存，请核对现场结论。")
                 except (ValueError, OSError, TypeError, KeyError) as exc:
                     failed(exc)
 
@@ -2156,7 +2193,7 @@ class FactoryPanel(QScrollArea):
         selection = self._motion_selection()
         local_ids = {row["segment_id"] for row in self.local_rows if self._motion_row_key(row) == selection}
         saved = sum(row["segment_id"] in local_ids for row in rows)
-        detail = f"已取回 {saved} 段　待取回 {len(rows) - saved} 段"
+        detail = f"已保存 {saved} 段　待补读 {len(rows) - saved} 段"
         self.history_counts.setText(("上次确认 · " if not ready else "") + detail if rows else
                                     "当前选择暂无片段" if ready else "等待连接核对")
         if not force and rows == shown:
@@ -2176,7 +2213,7 @@ class FactoryPanel(QScrollArea):
             self._fill(self.remote_table, index, [f"{row['sn']} / {TYPES[row['test_type']]}",
                        f"{row['robot_id']} / {row['source_kind']}", f"{state} / {row['segment_id']}",
                        f"{valid.get('health', '—')} / {valid.get('motion', '—')}", started.strftime("%m-%d %H:%M:%S"),
-                       "已取回" if imported else "待取回"])
+                       "已保存" if imported else "待补读"])
             for column in range(self.remote_table.columnCount()):
                 cell = self.remote_table.item(index, column)
                 cell.setToolTip(cell.text())
@@ -2258,7 +2295,17 @@ class FactoryPanel(QScrollArea):
             else:
                 note = f"共 {observed:,} · 无效 {observed - good:,}"
             self.motion_metric_notes[i].setText(note)
-        self.motion_metric_notes[3].setText(("尚未取回" if ready else "最后一次确认") if ours else "")
+        self.motion_metric_notes[3].setText(("记录中" if ready else "最后一次确认") if ours else "")
+        sync_text = ""
+        if ours or self._sync_retry:
+            if not ready and (ours or self._sync_progress):
+                sync_text = "电脑同步暂停，机器人记录状态待确认。请重新连接同一机器人，恢复后自动补传。"
+            elif self._sync_progress and self._sync_progress[:2] == (self.sn, self._motion_active_id):
+                sync_text = self._sync_progress[2]
+            if not sync_text and ours:
+                sync_text = "等待电脑接收首批数据…"
+        self.motion_sync_label.setText(sync_text)
+        self.motion_sync_label.setVisible(bool(sync_text))
         self.motion_valid_points.setText(f"{counts['motion']:,}" if "motion" in counts else "—")
         self.motion_health_points.setText(f"{counts['health']:,}" if "health" in counts else "—")
         self.start_button.setEnabled(idle and ready and bool(self.sn) and supported and not wrong_robot
@@ -2356,7 +2403,7 @@ class FactoryPanel(QScrollArea):
     def release_pending(self):
         pending = self._motion_pending_here()
         if not pending or not self._motion_ready() or self._motion_active_id:
-            self.notice.setText("接回网线并核对机器人无活动段后，才能解除待确认请求。")
+            self.notice.setText("重新连接并核对机器人无活动段后，才能解除待确认请求。")
             return
         request = pending[0]
         client = self.client
@@ -2415,14 +2462,22 @@ class FactoryPanel(QScrollArea):
                 self._write_intent(request)
             info = client.start(request)
             self._write_intent(request, True)
+            warning = ""
+            if info["state"] == "recording":
+                try:
+                    self.motion_sync.watch(info)
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    warning = sync_problem(exc)
             try:
                 listing = client.list_segments()
             except (ValueError, OSError):
                 listing = None
-            return info, listing, ""
+            return info, listing, warning
 
         def complete(value):
             info, listing, notice = value
+            self._sync_retry = True
+            self._motion_next_poll = 0.0
             current = self._motion_epoch == epoch
             if current and listing is not None:
                 self.render_remote(listing)
@@ -2434,8 +2489,8 @@ class FactoryPanel(QScrollArea):
                 self._motion_problem = "开始回执已收到，等待重新核对活动段"
                 self._motion_next_poll = 0.0
             if info is not None:
-                notice = (f"{info['sn']} · {TYPES[info['test_type']]}已开始记录，请在机器人端现场操作。"
-                          if info["state"] == "recording" else "原片段已结束，可在历史片段中取回。")
+                notice = (f"{info['sn']} · {TYPES[info['test_type']]}已开始记录。{notice}"
+                          if info["state"] == "recording" else "原片段已结束，可在历史片段中补读。")
             self.notice.setText(notice)
 
         self._job(operation, complete, on_error=self._motion_action_failed,
@@ -2473,8 +2528,9 @@ class FactoryPanel(QScrollArea):
         identifier = row["segment_id"]
         client = self.client
         answer = QMessageBox.question(
-            self, "结束记录并取回",
-            f"结束 {row['sn']} · {row['robot_id']} 的{TYPES[row['test_type']]}记录并取回电脑？",
+            self, "结束记录",
+            f"结束 {row['sn']} · {row['robot_id']} 的{TYPES[row['test_type']]}记录？"
+            "电脑将自动校验并保存，机器人保留原件。此操作不会停止策略。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
         )
         if answer != QMessageBox.StandardButton.Yes:
@@ -2493,10 +2549,12 @@ class FactoryPanel(QScrollArea):
             if (listing.get("active_segment_id") != identifier or not current or current["state"] != "recording"
                     or self._motion_row_key(current) != selection):
                 raise ValueError("活动记录已变化，请重新核对本段状态。")
+            check_match(current, row)
             return self._download_segment(client, current, True)
 
+        self._sync_retry = True
         self._job(operation, lambda value: self._motion_imported(value, epoch), on_error=self._motion_action_failed,
-                  progress=f"正在结束并取回 {row['sn']} 的{TYPES[row['test_type']]}记录…",
+                  progress=f"正在结束并自动校验保存 {row['sn']} 的{TYPES[row['test_type']]}记录…",
                   after_success=self.select_local)
 
     def import_motion_history(self):
@@ -2516,8 +2574,10 @@ class FactoryPanel(QScrollArea):
 
     def _motion_imported(self, value, epoch):
         imported, listing = value
-        if self._motion_epoch != epoch:
-            listing = None
+        self._motion_next_poll = 0.0
+        if self._motion_epoch != epoch or self.sn != imported["sn"]:
+            self.notice.setText(f"{imported['sn']} 的记录已保存，请在对应 SN 下查看。")
+            return
         elif listing is None:
             self._motion_problem = "数据已取回，等待核对机器人记录状态"
             self._motion_next_poll = 0.0
@@ -2528,11 +2588,13 @@ class FactoryPanel(QScrollArea):
         sealed_info = None
         if seal:
             try:
+                self.motion_sync.watch(row)
                 sealed_info = client.seal(identifier)
+                check_match(sealed_info, row)
             except Exception as exc:
                 raise SegmentImportError(str(exc), identifier) from exc
         try:
-            imported = client.import_segment(identifier, self.store)
+            imported = self.motion_sync.finish(client, sealed_info or row)
         except Exception as exc:
             if sealed_info:
                 raise SegmentImportError(str(exc), identifier, sealed_info) from exc
@@ -2557,7 +2619,8 @@ class FactoryPanel(QScrollArea):
                 break
         duration = summary["duration_seconds"]
         duration_text = "时长未知" if duration is None else f"记录{duration / 60:.2f}分钟"
-        self.notice.setText(f"已校验并保存电脑副本；{duration_text}，" + duration_status(summary) + "。机器人原件保留，性能结论仍需核对关键数据。" +
+        state = "已结束" if imported["state"] == "sealed" else "记录异常中断，请复核"
+        self.notice.setText(f"{imported['sn']} · {state} · 已校验并保存电脑副本；{duration_text}，" + duration_status(summary) + "。机器人原件保留，性能结论仍需核对关键数据。" +
                             (" 重复导入，沿用已有文件。" if imported.get("duplicate") else "") +
                             (" 远端列表刷新未完成，本地保存成功。" if listing is None else ""))
 

@@ -150,7 +150,7 @@ class SshTunnel:
                 transport.close()
             if sock:
                 sock.close()
-            raise ValueError("SSH连接失败，请检查网线、机器人IP、SSH端口和服务") from None
+            raise ValueError("SSH 连接失败，请检查网线或 Wi-Fi、机器人 IP、SSH 端口和服务") from None
 
     def close(self):
         self.transport.close()

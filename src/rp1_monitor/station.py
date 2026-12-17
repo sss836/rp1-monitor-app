@@ -234,7 +234,7 @@ class StationManager:
             with self.state_lock:
                 for item in self.connections.values():
                     if item.collector == collector:
-                        raise ValueError(f"该采集端已有连接（{item.identity['robot_id']}）。请在原窗口的设备设置断开该后台连接，再换网线。机器人上的行走记录继续。")
+                        raise ValueError(f"该采集端已有连接（{item.identity['robot_id']}）。请在原窗口的设备设置断开该后台连接，再切换连接。机器人上的运控记录继续。")
             trusted = station_host_file(self.directory, query.expected_robot_id)
             key_file = trusted
             if query.expected_robot_id:
@@ -258,7 +258,7 @@ class StationManager:
             except (httpx.HTTPError, ValueError, KeyError):
                 raise ValueError("SSH已连接，但未读到正确采集端；请确认机器人监听程序已开启及8891端口") from None
             if query.expected_robot_id and identity["robot_id"] != query.expected_robot_id:
-                raise ValueError(f"网线接到 {identity['robot_id']}，本窗口指定 {query.expected_robot_id}；请核对机器人。")
+                raise ValueError(f"当前连接为 {identity['robot_id']}，本窗口指定 {query.expected_robot_id}；请核对机器人。")
             if not pending_trust and key_file.exists():
                 # Preserve the first robot's verified address key when its window later becomes bound.
                 import paramiko

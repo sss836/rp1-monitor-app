@@ -3,7 +3,7 @@
 import tempfile
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 
@@ -39,6 +39,11 @@ def register_factory_proxy_routes(app, runtime, *, client_factory=FactoryClient)
     @router.get("/{segment_id}")
     def info(segment_id: UUID) -> FactorySegmentInfo:
         return call(lambda client: client.get_segment(segment_id))
+
+    @router.get("/{segment_id}/live")
+    def live(segment_id: UUID, motion: int = Query(ge=0), health: int = Query(ge=0),
+             events: int = Query(ge=0)) -> dict:
+        return call(lambda client: client.live_page(segment_id, dict(motion=motion, health=health, events=events)))
 
     @router.post("/{segment_id}/seal")
     def seal(segment_id: UUID) -> FactorySegmentInfo:

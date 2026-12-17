@@ -50,9 +50,9 @@ from .desktop_connection import (
 )
 from .desktop_theme import DIALOG_STYLE, install_light_theme
 from .health_view import build_health
+from .imu_attitude import ATTITUDE, attitude_degrees
 from .joint_display import indexed_joint_name, reported_joints
 from .models import metric_max_age_ms
-from .imu_attitude import ATTITUDE, attitude_degrees
 
 _PROBES = set()
 _RETIRED_READERS = set()
@@ -952,8 +952,8 @@ class MonitorWindow(QMainWindow):
                 if station else "上位机服务填写relay根地址。后台独立运行；临时SSH直读随窗口退出，不承担中央上传。缺失和过期数据保持未知。"
             )
         self.connection_help.setText(
-            "输入 ssh robo@192.168.137.250 和密码；机器人监听需已开启。只转发端口，不执行机器人命令。关闭窗口后电脑后台继续接收。"
-            if station else "填写这台电脑后台 relay 的本机地址。网线SSH隧道与转发应由独立后台维护；关闭本窗口不影响后台。"
+            "运控记录可使用网线或 Wi-Fi。填写 ssh 用户名@机器人实际IP 和密码，核对机器人编号。请先启动采集端。"
+            if station else "填写这台电脑后台 relay 的本机地址。SSH 隧道与转发应由独立后台维护；关闭本窗口不影响后台。"
             if relay
             else "临时直读机器人已有采集端：只用于排查，不负责中央上传；本窗口创建的SSH隧道随窗口关闭。需系统密钥或 ssh-agent，首次指纹请在终端确认。"
         )
@@ -1553,9 +1553,9 @@ class MonitorWindow(QMainWindow):
         upload = frame.get("upload", {})
         if upload.get("stage") == "upper_computer":
             link = (
-                "机器人网线链路已连接"
+                "机器人采集链路已连接"
                 if upload.get("collector_connected")
-                else "机器人网线链路失联，当前数值未知"
+                else "机器人采集链路失联，当前数值未知"
             )
             self.connection_label.setText(f"上位机已连接 · {frame['robot_id']} · {link}")
         else:
