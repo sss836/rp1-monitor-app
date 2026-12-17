@@ -336,7 +336,10 @@ def record_local(store, sn):
     with store.lock:
         row = store.db.execute("SELECT robot_id FROM robot_sample_binding WHERE sample_id=?", (sn,)).fetchone()
     if row is None:
-        return []
+        identity = store.report_identity(sn)
+        if not identity or identity["source_kind"] != "ros2":
+            return []
+        row = (identity["robot_id"],)
     return record_entries(store, sn, _entries(store, sn, row[0]), origin=origin_of(store), operator="")
 
 
@@ -624,7 +627,7 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True)
                 break
     state = remote["cycle"]["state"]
     items = catalog(store, sn)
-    return status(store, sn) | {"inspections": remote.get("inspections", []), "cycle_state": state, "problems": problems, "submissions": remote.get("submissions", []),
+    return status(store, sn) | {"backup_contract": remote.get("backup_contract"), "inspections": remote.get("inspections", []), "cycle_state": state, "problems": problems, "submissions": remote.get("submissions", []),
                                  "review_contract": remote.get("review_contract", 0),
                                  "identity_digest": core.identity_digest(known),
                                  "catalog_digest": core.catalog_digest(model_of(store, sn), items)}

@@ -302,7 +302,7 @@ class NativePlatformService:
             return {name: self.client.call("GET", f"/api/v1/setup/{name}") for name in ("catalog", "campaigns", "options")}
         if action == "contexts":
             return {"items": self.client.call("GET", f"/api/v1/setup/campaigns/{uid(p['campaign_id'])}/contexts")}
-        if action in {"ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup", "ledger_restore"}:
+        if action in {"ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup", "ledger_restore", "ledger_find", "ledger_recover"}:
             return self._ledger(action, p)
         if action == "factory_results":
             return self._listing("/api/v1/factory/robot-result-archives", p, {"source_id", "robot_id", "serial_number", "status", "before", "limit"})
@@ -397,6 +397,10 @@ class NativePlatformService:
 
         if self.session().get("system") != "MFG":
             raise NativePlatformError("factory_mfg_only")
+        from . import ledger_evidence
+        if action == "ledger_find":
+            self._require("can_submit_factory")
+            return ledger_evidence.search(self.client, p["term"])
         if action == "ledger_lookup":
             query = {k: p[k] for k in ("hw_fingerprint", "robot_id") if p.get(k)}
             return self.client.call("GET", "/api/v1/factory/robot-ledgers/lookup?" + urlencode(query))
@@ -410,6 +414,14 @@ class NativePlatformService:
             binding = (owner, self.client.base_url, self.session()["generation"], sn)
             try:
                 ledger_sync.ensure(store)
+                if action == "ledger_recover":
+                    self._ledger_review = None
+                    try:
+                        return {"ledger": ledger_evidence.restore(store, self.client, sn, int(p["n"]), owner)}
+                    except (ValueError, OSError) as exc:
+                        error = NativePlatformError("ledger_recovery_failed")
+                        error.message = str(exc) if isinstance(exc, ValueError) else "恢复失败，请检查本机空间和权限。"
+                        raise error from exc
                 if action == "ledger_status":
                     return {"ledger": ledger_sync.status(store, sn)}
                 if action == "ledger_restore":
@@ -418,6 +430,14 @@ class NativePlatformService:
                         raise NativePlatformError("ledger_basis_stale")
                     restored = ledger_sync.restore_summaries(store, self.client, sn, review["basis"]["cycle_id"])
                     return {"restored": restored, "ledger": ledger_sync.status(store, sn)}
+                observer_issues = []
+                if action == "ledger_sync" and p.get("observer"):
+                    try:
+                        ledger_sync.sync_backend(store, self.client, sn, owner=owner, upload=False)
+                        ledger_evidence.guard_cycle(store, sn, ledger_sync.current_cycle(store, sn)[0])
+                        observer_issues = ledger_evidence.collect_robot(store, sn, p["observer"])
+                    except (ValueError, OSError):
+                        observer_issues = [ledger_evidence.incident("未核对机器人记录，请确认采集连接和样品身份")]
                 ledger_sync.record_local(store, sn)
                 if action == "ledger_sync":
                     self._ledger_review = None
@@ -430,6 +450,16 @@ class NativePlatformService:
                     status = {"state": "synced" if allowed and not state["problems"] else "read_only",
                               "problems": state["problems"]}
                     ledger_sync.remember_status(store, sn, "platform", status)
+                    if allowed:
+                        try:
+                            backup = ledger_evidence.sync(store, self.client, sn, state, owner, observer_issues)
+                        except Exception as exc:
+                            reason = getattr(exc, "message", "") or (str(exc) if isinstance(exc,ValueError) else
+                                     "原件传输中断，请检查网络、本机文件及剩余空间，重新同步")
+                            backup = {"complete": False, "missing": [ledger_evidence.incident(reason)]}
+                        backup["observer"] = bool(p.get("observer"))
+                        ledger_sync.remember_status(store, sn, "backup", backup)
+                        state["backup"] = backup
                     state["last_sync"] = ledger_sync.last_status(store, sn)
                     state["upload_allowed"] = bool(allowed)
                     state["archives"] = ledger_sync.local_archives(store, sn, owner, self.client.base_url)

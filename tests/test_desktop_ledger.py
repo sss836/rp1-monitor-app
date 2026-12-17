@@ -103,3 +103,35 @@ def test_review_token_filter_and_delivery_are_explicit():
     assert "PC-01" in panel.details.toPlainText()
     panel.clear_review()
     assert panel.table.rowCount() == 0 and not panel.details.toPlainText() and not panel.delivery.text()
+
+
+def test_originals_select_round_and_restore_to_active_sample(monkeypatch):
+    from PySide6.QtWidgets import QInputDialog
+
+    app()
+    restored, calls = [], []
+
+    def request(action, body, callback):
+        calls.append((action, body))
+        if action == "ledger_find":
+            callback({"items": [dict(sn=sn, robot_id="16F-29", n=n, state="OPEN", backups=1)
+                                for n, sn in ((1, "OTHER"), (2, "RP1-0001"))]})
+        else:
+            value = ledger()
+            value["ledger"].update(recovered=6, cycle_id="RP1-0001#2", recovery_notes=["有一项待核对"])
+            callback(value)
+
+    panel = LedgerPanel(request, lambda: "")
+    panel.on_recovered = restored.append
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **kw: ("16F-29", True))
+    monkeypatch.setattr(QInputDialog, "getItem", lambda *a: (a[3][1], True))
+    panel.recover.click()
+    assert restored == ["RP1-0001"]
+    assert calls == [("ledger_find", {"term": "16F-29"}), ("ledger_recover", {"sn": "RP1-0001", "n": 2})]
+    assert "已取回并校验 6 份" in panel.status.text()
+    assert "有一项待核对" in panel.status.text()
+    value = ledger()
+    value["ledger"]["backup"] = {"complete": False, "counts": {"chart": 2}, "missing": ["原始日志未封存"]}
+    panel.show_ledger(value)
+    assert "原始日志未封存" in panel.status.text() and "未完整备份" in panel.status.text()
+    assert "曲线 2 份" in panel.status.text()

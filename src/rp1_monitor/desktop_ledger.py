@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -163,6 +164,13 @@ class LedgerPanel(QWidget):
         self.sn = QLineEdit()
         self.sn.setAccessibleName("台账整机SN")
         self.sn.setPlaceholderText("整机 SN（默认当前样品）")
+        self.history_report = None
+        self.view_history = QPushButton("打开历史报告")
+        self.view_history.clicked.connect(self.open_history)
+        self.view_history.hide()
+        self.recover = QPushButton("按编号 / SN 取回")
+        self.recover.clicked.connect(self.find_backup)
+        self.on_recovered = None
         self.sync_button = QPushButton("同步台账")
         self.sync_button.clicked.connect(self.sync)
         self.final_button = QPushButton("全部测试完成并上传")
@@ -170,6 +178,7 @@ class LedgerPanel(QWidget):
         self.final_button.clicked.connect(self.finish)
         row.addWidget(self.sn, 1)
         row.addWidget(self.sync_button)
+        row.addWidget(self.recover)
         row.addWidget(self.final_button)
         layout.addLayout(row)
         self.status = _label("尚未同步")
@@ -193,6 +202,7 @@ class LedgerPanel(QWidget):
         self.evidence.clicked.connect(self._evidence)
         self.evidence.hide()
         tools.addWidget(self.needs_attention)
+        tools.addWidget(self.view_history)
         tools.addStretch(1)
         tools.addWidget(self.restore)
         tools.addWidget(self.evidence)
@@ -217,7 +227,7 @@ class LedgerPanel(QWidget):
 
     def set_available(self, enabled):
         self._available = enabled
-        for widget in (self.sn, self.sync_button, self.final_button, self.restore, self.evidence):
+        for widget in (self.sn, self.sync_button, self.recover, self.final_button, self.restore, self.evidence):
             widget.setEnabled(enabled)
 
     def selected_sn(self):
@@ -225,6 +235,46 @@ class LedgerPanel(QWidget):
         if value and not self.sn.text().strip():
             self.sn.setText(value)
         return value
+
+    def open_history(self):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        if self.history_report:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.history_report))
+
+    def find_backup(self):
+        term, ok = QInputDialog.getText(self, "取回整机记录", "机器人编号或整机 SN", text=self.selected_sn())
+        if ok and term.strip():
+            self._request("ledger_find", {"term": term.strip()}, self.choose_backup)
+
+    def choose_backup(self, result):
+        rows = result["items"]
+        if not rows:
+            self.status.setText("未找到对应轮次，请核对编号或在原工位同步。")
+            return
+        options = [f"{r['sn']} · {r.get('robot_id') or '编号未登记'} · 第 {r['n']} 轮 · "
+                   f"{STATES.get(r['state'], r['state'])} · {r['backups']} 份备份" for r in rows]
+        label, ok = QInputDialog.getItem(self, "取回整机记录", "选择 SN 和轮次，已关闭轮次单独保存", options, 0, False)
+        if not ok:
+            return
+        row = rows[options.index(label)]
+        if not row["backups"]:
+            self.status.setText("本轮仅有台账摘要，请在原测试电脑同步原件。")
+            return
+        self._request("ledger_recover", {"sn":row["sn"],"n":row["n"]}, self.recovered)
+
+    def recovered(self, value):
+        result = value["ledger"]
+        if "history_path" not in result:
+            self.sn.setText(result["sn"])
+            if self.on_recovered:
+                self.on_recovered(result["sn"])
+        self.show_ledger(value)
+        self.status.setText(self.status.text()+f"\n已取回并校验 {result['recovered']} 份文件。"+
+            ("已关闭轮次只读报告 " + result["history_report"] if result.get("history_report")
+             else "请在本地记录查看实测和曲线，可继续测试。")+
+            "".join("\n"+n for n in result.get("recovery_notes",[])))
 
     def sync(self):
         sn = self.selected_sn()
@@ -294,6 +344,8 @@ class LedgerPanel(QWidget):
     def clear_review(self, *, keep_sn=False):
         self.ledger = None
         self._archive = None
+        self.history_report = None
+        self.view_history.hide()
         self._rows = []
         self.table.setRowCount(0)
         self.inspection.clear()
@@ -405,6 +457,8 @@ class LedgerPanel(QWidget):
             return
         from .inspection import describe
         self.ledger = ledger
+        self.history_report = ledger.get("history_report")
+        self.view_history.setVisible(bool(self.history_report))
         lines = []
         seen = set()
         for item in ledger.get("inspections", []):
@@ -428,6 +482,15 @@ class LedgerPanel(QWidget):
         if robot:
             parts.append(ROBOT_STATES.get(robot.get("state"), robot.get("state", "")))
         problems = list(ledger.get("problems") or ())
+        backup = ledger.get("backup")
+        if backup:
+            counts = backup.get("counts", {})
+            problems.append("测试结果" + ("已同步" if not ledger["unsent"] else "有待传") +
+                f" · 原始日志 {counts.get('segment',0)} 份 · 曲线 {counts.get('chart',0)} 份 · 附件 {counts.get('attachment',0)} 份" +
+                (" · 本机本轮已有数据已备份" if backup["complete"] else " · 未完整备份，请重试同步"))
+            if not backup.get("observer"):
+                problems.append("未连接当前样品的采集端，仅核对本机；机器人上未取回的日志不在本次备份范围内。")
+            problems.extend(backup["missing"])
         if robot.get("message"):
             problems.append(robot["message"])
         self.status.setText("  ·  ".join(parts) + ("\n" + "\n".join(problems) if problems else ""))

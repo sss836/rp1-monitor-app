@@ -785,6 +785,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
         ledger, ledger_layout = card("整机测试台账", "")
         self.ledger_panel = LedgerPanel(self.request, lambda: getattr(self.factory_panel, "sn", ""), ledger)
+        self.ledger_panel.on_recovered = self._activate_recovered
         ledger_layout.addWidget(self.ledger_panel, 1)
         self.ledger_tab_index = self.workspace_tabs.addTab(ledger, "整机测试台账")
         from .desktop_mtbf import MtbfPanel
@@ -1492,6 +1493,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.retry_task_button.setEnabled(idle and valid and bool(self.session.get("can_submit_factory") or self.session.get("can_submit_research")))
         self.cancel_button.setEnabled(not idle and not self._cancel_requested and not self._platform_closing)
 
+    def _activate_recovered(self, sn):
+        if self.factory_panel and not self.factory_panel.store.free_test:
+            self.factory_panel.activate_sn(sn)
+            self.factory_panel.refresh_local()
+
     def request(self, action, payload, callback=None, *, local_operation=None):
         if self.platform_worker is not None or self._platform_closing:
             self.platform_notice.setText("正在完成当前平台任务，请等待或请求取消。已冻结的身份与证据不会随页面改变。")
@@ -1509,6 +1515,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._result_callback = callback
         self._cancel_requested = False
         frozen = deepcopy(payload)
+        if action == "ledger_sync" and self.factory_panel:
+            panel = self.factory_panel
+            if getattr(panel, "sn", "") == frozen.get("sn") and hasattr(panel, "_motion_target"):
+                target = panel._motion_target()
+                if target and not panel.busy and not panel.closing and not panel.store.free_test:
+                    frozen["observer"] = list(target[:3])
         if local_operation is None and action not in public:
             frozen.setdefault("session_generation", self.session.get("generation"))
         if hasattr(self.platform_service, "begin_request"):
