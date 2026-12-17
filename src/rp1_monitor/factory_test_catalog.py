@@ -47,7 +47,10 @@ def standalone_catalog():
     ]
 
 
-def test_catalog(dof=24):
+WIFI_CASES = {"SYS-014": "Wi-Fi 连接测试", "SYS-015": "机器人 AP 热点"}
+
+
+def test_catalog(dof=24, *, wifi=False):
     from .factory_basic_checks import BASIC_CHECKS
 
     rows = [dict(code=BASIC_CASE_CODE, category="CTRL", name="基础自检（17项）", source_id="BASIC_CHECKS",
@@ -69,4 +72,7 @@ def test_catalog(dof=24):
                      item=5 if key == "stunt" else 4, applicable=not (key == "stunt" and dof == 28))
                 for key, name, source in (("standing", "站立", "standing"),
                     ("walking", "行走／跑步", "walking / running"), ("stunt", "UFO特技", "stunt")))
+    if wifi:
+        rows.extend(dict(code=code, category="CTRL", name=name, source_id="Wi-Fi · 2.0.5 本地专项",
+                         item=1, applicable=True) for code, name in WIFI_CASES.items())
     return rows

@@ -34,7 +34,7 @@ from .board_check_view import board_check_view
 from .capabilities import evaluate_capabilities
 from .desktop_chat import CHAT_STYLE, ChatInput, ChatMessage, message_row, text_label
 from .desktop_models import ModelDialog
-from .factory_board_profile import BoardTestProfile, default_board_profile, factory_board_view
+from .factory_board_profile import BoardTestProfile, default_board_profile, factory_board_view, selected_image
 from .health_view import build_health
 from .operations_client import validate_url
 from .profiles import RobotProfile
@@ -751,6 +751,10 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         self.profile_button.setObjectName("contextAction")
         self.profile_button.clicked.connect(self.edit_board_profile)
         archive.addWidget(self.profile_button)
+        self.image_button = QPushButton("按实测镜像配置")
+        self.image_button.setObjectName("contextAction")
+        self.image_button.clicked.connect(lambda: self.edit_board_profile(per_image=True))
+        archive.addWidget(self.image_button)
         layout.addLayout(archive)
         self.factory_save_note = text_label(
             "未关联工厂SN。已有结果可直接保存，无需重测；会保留各项原来的时间和结论。",
@@ -1067,6 +1071,11 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.plugins))
         shown = self.shown_reports()
+        version = selected_image(shown)
+        origin = "独立标准" if version in self.factory_profile.get("image_profiles", {}) else "通用标准"
+        self.profile_note.setText(f"镜像 {version} · {origin}" if version else "请先核对 RP002 镜像身份")
+        self.image_button.setText(f"配置 {version}" if version else "按实测镜像配置")
+        self.image_button.setEnabled(bool(version) and self.profile_button.isEnabled())
         for row, (identity, title) in enumerate(self.plugins.items()):
             report = shown.get(identity)
             view = factory_board_view(identity, report, self.factory_profile, shown)
@@ -1173,7 +1182,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         self._render_table()
         self._selection_changed()
 
-    def edit_board_profile(self):
+    def edit_board_profile(self, *, per_image=False):
         from .desktop_board_profile import BoardProfileDialog
 
         if self.profile_dialog:
@@ -1183,7 +1192,10 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             if self.profile_saver is None:
                 raise ValueError("本地工厂目录不可用，无法持久保存标准")
             self.set_board_profile(self.profile_saver(values))
-        dialog = BoardProfileDialog(self.factory_profile, save, self)
+        image = selected_image(self.shown_reports()) if per_image else None
+        if per_image and not image:
+            return
+        dialog = BoardProfileDialog(self.factory_profile, save, self, image=image)
         self.profile_dialog = dialog
         dialog.finished.connect(lambda: setattr(self, "profile_dialog", None))
         dialog.open()
@@ -1234,6 +1246,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         remaining = max(0, self._cooldown_until - time.monotonic())
         self.refresh.setEnabled(self.connected and not self.busy)
         self.profile_button.setEnabled(not self.busy and not self.running and not self.batch_active)
+        self.image_button.setEnabled(self.profile_button.isEnabled() and bool(selected_image(self.shown_reports())))
         self.factory_sn.setEnabled(not self.batch_active)
         self.select.setEnabled(not self.batch_active)
         self.stop_batch_button.setEnabled(self.batch_active)

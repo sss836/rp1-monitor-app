@@ -506,7 +506,8 @@ def test_factory_image_identity_1_1_executes_and_saves_measured_failure(tmp_path
 @pytest.mark.parametrize(
     "identity, change",
     [("RP013", {"version": "1.3"}), ("RP013", {"version": "1.2", "safety": "active"}),
-     ("RP002", {"version": "1.2"}), ("RP002", {"version": "1.1", "safety": "active"}),
+     ("RP002", {"version": "1.3"}), ("RP002", {"version": "1.2", "safety": "active"}),
+     ("RP003", {"version": "1.2"}), ("RP012", {"version": "1.2"}),
      ("RP007", {"version": "1.1"})],
 )
 def test_gsusb_compatibility_does_not_accept_unaudited_versions_or_active_metadata(

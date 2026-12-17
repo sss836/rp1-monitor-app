@@ -1,4 +1,7 @@
 import asyncio
+import shlex
+import subprocess
+import sys
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +25,17 @@ def update_request(plan, targets=None):
     return {**CHECK, "operation": "update", "request_id": str(uuid4()),
             "plan_sha256": plan, "targets": targets or [TARGET], "maintenance_confirmed": True,
             "firmware_sha256": remote.FIRMWARE["sha256"]}
+
+
+def test_check_helper_imports_in_isolated_python_without_invoking_hardware():
+    source = shlex.split(client._command(CHECK, None))[-1]
+    bootstrap, call, _ = source.partition('sys.modules["rp1_monitor.motor_firmware_remote"].entry(REQUEST)')
+    assert call
+    probe = bootstrap + """
+assert sys.modules['rp1_monitor.motor_parameters_remote'].installed_robot is sys.modules['rp1_monitor.rp24'].installed_robot
+assert sys.modules['rp1_monitor.motor_firmware_remote'].maintenance_window is sys.modules['rp1_monitor.motor_parameters_remote'].maintenance_window
+"""
+    subprocess.run([sys.executable, "-I", "-B", "-c", probe], check=True, timeout=10)
 
 
 def test_bundled_release_rejects_missing_corrupt_and_tampered_zip(tmp_path):

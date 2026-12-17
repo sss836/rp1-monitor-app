@@ -12,24 +12,35 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from .factory_board_profile import BoardTestProfile
+from .factory_board_profile import BoardRequirements, BoardTestProfile
 
 
 class BoardProfileDialog(QDialog):
-    def __init__(self, profile, save, parent=None):
+    def __init__(self, profile, save, parent=None, *, image=None):
         super().__init__(parent)
         self.save = save
-        self.profile = BoardTestProfile.model_validate(profile)
+        self.standard = BoardTestProfile.model_validate(profile)
+        self.image = image
+        self.profile = self.standard.effective(image)
         self.setWindowTitle("RP1 主控测试标准 · 24/28DOF通用")
         self.resize(850, 740)
         layout = QVBoxLayout(self)
-        note = QLabel("主控要求共用一份；24/28DOF仅切换电机清单。保存后用于后续测试；已有SN报告保留当时的标准。")
+        note = QLabel(
+            f"以下设备与固件要求只用于自动识别为 {image} 的样机。保存不会改变允许版本或已有记录。"
+            if image else "按 RP002 实测镜像自动选择标准。此处设置全工位允许版本和通用要求，各镜像单独保存的要求优先。"
+        )
         note.setWordWrap(True)
         layout.addWidget(note)
         form = QFormLayout()
-        self.image_versions = QLineEdit("、".join(self.profile.image_versions))
+        self.image_versions = QLineEdit("、".join(self.profile.image_versions), self)
         self.image_versions.setPlaceholderText("例如 2.0.3, 2.0.4, 2.0.5")
-        form.addRow("RP002 允许的镜像版本（多个用逗号分隔）", self.image_versions)
+        if image:
+            self.image_versions.hide()
+            self.follow_common = QCheckBox("恢复通用要求，移除此镜像的独立设置")
+            form.addRow(f"镜像 {image}", self.follow_common)
+        else:
+            form.addRow("工位预期版本（多个用逗号分隔）", self.image_versions)
+            form.addRow("已单独配置的镜像", QLabel("、".join(self.standard.image_profiles) or "无"))
         self.ethernet = QLineEdit("、".join(self.profile.ethernet_interfaces))
         form.addRow("必需网口（多个用逗号分隔）", self.ethernet)
         self.serial = QLineEdit("、".join(self.profile.serial_ports))
@@ -77,6 +88,15 @@ class BoardProfileDialog(QDialog):
         for index in range(self.usb.rowCount()):
             label, vendor, product, count, speed = (self.usb.item(index, column).text().strip() for column in range(5))
             values["usb_devices"].append(dict(label=label, vendor_id=vendor.lower(), product_id=product.lower(), count=int(count), min_speed_mbps=float(speed)))
+        if self.image:
+            standard = self.standard.model_dump(mode="json")
+            if self.follow_common.isChecked():
+                standard["image_profiles"].pop(self.image, None)
+            else:
+                standard["image_profiles"][self.image] = {k: values[k] for k in BoardRequirements.model_fields}
+            values = standard
+        else:
+            values["image_profiles"] = self.standard.image_profiles
         return BoardTestProfile.model_validate(values).model_dump(mode="json")
 
     def save_profile(self):

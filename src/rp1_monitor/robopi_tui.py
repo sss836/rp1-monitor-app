@@ -38,7 +38,10 @@ PASSIVE_PLUGINS = {
 # Audited plugin versions, separate from the TUI package/report version.
 PLUGIN_VERSIONS = {identity: ("1.0",) for identity in PASSIVE_PLUGINS}
 # TUI 1.1.8 keeps schema 3 for image identity and USB-CAN evidence.
-PLUGIN_VERSIONS["RP002"] = ("1.0", "1.1")
+# TUI 1.1.11, schema 3. Keep the passive checks and dependency verification.
+PLUGIN_VERSIONS["RP002"] = ("1.0", "1.1", "1.2")
+PLUGIN_VERSIONS["RP003"] = ("1.0", "1.1")
+PLUGIN_VERSIONS["RP012"] = ("1.0", "1.1")
 PLUGIN_VERSIONS["RP013"] = ("1.0", "1.1", "1.2")
 # TUI 1.1.5 RP021 observes new journal rows for 5s without opening the BMS port.
 PLUGIN_VERSIONS["RP021"] = ("1.0", "1.1")
@@ -75,11 +78,14 @@ RESULT_LABELS = {
 
 
 def check_metadata(item):
+    key = item.get("id")
+    if key in PASSIVE_PLUGINS and item.get("version") not in PLUGIN_VERSIONS[key]:
+        raise ValueError(f"{key} 插件版本 {str(item.get('version'))[:32]} 未适配，"
+                         f"已核对 {'、'.join(PLUGIN_VERSIONS[key])}，请核对镜像和采集包")
     if (
         item.get("id") not in PASSIVE_PLUGINS
         or item.get("safety") != "passive"
         or item.get("kind", "test") != "test"
-        or item.get("version") not in PLUGIN_VERSIONS.get(item.get("id"), ())
         or item.get("lifecycle") not in {"testing", "official"}
         or "csharp" not in item.get("clients", [])
     ):
@@ -291,4 +297,10 @@ class TuiRunner:
         raw = validate_native_report(self.invoke(["--run", plugin_id]))
         if {row["id"] for row in raw["results"]} != seen or raw["selected"] != plugin_id:
             raise ValueError("执行结果与已核对的插件依赖不一致")
+        for row in raw["results"]:
+            planned = by_id[row["id"]]
+            plugin = row["plugin"]
+            if (plugin["version"] != planned["version"]
+                    or plugin.get("depends_on", []) != planned.get("depends_on", [])):
+                raise ValueError(f"{row['id']} 执行期间插件版本或依赖已变化，请重新读取")
         return redact(raw)

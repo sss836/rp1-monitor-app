@@ -316,6 +316,14 @@ class CollectorDialog(QDialog):
             self.status.setText(f"已读取机器人状态；采集端已安装编号为 {installed_id}，当前填写的是 {entered_id}。"
                                 "请核对后修改上方编号，再执行启动等操作；本次没有修改机器人编号。")
 
+        if isinstance(result.get("environment"), dict):
+            from .image_compatibility import status_summary
+
+            note = status_summary(result["environment"])
+            if result.get("installed") and result.get("version") == "0.4.5+20261215.1":
+                note += " · 旧采集端不支持 TUI 1.1.11 的三项检查，请更新"
+            self.status.setText(self.status.text() + "\n" + note)
+
     def failed(self, detail):
         self.operation_succeeded = False
         self.snapshot = None

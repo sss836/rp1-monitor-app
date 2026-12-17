@@ -266,6 +266,8 @@ class FactoryPanel(QScrollArea):
         self.hand_progress = None
         self.hand_phase.connect(self._hand_phase_changed)
         self.battery_swap_dialog = None
+        self.image_reading = None
+        self.wifi_dialog = None
         self.live_frame = None
         self.live_frame_received = None
         self.store = FactoryStore(directory or os.environ.get("RP1_FACTORY_DIR") or Path.home() / ".local/share/rp1-monitor/factory", free_test=free_test)
@@ -935,6 +937,7 @@ class FactoryPanel(QScrollArea):
             self.notice.setText("正在保存或导出当前结果，请完成后再切换SN。")
             return
         if self.sn != sn:
+            self.image_reading = None
             self.completion_notice.hide()
             self.plot.clear()
             self.metric_selector.clear()
@@ -1191,7 +1194,12 @@ class FactoryPanel(QScrollArea):
         layout = QVBoxLayout(dialog)
         layout.addWidget(_text("整机为SYS-001～013，其中SYS-001统一包含17项基础自检，SYS-010合并行走／跑步，SYS-012为远程急停开关对频测试，SYS-013为28轴灵巧手连接与动作测试，原始记录类型与证据保留。单元老化为UNIT-AGING-001～007；串联为CHAIN-001，独立主控为CTRL-001，硬件通电为HW-POWER-001。各体系分别编号。"))
         table = _table(["整机测试编号", "分类", "测试项目", "底层来源", "适用状态"])
-        rows = test_catalog(self.model.currentData())
+        from .wifi_session import selected_image
+
+        wifi = bool(selected_image(self))
+        if wifi:
+            layout.addWidget(_text("当前为 2.0.5，另提供 SYS-014 和 SYS-015 无线专项，单独保存本地结果。"))
+        rows = test_catalog(self.model.currentData(), wifi=wifi)
         table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             children = row.get("subchecks", [])
@@ -1413,10 +1421,39 @@ class FactoryPanel(QScrollArea):
         else:
             self.store.manual_preview = None
 
+    def image_session(self):
+        frame = self.live_frame or {}
+        if (not self.sn or frame.get("source_kind") != "ros2" or not frame.get("stream_id")
+                or not frame.get("robot_id") or frame.get("upload", {}).get("collector_connected") is False):
+            return None
+        return self.sn, frame["robot_id"], frame["stream_id"]
+
+    def bind_image(self, session, row):
+        # Only a newly completed RP002 may select this session's settings.
+        if (session and session == self.image_session() and row.get("source_kind") == "ros2"
+                and row.get("robot_id") == session[1] and row.get("report_id")):
+            self.image_reading = dict(row)
+            self.workbench.show_environment()
+
+    def active_board_profile(self):
+        from .factory_board_profile import BoardTestProfile, detected_image
+
+        standard = BoardTestProfile.model_validate(self.board_profile_values)
+        version = detected_image(self.image_reading)
+        selected = standard.effective(version)
+        if standard.image_profiles and not version:
+            # A common motor firmware list cannot stand in for a missing version-specific one.
+            selected.motor_firmware_versions = []
+        return selected.model_dump(mode="json")
+
     def set_frame(self, frame):
         if self.closing or self.closed:
             return
+        previous = self.image_session()
         self.live_frame = frame
+        if previous != self.image_session() and self.image_reading is not None:
+            self.image_reading = None
+            self.workbench.show_environment()
         self.live_frame_received = time.monotonic()
         self._update_manual_origin()
         if hasattr(self, "workbench"):
@@ -1428,6 +1465,9 @@ class FactoryPanel(QScrollArea):
         if self.closing or self.closed:
             return
         self.live_frame = None
+        self.image_reading = None
+        if hasattr(self, "workbench"):
+            self.workbench.show_environment()
         self.live_frame_received = None
         self._update_manual_origin()
         if hasattr(self, "robot_results"):
@@ -2662,6 +2702,9 @@ class FactoryPanel(QScrollArea):
     def shutdown(self):
         if self.closed:
             return True
+        if self.wifi_dialog:
+            self.wifi_dialog.reject()
+            return False
         if self.hand_cancel is not None:
             self.hand_cancel.set()
         if not self.result_summary.shutdown():

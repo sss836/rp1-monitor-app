@@ -335,8 +335,21 @@ class BoardDiagnostics:
                 with self.lock:
                     self.job.update(state="completed", report_id=report["report_id"])
                 return
+            from .image_environment import identity, observe
+
+            before = identity() if self.settings.source_kind == "ros2" else None
             raw = self.runner.run(plugin_id)
             observations = {}
+            # Keep the native TUI payload intact. Metadata belongs to this
+            # run, even on images whose TUI was upgraded independently.
+            if before is not None:
+                evidence = observe() if plugin_id == "RP002" else identity()
+                if any(before[key] != evidence[key] for key in before):
+                    evidence["changed"] = True
+                observations["environment"] = evidence
+                observations["plugin_versions"] = {
+                    row["id"]: row["plugin"]["version"] for row in raw["results"]
+                }
             if plugin_id == "RP007" and self.settings.source_kind == "ros2":
                 observations["can_interfaces"] = read_can_interfaces()
             report = BoardReport(

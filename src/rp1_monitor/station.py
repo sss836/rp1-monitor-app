@@ -87,6 +87,11 @@ class NativeRobotRequest(BaseModel):
     relay_url: str = Field(min_length=10, max_length=256)
 
 
+class WifiInventoryRequest(NativeRobotRequest):
+    image: dict[str, str | None] = Field(max_length=3)
+    scan: bool
+
+
 class DeploymentCaptureRequest(NativeRobotRequest):
     sn: str = Field(min_length=1, max_length=96)
     capture_id: str = Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
@@ -423,6 +428,23 @@ class StationManager:
                 or "sn" not in result or not isinstance(result.get("entries"), list)):
             raise ValueError("机器人返回的测试结果身份或格式不匹配")
         return result
+
+    def wifi_inventory(self, query):
+        import threading
+
+        from .wifi_session import run
+
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url)
+            tunnel = connection.tunnel
+        context = dict(connected=True, robot_id=query.robot_id, tunnel=tunnel)
+        request = dict(action="scan" if query.scan else "inventory", image=query.image)
+        data = dict(robot_id=query.robot_id, image=query.image)
+        run(context, request, "", data, threading.Event(), threading.Event(), lambda *args: None)
+        with self.state_lock:
+            if self.connections.get(query.robot_id) is not connection or connection.tunnel is not tunnel:
+                raise ValueError("扫描期间机器人连接已变化，请重试")
+        return data
 
     def deploy_revision(self, query):
         from .factory_deploy_revision import capture_ssh, read_ssh
@@ -877,6 +899,15 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         except Exception:
             raise failure("factory_latest", "E-FACTORY-LATEST", 503,
                           "机器人测试结果同步回执未确认，请重新读取", query.robot_id) from None
+
+    @app.post("/api/v1/station/wifi-inventory", dependencies=[Depends(reader)])
+    def wifi_inventory(query: WifiInventoryRequest):
+        try:
+            return manager.wifi_inventory(query)
+        except ValueError as error:
+            raise failure("wifi_inventory", "E-WIFI-READ", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("wifi_inventory", "E-WIFI-READ", 503, "读取无线网卡失败，请检查网线连接", query.robot_id) from None
 
     @app.post("/api/v1/station/deploy-revision", dependencies=[Depends(reader)])
     def deploy_revision(query: NativeRobotRequest):

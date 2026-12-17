@@ -1,7 +1,6 @@
 """App-style presentation of the existing read-only Qt monitor."""
 
 from collections import deque
-from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 
@@ -733,7 +732,7 @@ class AppMonitorWindow(MonitorWindow):
         context = factory.motor_maintenance_context()
         sn, dof = factory.sn, factory.model.currentData()
         frame = factory.live_frame or {}
-        profile = deepcopy(factory.board_profile_values)
+        profile = factory.active_board_profile()
         session_key = (frame.get("stream_id"), profile)
         binding = (sn, dof, context, frame.get("robot_id"), frame.get("source_kind"), session_key,
                    frame.get("upload", {}).get("collector_connected"))
@@ -917,7 +916,10 @@ class AppMonitorWindow(MonitorWindow):
         # file import prevents switching the factory page immediately.
         if panel.sn != sn and not panel.busy:
             panel.activate_sn(sn)
-        self.factory_board_runs[request["token"]] = {"sn": sn, "robot_id": request["robot_id"], "source_kind": request["source_kind"], "profile": board.factory_profile}
+        self.factory_board_runs[request["token"]] = {
+            "sn": sn, "robot_id": request["robot_id"], "source_kind": request["source_kind"],
+            "profile": board.factory_profile, "image_session": panel.image_session() if panel.sn == sn else None,
+        }
         board.factory_save_note.setText(f"本次检查归属SN：{sn} · {request['robot_id']}；等待完成后保存到电脑。")
 
     def factory_board_report_ready(self, result):
@@ -928,6 +930,8 @@ class AppMonitorWindow(MonitorWindow):
         if (target["robot_id"], target["source_kind"]) != (result["robot_id"], result["source_kind"]):
             board.factory_save_note.setText("检查来源与发起时身份不一致，未自动保存；当前原始结果保留，请核对后手动关联SN。")
             return
+        if "RP002" in result["reports"]:
+            self.factory_panel.bind_image(target.get("image_session"), result["reports"]["RP002"])
         self.factory_panel.sync_board_snapshot(target["sn"], result["robot_id"], result["source_kind"], result["reports"], target["profile"])
         board.factory_save_note.setText(f"正在将本次检查保存到SN：{target['sn']}…")
 

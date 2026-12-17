@@ -27,7 +27,7 @@ from pydantic import TypeAdapter
 
 from .board_check_view import BoardCheckView, board_check_view
 from .factory_basic_checks import BASIC_CHECKS, EXTRA_CHECKS, FactoryCheckReport
-from .factory_board_profile import BoardTestProfile, default_board_profile, factory_board_view
+from .factory_board_profile import BoardTestProfile, default_board_profile, factory_board_view, selected_image
 from .factory_codec import decode_payload
 from .factory_duration_policy import duration_requirement, duration_status
 from .factory_key_data import SCHEMA as KEY_DATA_SCHEMA
@@ -601,6 +601,9 @@ class FactoryStore:
             sn TEXT, platform_url TEXT, work_order_no TEXT, model TEXT NOT NULL,
             checked_at TEXT NOT NULL, checked_by TEXT NOT NULL, exception INTEGER NOT NULL,
             PRIMARY KEY(sn,platform_url));
+            CREATE TABLE IF NOT EXISTS wifi_tests (
+                seq INTEGER PRIMARY KEY, sn TEXT NOT NULL, payload TEXT NOT NULL, sha256 TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS wifi_by_sn ON wifi_tests(sn);
             CREATE TABLE IF NOT EXISTS manual_sample_origin (
                 sn TEXT PRIMARY KEY, robot_id TEXT NOT NULL, source_kind TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS robot_result_cache (
@@ -851,6 +854,31 @@ class FactoryStore:
             _, robot, source = preview
             self._check_identity(sn, robot, source)
             self.db.execute("INSERT OR IGNORE INTO manual_sample_origin VALUES(?,?,?)", preview)
+
+    def save_wifi(self, data):
+        from .factory_test_catalog import WIFI_CASES
+        from .wifi_device import image_key
+
+        sn, robot = _sn(data["sn"]), data["robot_id"]
+        if (self.free_test or not robot or data.get("source_kind") != "ros2" or data["code"] not in WIFI_CASES
+                or image_key(data["environment"]) != data["image"]):
+            raise ValueError("无线记录仅适用于已核对的 2.0.5 实机")
+        payload = _json({**data, "saved": _now()})
+        if any(f'"{key}"' in payload.lower() for key in ("password", "secret", "psk", "sudo")):
+            raise ValueError("无线测试禁止保存凭据")
+        with self.lock, self.db:
+            self._check_identity(sn, robot, "ros2")
+            self.db.execute("INSERT OR IGNORE INTO manual_sample_origin VALUES(?,?,?)", (sn, robot, "ros2"))
+            self.db.execute("INSERT INTO wifi_tests(sn,payload,sha256) VALUES(?,?,?)",
+                            (sn, payload, hashlib.sha256(payload.encode()).hexdigest()))
+
+    def wifi_history(self, sn):
+        with self.lock:
+            rows = self.db.execute("SELECT payload,sha256 FROM wifi_tests WHERE sn=? ORDER BY seq DESC",
+                                   (_sn(sn),)).fetchall()
+        if any(hashlib.sha256(payload.encode()).hexdigest() != digest for payload, digest in rows):
+            raise ValueError("无线记录校验异常，请核对原始数据")
+        return [json.loads(row[0]) for row in rows]
 
     def _check_identity(self, sn, robot_id, source_kind):
         origin = self.db.execute("SELECT robot_id,source_kind FROM manual_sample_origin WHERE sn=?", (sn,)).fetchone()
@@ -1371,11 +1399,14 @@ class FactoryStore:
                     raise ValueError("同一板卡报告ID内容冲突，已有原始结果保留")
                 self.db.execute("INSERT OR IGNORE INTO board_evidence(sn,plugin_id,report_id,sha256,payload) VALUES(?,?,?,?,?)", (sn, plugin_id, report_id, digest, payload))
             snapshot = self.board_snapshot(sn)
-            frozen_profile = BoardTestProfile.model_validate(profile or self.board_profile()).model_dump(mode="json")
+            standard = BoardTestProfile.model_validate(profile or self.board_profile())
             heads = {check["id"]: check["latest"] for check in snapshot["checks"] if check["latest"]}
-            views = {identity: asdict(factory_board_view(identity, heads.get(identity), frozen_profile, heads)) for identity in BASIC_CHECKS}
+            version = selected_image(heads)
+            frozen_profile = standard.effective(version).model_dump(mode="json")
+            views = {identity: asdict(factory_board_view(identity, heads.get(identity), standard, heads)) for identity in BASIC_CHECKS}
             counts = {label: sum(view["label"] == label for view in views.values()) for label in ("通过", "不通过", "未完成", "未检查")}
-            assessment = dict(profile=frozen_profile, checks=views, counts=counts,
+            assessment = dict(profile=frozen_profile, checks=views, counts=counts, image_version=version,
+                              profile_source="image" if version in standard.image_profiles else "common",
                               inputs={identity: hashlib.sha256(_json(head).encode()).hexdigest() for identity, head in heads.items()})
             digest = hashlib.sha256(_json(assessment).encode()).hexdigest()
             assessment["assessed_at"] = _now()

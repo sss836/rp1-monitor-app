@@ -1124,7 +1124,10 @@ def _operate(request, *, _home=None):
         for relative in ("state", "releases"):
             _plain_parents(root / relative, root)
     if action == "status":
+        from .image_environment import observe
+
         report = _status(root)
+        report["environment"] = observe(home)
         identity = report.get("robot_id") or request.get("robot_id")
         report["legacy_installations"] = _legacy(home, identity)
         report["delete_paths"] += [item["path"] for item in report["legacy_installations"]]

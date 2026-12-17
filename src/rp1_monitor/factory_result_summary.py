@@ -302,6 +302,8 @@ def _board_rule(row, head, frozen, profile):
     keys = _PROFILE_KEYS.get(row["source_id"], ())
     if row["source_id"] == "RP002" and frozen and "image_versions" in profile:
         row["criterion"] = "镜像 VERSION 中的发行版本须与本次允许版本之一完全一致。"
+        if profile.get("image_profiles") is not None:
+            row["criterion"] += "核对出厂、运行版本及板型，保留非版本类原生失败。"
         keys = ("image_versions",)
     elif row["source_id"] == "RP002" and frozen and profile.get("image_identity"):
         row["criterion"] = "镜像版本、修订、UUID及构建身份符合本次冻结工厂基准。"
@@ -347,6 +349,9 @@ def _board_rows(store, rows, board):
                 row["verdict"] = "待复核"
                 row["actual_result"] += "\n允许版本清单未提供，读取成功不代表版本合规。"
         _board_rule(row, head, frozen, profile)
+        if frozen and assessment.get("image_version"):
+            source = "独立标准" if assessment.get("profile_source") == "image" else "通用标准"
+            row["criterion_source"] += f" · 实测镜像 {assessment['image_version']} · {source}"
         row["evidence"] = _reference(store, "board_evidence", head["report_id"] + "/" + row["source_id"])
         row["_inputs"] = [head, frozen, {key: profile.get(key) for key in _PROFILE_KEYS.get(row["source_id"], ())}]
     parent = next(row for row in rows if row["row_key"] == "SYS-001")

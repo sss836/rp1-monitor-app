@@ -64,6 +64,7 @@ package.__path__ = []
 sys.modules[package.__name__] = package
 for name, data in MODULE_SOURCES.items():
     module = types.ModuleType(name)
+    module.__package__ = name.rpartition('.')[0]
     sys.modules[name] = module
     exec(compile(zlib.decompress(base64.b64decode(data)), name, "exec"), module.__dict__)
 sys.modules["rp1_monitor.motor_firmware_remote"].entry(REQUEST)
