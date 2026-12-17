@@ -124,6 +124,8 @@ def select_trace_projects(trace, selected_cases, csv_sha256):
     sources = [r for r in trace["source_history"] if r["row_key"] in keys]
     snapshot_at = max([r["observed_at"] for r in sources] + [r["changed_at"] for r in edits],
                       default=trace["created_at"])
+    if "SYS-001" not in selected_cases:
+        trace = {k: v for k, v in trace.items() if k != "inspection"}
     return {**trace, "csv_sha256": csv_sha256, "created_at": snapshot_at,
             "rows": rows, "edit_history": edits, "source_history": sources}
 

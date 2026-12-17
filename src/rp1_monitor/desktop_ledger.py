@@ -174,6 +174,12 @@ class LedgerPanel(QWidget):
         layout.addLayout(row)
         self.status = _label("尚未同步")
         layout.addWidget(self.status)
+        self.inspection = QPlainTextEdit()
+        self.inspection.setReadOnly(True)
+        self.inspection.setMaximumHeight(145)
+        self.inspection.setAccessibleName("平台镜像与无线记录")
+        self.inspection.hide()
+        layout.addWidget(self.inspection)
         self.delivery = _label("")
         self.delivery.hide()
         layout.addWidget(self.delivery)
@@ -290,6 +296,8 @@ class LedgerPanel(QWidget):
         self._archive = None
         self._rows = []
         self.table.setRowCount(0)
+        self.inspection.clear()
+        self.inspection.hide()
         self.details.clear()
         self.status.setText("尚未同步")
         self.delivery.clear()
@@ -395,7 +403,22 @@ class LedgerPanel(QWidget):
         ledger = value.get("ledger") or {}
         if not ledger:
             return
+        from .inspection import describe
         self.ledger = ledger
+        lines = []
+        seen = set()
+        for item in ledger.get("inspections", []):
+            if item.get("sn", ledger["sn"]) != ledger["sn"]:
+                continue
+            lines.append(f"{item['submitted_at']} · {item['robot_id']} · {item['source_id']} · "
+                         f"{item.get('factory') or '镜像未识别'} / {item.get('uuid') or '无 UUID'} · {item['state']}")
+            for record in item["measurements"]:
+                if record["measurement_id"] in seen:
+                    continue
+                seen.add(record["measurement_id"])
+                lines.append(f"{record['code']} · {record['saved']} · {record['status']} · {describe(record)}")
+        self.inspection.setPlainText("平台归档历史（只读，未导入本机本轮实测）\n" + "\n".join(lines))
+        self.inspection.setVisible(bool(lines))
         robot = (ledger.get("last_sync") or {}).get("robot") or {}
         parts = [ledger["cycle_id"], ledger.get("model") or "机型待核对",
                  STATES.get(ledger["cycle_state"], ledger["cycle_state"]),

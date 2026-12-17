@@ -127,6 +127,11 @@ def manifest(db, sn, rows, csv_sha256, rules_sha256):
             'history_scope': 'summary snapshots since upgrade; older original sources remain in local store',
             'formal_statistics_eligible': False}
 
+    from .inspection import collect
+    inspection = collect(db, sn, rows)
+    if inspection:
+        audit["inspection"] = inspection
+
     from .factory_trace_upload import MAX_TRACE_BYTES
 
     # The CSV SHA is assigned after serialization by some callers. Account for

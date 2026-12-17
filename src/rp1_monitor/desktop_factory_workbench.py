@@ -75,7 +75,7 @@ _DESCRIPTIONS = {
     "SYS-011": "24轴使用UFO特技，无两小时时长要求；策略由人员在机器人端手动启动。",
 }
 _HELP = {
-    "SYS-014": "请保持网线连接。只使用临时 WPA2 连接，不写入工位密码。结果只在本地无线专项中记录。",
+    "SYS-014": "请保持网线连接。只使用临时 WPA2 连接，不写入工位密码。记录先保存在本机，核实提交 SYS-001 时附带本轮脱敏指标。",
     "SYS-015": "使用现有信道配置。请用内置或 USB 网卡接入，再点击核对。核对热点地址和租约后，以主控为 Ping 发起端，双向各测速 5 秒。",
     "SYS-001": "在硬件自检页点击“一键执行17项基础自检”。原14项、IMU连续数据、IMU固件版本、BMS重启恢复依次运行，中文逐项结果自动保存。已经完成的自检也可在原工具中关联当前SN。",
     "SYS-002": "核对SN与当前连接后点击测试。上位机发送固定RGB点灯命令，收到成功回执后由人员确认灯板实际是否亮起。",
@@ -531,7 +531,8 @@ class FactoryWorkbench(QWidget):
         history = self.host.store.wifi_history(self.host.sn) if wifi else []
         for code in WIFI_CASES:
             recent = next((r for r in history if r["code"] == code and r["image"] == wifi
-                           and r["robot_id"] == self.host.image_session()[1]), None)
+                           and r["robot_id"] == self.host.image_session()[1]
+                           and r.get("report_id") == row.get("report_id")), None)
             status = recent["status"] if recent else "未测"
             self.case_items[code].setText(1, status)
             self.status_labels[code].setText(status)

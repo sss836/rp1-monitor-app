@@ -114,6 +114,7 @@ class BatchVerification(QDialog):
         self.unmeasured_motion = {
             p["serial_number"]: child for _, p in entries if (child := unmeasured_motion_child(p.get("rows", ())))
         }
+        layout.addWidget(QLabel("核实提交 SYS-001 时附带本次 RP002 的镜像和无线实测指标，不上传无线凭据、网名和地址。"))
         self.case_codes = []
         self.checks, self.robots, self.sources = [], [], []
         if single:
@@ -128,6 +129,12 @@ class BatchVerification(QDialog):
                 button = QPushButton(label)
                 button.clicked.connect(slot)
                 scope.addWidget(button)
+            if any("RP1-INSPECTION/1 " in r.get("notes","") and "适用 · SYS-014" in r["notes"]
+                   and "SYS-014 × 0 · SYS-015 × 0" not in r["notes"] for r in preview["rows"]):
+                supplement = QPushButton("仅补交无线复测")
+                supplement.setToolTip("连同本次 SYS-001 依据一并提交。平台核对基础自检未变化后只追加无线版本。")
+                supplement.clicked.connect(self.select_wireless)
+                scope.addWidget(supplement)
             layout.addLayout(scope)
             cases = [project for project in preview["projects"] if project["present"]]
             self.details = table(["上传项目", "本次结论", "实际测试结果"])
@@ -138,6 +145,11 @@ class BatchVerification(QDialog):
                 verdict = parent["verdict"] if parent else "见子项"
                 actual = parent["actual_result"] if parent else ""
                 code = case["case_code"]
+                if code == "SYS-001":
+                    for child in rows:
+                        for line in child.get("notes", "").splitlines():
+                            if line.startswith("镜像与无线专项 "):
+                                actual = line + "　" + actual
                 children = len(case["child_indices"])
                 label = f"{code}  {case['name']}" + (
                     f"（含 {children} 个子项）" if children else ""
@@ -341,6 +353,12 @@ class BatchVerification(QDialog):
         self.resize(940 if single else 1000, 760 if pending_rows else (580 if single else 420))
         self.validate()
 
+    def select_wireless(self):
+        self.clear_cases()
+        self.details.item(self.case_codes.index("SYS-001"), 0).setCheckState(Qt.CheckState.Checked)
+        self.reason.setText("仅补交无线复测")
+        self.checks[0].setChecked(False)
+
     def select_all(self):
         self.set_all_cases(Qt.CheckState.Checked)
 
@@ -414,6 +432,8 @@ class BatchVerification(QDialog):
         self.motion_coverage.setVisible(bool(value))
 
     def validate(self, *_):
+        if len(self.entries) == 1 and self.reason.text().strip() == "仅补交无线复测" and self.selected_cases() != ["SYS-001"]:
+            self.reason.setText("提交本次整机测试结果")
         selected = self.selected_cases()
         single = len(self.entries) == 1
         for sn, row, outcome in self.review_controls:

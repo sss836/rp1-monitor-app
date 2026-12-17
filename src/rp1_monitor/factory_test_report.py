@@ -381,7 +381,12 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         board = store.board_snapshot(sn)
         dof = store.model_dof(sn)
         history = _result_history(store.db, sn)
-        wireless = store.wifi_history(sn) if selected_cases is None else []
+        from .inspection import collect, measurement
+        inspection = collect(store.db, sn, rows) if selected_cases is None or "SYS-001" in selected_cases else None
+        wireless = inspection["measurements"] if inspection else []
+        # Legacy unbound samples are local-only and cannot enter a submitted PDF.
+        if not board and selected_cases is None and report_uploader is None and motion_files is None:
+            wireless = [measurement(r, "") for r in store.wifi_history(sn)]
         if store.model_dof(sn) == 28:
             segments = [s for s in segments if s["test_type"] != "stunt"]
     generated = generated or datetime.now().astimezone()
@@ -410,7 +415,7 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
              f"机型　RP1 · {_text(rows[0]['model'])}<br>上位机　{_text(rows[0]['station_id'])}　　 "
              f"编制时间　{_text(generated.isoformat(timespec='seconds'))}</p>"]
     parts.append(f"<p>roboparty_deploy 提交号　{_text(deploy)}</p>")
-    if board:
+    if board and (selected_cases is None or "SYS-001" in selected_cases):
         from .factory_board_profile import environment_of
         from .image_compatibility import deploy_summary, status_summary
 
@@ -438,13 +443,16 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
                             for child in rows if child["case_code"] == "SYS-010" and child["level"] == "子项")
     parts.append(_table(("类别", "编号", "测试项目", "现场结论"), overview, "暂无项目。", "overview"))
     parts.extend(_chapters(rows, board, verdicts))
+    if inspection:
+        origin = "独立标准" if inspection["profile"] == "image" else "通用标准"
+        parts.append(f"<p>RP002 · {origin} · 无线专项 {_text(inspection['applicability'])} · 本次 {len(wireless)} 条</p>")
     if wireless:
-        from .wifi_results import summary
+        from .inspection import describe
 
-        parts.append("<h2>2.0.5 无线专项 · 本地复测记录</h2>"
+        parts.append("<h2>2.0.5 无线专项 · 实测记录</h2>"
                      "<p>独立于整机必测结论。主控向电脑发 Ping，吞吐取接收端数据。无性能验收阈值。</p>")
-        parts.append(_table(("项目 / 机器人", "时间 / UTC", "状态", "实测结果"),
-                     ((f"{r['code']} / {r['robot_id']}", r["saved"], r["status"], summary(r))
+        parts.append(_table(("项目 / 测量编号", "时间 / UTC", "状态", "实测结果"),
+                     ((f"{r['code']} / {r['measurement_id'][:12]}", r["saved"], r["status"], describe(r))
                       for r in wireless), ""))
     if selected_cases is None or set(selected_cases).intersection(MOTION_CASE_CODES.values()):
         parts.append('<section><h2>运动记录与曲线</h2><p>现场结论按动作分别列出。下列片段按原始类型和记录时间保留历次观测。</p>')

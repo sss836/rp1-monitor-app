@@ -277,7 +277,13 @@ def open_wifi(host, code, *, history=False):
         output = QPlainTextEdit()
         output.setReadOnly(True)
         QVBoxLayout(dialog).addWidget(output)
-        output.setPlainText("\n\n".join(f"{r['saved']} · {r['status']}\n{summary(r)}"
+        def origin(row):
+            current = (row.get("image") == wifi_session.selected_image(host)
+                       and row.get("report_id") == host.image_reading.get("report_id")
+                       and row.get("robot_id") == host.image_reading.get("robot_id"))
+            return ("本轮" if current else "历史") + " · " + row.get("image", {}).get("uuid", "无 UUID")
+
+        output.setPlainText("\n\n".join(f"{origin(r)} · {r['saved']} · {r['status']}\n{summary(r)}"
                                          for r in host.store.wifi_history(host.sn) if r["code"] == code)
                             or "该样品尚无记录。")
     else:

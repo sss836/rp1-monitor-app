@@ -307,6 +307,10 @@ def _board_rule(row, head, frozen, profile):
         keys = ("image_versions",)
     elif row["source_id"] == "RP002" and frozen and profile.get("image_identity"):
         row["criterion"] = "镜像版本、修订、UUID及构建身份符合本次冻结工厂基准。"
+    if row["source_id"] == "RP012" and frozen:
+        from .factory_board_profile import plugin_version
+        if plugin_version("RP012", head) in ("1.0", "1.1"):
+            row["criterion"] = "外部 USB 3.0 Hub 实测连接速率 ≥ 5000 Mb/s，高速外设不能替代扩展坞。"
     original = {key: details[key] for key in ("limit_c", "required", "expected", "mismatches",
                 "min_speed_mbps", "minimum_speed_mbps") if key in details}
     if original:
@@ -1143,6 +1147,14 @@ def _csv_rows(store, sn):
                 row["actual_result"] = display
             else:
                 row["notes"] = row["child_summary"] + "\n" + row["notes"]
+    from .inspection import collect
+    inspection = collect(store.db, sn, rows)
+    if inspection:
+        rp = next(r for r in rows if r["row_key"] == "SYS-001/RP002")
+        tests = inspection["measurements"]
+        sha = hashlib.sha256(_json(inspection).encode()).hexdigest()
+        counts = " · ".join(f"{code} × {sum(t['code'] == code for t in tests)}" for code in ("SYS-014", "SYS-015"))
+        rp["notes"] += f"\n镜像与无线专项 {inspection['applicability']} · {counts}\nRP1-INSPECTION/1 {sha}"
     from .factory_deploy_revision import current
     deployment = current(store, sn)
     if deployment:
