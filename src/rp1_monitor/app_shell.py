@@ -919,6 +919,7 @@ class AppMonitorWindow(MonitorWindow):
         self.factory_board_runs[request["token"]] = {
             "sn": sn, "robot_id": request["robot_id"], "source_kind": request["source_kind"],
             "profile": board.factory_profile, "image_session": panel.image_session() if panel.sn == sn else None,
+            "image_epoch": panel._wifi_epoch,
         }
         board.factory_save_note.setText(f"本次检查归属SN：{sn} · {request['robot_id']}；等待完成后保存到电脑。")
 
@@ -930,7 +931,7 @@ class AppMonitorWindow(MonitorWindow):
         if (target["robot_id"], target["source_kind"]) != (result["robot_id"], result["source_kind"]):
             board.factory_save_note.setText("检查来源与发起时身份不一致，未自动保存；当前原始结果保留，请核对后手动关联SN。")
             return
-        if "RP002" in result["reports"]:
+        if "RP002" in result["reports"] and target.get("image_epoch") == self.factory_panel._wifi_epoch:
             self.factory_panel.bind_image(target.get("image_session"), result["reports"]["RP002"])
         self.factory_panel.sync_board_snapshot(target["sn"], result["robot_id"], result["source_kind"], result["reports"], target["profile"])
         board.factory_save_note.setText(f"正在将本次检查保存到SN：{target['sn']}…")

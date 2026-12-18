@@ -27,7 +27,7 @@ from .wifi_results import inventory_text, summary
 
 def incident(exc):
     number = new_incident()
-    logging.getLogger(__name__).exception("Wi-Fi incident=%s type=%s", number, type(exc).__name__)
+    logging.getLogger(__name__).error("Wi-Fi incident=%s type=%s", number, type(exc).__name__, exc_info=exc)
     detail = scrub(str(exc))[:170] if isinstance(exc, ValueError) else type(exc).__name__
     return f"{detail}（诊断编号 {number}）"
 
@@ -157,10 +157,10 @@ class WifiDialog(QDialog):
                     raise ValueError("请选择 Wi-Fi 并输入该网络的密码")
             result = dict(sn=sn, robot_id=robot, stream_id=stream, source_kind="ros2",
                           started=datetime.now(timezone.utc).isoformat(), image=self.image,
-                          report_id=self.host.image_reading["report_id"])
+                          report_id=self.host.wifi_report_id)
             if action in ("ap", "sta"):
-                result.update(code=self.code, environment={k: environment_of(self.host.image_reading)[k]
-                                                          for k in ("image", "runtime")})
+                env = self.host.wifi_environment or environment_of(self.host.image_reading)
+                result.update(code=self.code, environment={k: env[k] for k in ("image", "runtime")})
             credential = self.password.text() if action in ("ap", "sta") else ""
             if action in ("ap", "sta") and not credential:
                 raise ValueError("请输入机器人 SSH / sudo 密码")
@@ -181,7 +181,7 @@ class WifiDialog(QDialog):
         self.output.clear()
         self.message.setText("正在用机器人 wlan0 搜索附近的 Wi-Fi…" if action == "scan" else
                              "正在核对有线路径、实机身份与两个镜像版本文件…")
-        self.close_button.setText("取消并等待恢复")
+        self.close_button.setText("取消测试" if action in ("ap", "sta") else "取消读取")
         self.inspect.setEnabled(False)
         self.begin.setEnabled(False)
         self.worker.progress.connect(self.update_progress)
@@ -190,14 +190,17 @@ class WifiDialog(QDialog):
         self.worker.start()
 
     def update_progress(self, note, wait):
-        if self.worker and not self.worker.cancel.is_set():
+        if self.worker and not self.worker.cancel.is_set() and not (wait and self.worker.confirm.is_set()):
             self.message.setText(note)
             self.verify.setVisible(wait)
             if wait:
-                self.output.setPlainText(inventory_text(self.worker.result))
+                self.output.setPlainText("启动时的网卡快照（当前接入状态见上方）\n" + inventory_text(self.worker.result))
 
     def connected(self):
-        if self.worker:
+        if self.worker and not self.worker.cancel.is_set() and not self.verify.isHidden():
+            self.check_session()
+            if self.worker.cancel.is_set():
+                return
             self.verify.hide()
             self.worker.confirm.set()
             self.message.setText("核对电脑所选网卡、租约、热点与有线路径…")
@@ -217,6 +220,7 @@ class WifiDialog(QDialog):
             self.secret.setEnabled(True)
         self.begin.setEnabled(not self.sta or self.ssid.currentIndex() >= 0)
         self.close_button.setText("关闭")
+        self.close_button.setEnabled(True)
         if "networks" in data and not worker.cancel.is_set() and not data.get("error"):
             for row in data["networks"]:
                 band = "5 GHz" if row["freq"] >= 5000 else "2.4 GHz"
@@ -242,7 +246,7 @@ class WifiDialog(QDialog):
                           "有丢包" if any(data.get(k, {}).get("sent") != data.get(k, {}).get("received")
                                         for k in ("gateway", "idle", "up", "down", "recovery")) else
                           "待复核" if "sta" in data and not data.get("gateway") else "已测量")
-        self.output.setPlainText(summary(data) + "\n\n" + inventory_text(data))
+        self.output.setPlainText(summary(data) + "\n\n启动时的网卡快照\n" + inventory_text(data))
         try:
             self.host.store.save_wifi(data)
             self.host.workbench.show_environment()
@@ -255,6 +259,7 @@ class WifiDialog(QDialog):
         if self.worker:
             self.worker.cancel.set()
             self.verify.hide()
+            self.close_button.setEnabled(False)
             self.message.setText("正在取消并等待主控回执，请保持网线连接…")
             return
         super().reject()
@@ -279,8 +284,9 @@ def open_wifi(host, code, *, history=False):
         QVBoxLayout(dialog).addWidget(output)
         def origin(row):
             current = (row.get("image") == wifi_session.selected_image(host)
-                       and row.get("report_id") == host.image_reading.get("report_id")
-                       and row.get("robot_id") == host.image_reading.get("robot_id"))
+                       and row.get("report_id") == host.wifi_report_id
+                       and row.get("robot_id") == host.image_session()[1]
+                       and (host.wifi_report_id or row.get("stream_id") == host.image_session()[2]))
             return ("本轮" if current else "历史") + " · " + row.get("image", {}).get("uuid", "无 UUID")
 
         output.setPlainText("\n\n".join(f"{origin(r)} · {r['saved']} · {r['status']}\n{summary(r)}"

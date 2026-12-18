@@ -268,6 +268,15 @@ class FactoryPanel(QScrollArea):
         self.hand_phase.connect(self._hand_phase_changed)
         self.battery_swap_dialog = None
         self.image_reading = None
+        self.wifi_environment = None
+        self.wifi_report_id = None
+        self.wifi_issue = ""
+        self.wifi_recording = False
+        self._wifi_epoch = 0
+        self._wifi_worker = None
+        self._wifi_timer = QTimer(self)
+        self._wifi_timer.setSingleShot(True)
+        self._wifi_timer.timeout.connect(self._read_wifi_image)
         self.wifi_dialog = None
         self.live_frame = None
         self.live_frame_received = None
@@ -946,7 +955,8 @@ class FactoryPanel(QScrollArea):
         if not self.result_summary.set_sn(sn):
             self.notice.setText("正在保存或导出当前结果，请完成后再切换SN。")
             return
-        if self.sn != sn:
+        changed = self.sn != sn
+        if changed:
             self._sync_progress = None
             self._sync_retry = self.motion_sync.path.exists()
             self._motion_next_poll = 0.0
@@ -958,6 +968,8 @@ class FactoryPanel(QScrollArea):
             self.key_data_note.setText("已切换SN，请选择本SN的记录查看关键统计。")
             self.curve_note.setText("已切换SN，请选择对应日志查看曲线。电脑原文件保留。")
         self.sn = sn
+        if changed:
+            self.recheck_wifi_image()
         self._update_manual_origin()
         self.model.blockSignals(True)
         self.model.setCurrentIndex(self.model.findData(self.store.model_dof(sn)))
@@ -1207,16 +1219,17 @@ class FactoryPanel(QScrollArea):
         layout = QVBoxLayout(dialog)
         layout.addWidget(_text("整机为SYS-001～013，其中SYS-001统一包含17项基础自检，SYS-010合并行走／跑步，SYS-012为远程急停开关对频测试，SYS-013为28轴灵巧手连接与动作测试，原始记录类型与证据保留。单元老化为UNIT-AGING-001～007；串联为CHAIN-001，独立主控为CTRL-001，硬件通电为HW-POWER-001。各体系分别编号。"))
         table = _table(["整机测试编号", "分类", "测试项目", "底层来源", "适用状态"])
-        from .wifi_session import selected_image
+        from .wifi_session import eligibility
 
-        wifi = bool(selected_image(self))
-        if wifi:
-            layout.addWidget(_text("当前为 2.0.5，另提供 SYS-014 和 SYS-015 无线专项，单独保存本地结果。"))
-        rows = test_catalog(self.model.currentData(), wifi=wifi)
+        _, reason = eligibility(self)
+        layout.addWidget(_text("SYS-014 和 SYS-015 为无线专项，不计入必测项。"))
+        rows = test_catalog(self.model.currentData(), wifi=True)
         table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             children = row.get("subchecks", [])
             applicability = "适用" if row["applicable"] else f"{self.model.currentData()}轴不适用"
+            if row["code"] in ("SYS-014", "SYS-015") and reason:
+                applicability = reason
             if row["code"] == "SYS-013" and not self.sn:
                 applicability = "仅28轴 · 待选样品"
             self._fill(table, index, [row["code"], CATEGORY_NAMES[row["category"]], row["name"],
@@ -1434,18 +1447,102 @@ class FactoryPanel(QScrollArea):
         else:
             self.store.manual_preview = None
 
-    def image_session(self):
+    def _image_link(self):
         frame = self.live_frame or {}
-        if (not self.sn or frame.get("source_kind") != "ros2" or not frame.get("stream_id")
+        if (frame.get("source_kind") != "ros2" or not frame.get("stream_id")
                 or not frame.get("robot_id") or frame.get("upload", {}).get("collector_connected") is False):
             return None
         return self.sn, frame["robot_id"], frame["stream_id"]
+
+    def image_session(self):
+        return self._image_link() if self.sn else None
+
+    def recheck_wifi_image(self):
+        self._wifi_epoch += 1
+        self._wifi_retry = True
+        self._wifi_timer.stop()
+        self.wifi_environment = self.wifi_report_id = None
+        self.wifi_issue = ""
+        if self._image_link() and not self.store.free_test and not self.closing:
+            self.wifi_issue = "正在自动核验出厂和运行镜像…"
+            self._wifi_timer.start(300)
+        self.workbench.show_environment()
+
+    def _read_wifi_image(self):
+        from . import wifi_session
+        from .desktop_wifi import incident
+
+        session = self._image_link()
+        if not session or self.closing or self.store.free_test:
+            return
+        if self._wifi_worker:
+            self._wifi_timer.start(300)
+            return
+        sn, robot, stream = session
+        context = dict(self.motor_maintenance_context() or {})
+        if (not context.get("connected") or context.get("robot_id") != robot or not context.get("target")
+                or context.get("relay_url", "").rstrip("/") != self.source_provider().rstrip("/")):
+            message = "请在设备设置通过网线 SSH 连接当前机器人"
+            if self.wifi_issue != message:
+                self.wifi_issue = message
+                self.workbench.show_environment()
+            self._wifi_timer.start(2000)
+            return
+        epoch = self._wifi_epoch
+
+        def current():
+            return not self.closing and epoch == self._wifi_epoch and session == self._image_link()
+
+        def failed(exc):
+            if current():
+                self.wifi_issue = "镜像核验失败，" + incident(exc)
+                if self._wifi_retry:
+                    self._wifi_retry = False
+                    self._wifi_timer.start(2000)
+                self.workbench.show_environment()
+
+        def received(env):
+            if not current():
+                return
+            try:
+                if not isinstance(env, dict):
+                    raise ValueError("主控返回的镜像信息无效")
+                if sn:
+                    self.validate_motor_maintenance_context(context)
+                self.wifi_environment = env
+                self.wifi_issue = ""
+                image = wifi_session.selected_image(self)
+                if image:
+                    self.wifi_report_id = self.store.wifi_report_id(sn, robot, image)
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                failed(exc)
+                return
+            self.workbench.show_environment()
+
+        worker = FactoryJob(lambda: wifi_session.read_image(context, stream))
+        self._wifi_worker = worker
+        _WORKERS.add(worker)
+
+        def finished():
+            self._wifi_worker = None
+            _WORKERS.discard(worker)
+            worker.deleteLater()
+
+        worker.completed.connect(received)
+        worker.failed.connect(failed)
+        worker.finished.connect(finished)
+        worker.start()
 
     def bind_image(self, session, row):
         # Only a newly completed RP002 may select this session's settings.
         if (session and session == self.image_session() and row.get("source_kind") == "ros2"
                 and row.get("robot_id") == session[1] and row.get("report_id")):
+            self._wifi_epoch += 1
+            self._wifi_timer.stop()
             self.image_reading = dict(row)
+            self.wifi_environment = None
+            self.wifi_issue = ""
+            self.wifi_report_id = row["report_id"]
             self.workbench.show_environment()
 
     def active_board_profile(self):
@@ -1462,12 +1559,13 @@ class FactoryPanel(QScrollArea):
     def set_frame(self, frame):
         if self.closing or self.closed:
             return
-        previous = self.image_session()
+        previous = self._image_link()
+        previous_source = (self.live_frame or {}).get("source_kind")
         self.live_frame = frame
-        if previous != self.image_session() and self.image_reading is not None:
-            self.image_reading = None
-            self.workbench.show_environment()
         self.live_frame_received = time.monotonic()
+        if previous != self._image_link() or previous_source != (frame or {}).get("source_kind"):
+            self.image_reading = None
+            self.recheck_wifi_image()
         self._update_manual_origin()
         if hasattr(self, "workbench"):
             self.workbench.refresh_status()
@@ -1480,7 +1578,7 @@ class FactoryPanel(QScrollArea):
         self.live_frame = None
         self.image_reading = None
         if hasattr(self, "workbench"):
-            self.workbench.show_environment()
+            self.recheck_wifi_image()
         self.live_frame_received = None
         self._update_manual_origin()
         if hasattr(self, "robot_results"):
@@ -2230,6 +2328,14 @@ class FactoryPanel(QScrollArea):
 
     def update_motion_controls(self):
         ready = self._motion_ready()
+        recording = bool(self._motion_active_id and self._image_link()
+                         and (self.identity or {}).get("robot_id") == self._image_link()[1])
+        if self.wifi_recording != recording:
+            self.wifi_recording = recording
+            if not recording and self.wifi_environment:
+                self.recheck_wifi_image()
+            else:
+                self.workbench.show_environment()
         idle = not self.busy and not self.closing and not self.result_summary.busy
         selection = self._motion_selection()
         active = self._active_motion_row()
@@ -2777,10 +2883,11 @@ class FactoryPanel(QScrollArea):
         if not self.result_summary.shutdown():
             return False
         self.closing = True
+        self._wifi_timer.stop()
         if self.battery_swap_dialog:
             self.battery_swap_dialog.reject()
         self.duration_timer.stop()
-        if (self.busy or self.board_queue or self._motion_worker is not None
+        if (self.busy or self.board_queue or self._motion_worker is not None or self._wifi_worker is not None
                 or getattr(getattr(self, "robot_results", None), "worker", None)):
             self._drain_board_sync()
             return False

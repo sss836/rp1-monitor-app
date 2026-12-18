@@ -1,4 +1,7 @@
 """All addresses, credentials, releases and readings here are synthetic, no wireless I/O."""
+import io
+import json
+import subprocess
 import threading
 import time
 from contextlib import closing
@@ -159,7 +162,7 @@ def test_cancel_always_closes_and_awaits_restoration(monkeypatch):
     assert state == ["start", "finish", "closed"]
 
 
-def test_native_entry_scan_select_password_and_hide_on_disconnect(tmp_path, monkeypatch):
+def test_native_entry_scan_select_password_and_disable_on_disconnect(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     panel = FactoryPanel(lambda: "http://127.0.0.1", tmp_path)
     panel.activate_sn("SYNTH")
@@ -185,10 +188,13 @@ def test_native_entry_scan_select_password_and_hide_on_disconnect(tmp_path, monk
 
     try:
         w = panel.workbench
-        assert w.case_items["SYS-014"].isHidden()
+        for code in ("SYS-014", "SYS-015"):
+            item = w.case_items[code]
+            assert not item.isHidden() and item.isDisabled() and item.toolTip(0)
         for v in ("2.0.3", "2.0.4", "2.0.6"):
             panel.bind_image(panel.image_session(), reading(v))
-            assert not panel.select_case("SYS-015") and w.case_items["SYS-014"].isHidden()
+            assert not panel.select_case("SYS-015") and w.case_items["SYS-014"].isDisabled()
+            assert not w.case_items["SYS-015"].isHidden() and v in w.wifi_note.text()
         panel.bind_image(panel.image_session(), reading())
         assert panel.select_case("SYS-014") and not w.case_items["SYS-015"].isHidden()
         monkeypatch.setattr(panel, "validate_motor_maintenance_context", lambda ctx: None)
@@ -207,7 +213,8 @@ def test_native_entry_scan_select_password_and_hide_on_disconnect(tmp_path, monk
         assert "mock" not in str(panel.store.wifi_history(panel.sn))
         assert len(panel.store.wifi_history(panel.sn)) == 1
         panel.mark_disconnected()
-        assert w.current_code == "SYS-001" and w.case_items["SYS-014"].isHidden()
+        assert w.current_code == "SYS-001" and w.case_items["SYS-014"].isDisabled()
+        assert not w.case_items["SYS-014"].isHidden() and "网线" in w.wifi_note.text()
     finally:
         if dialog:
             dialog.reject()
@@ -245,6 +252,19 @@ def test_scan_station_uses_only_native_read_and_rejects_control(tmp_path, monkey
     assert client.post(path, headers=headers, json={**body, "action": "ap"}).status_code == 422
     assert client.post(path, headers=headers, json=body).json()["networks"] == []
     assert calls == [(dict(action="scan", image=body["image"]), "")]
+    path = "/api/v1/station/wifi-image"
+    query = dict(robot_id="R1", relay_url=body["relay_url"], stream_id="A")
+    value = env()
+
+    def identify(tunnel, robot_id, stream):
+        assert tunnel is conn.tunnel and (robot_id, stream) == ("R1", "A")
+        return value
+
+    monkeypatch.setattr(session, "read_image_ssh", identify)
+    assert client.post(path, json=query).status_code == 403
+    assert client.post(path, headers={**headers, "Origin": "http://127.0.0.1:18980"}, json=query).status_code == 403
+    assert client.post(path, headers=headers, json={**query, "action": "ap"}).status_code == 422
+    assert client.post(path, headers=headers, json=query).json() == dict(robot_id="R1", stream_id="A", environment=value)
     app.state.station.connections.clear()
 
 
@@ -261,3 +281,255 @@ def test_active_recording_blocks_wifi_changes_before_ssh_command(monkeypatch, ac
     with pytest.raises(ValueError, match="正在记录运控"):
         session.run(dict(connected=True, robot_id="fixture", tunnel=tunnel), dict(action=action), "",
                     dict(robot_id="fixture"), threading.Event(), threading.Event(), lambda *a: None)
+
+
+def test_preview_uses_only_active_exact_ap_without_rescan(monkeypatch):
+    ap = dict(ssid="RP1-SYNTH", bssid="02:00:00:00:00:ab")
+
+    def listing(args, **kw):
+        assert args == ["nmcli", "-t", "-e", "no", "-f", "ACTIVE,DEVICE,BSSID,SSID",
+                        "device", "wifi", "list", "--rescan", "no"]
+        return ("yes:wlp1s0:02:00:00:00:00:AC:RP1-SYNTH\n"
+                "no:wlan0:02:00:00:00:00:AB:RP1-SYNTH\n"
+                "yes:wlx000000000002:02:00:00:00:00:AB:RP1-SYNTH\n"
+                "yes:wlan1:02:00:00:00:00:AB:RP1-OTHER\n")
+    monkeypatch.setattr(device, "command", listing)
+    assert session.connected_adapters(ap) == ["wlx000000000002"]
+    assert "wlx000000000002" in session.adapter_status(ap)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_ap_wait_beyond_old_limits_no_implicit_measurement(monkeypatch, stop):
+    ap = dict(ssid="RP1-SYNTH", bssid="02:00:00:00:00:01", addr="192.168.60.1/24", channel=6)
+    pc = dict(device="usb0", mac="02:00:00:00:00:02", ipv4="192.168.60.55/24", lease_ip="192.168.60.55")
+    clock, sent, notices, tests = [0], [], [], []
+    cancel = threading.Event()
+    link = SimpleNamespace(result=dict(sn="SYNTH"), terminal=False, send=sent.append)
+
+    def read(seconds):
+        if not sent:
+            return dict(ap=ap, start_ms=50)
+        if sent[-1] == "keepalive":
+            return dict(alive=True)
+        if sent[-1].startswith("verify "):
+            return dict(associated=clock[0] > 401)
+        assert sent[-1] == "server"
+        return dict(port=10100)
+    link.read = read
+
+    def waiting(delay):
+        clock[0] += 1
+        assert clock[0] <= 502
+        if clock[0] == 401:
+            assert len(sent) > 70 and set(sent) == {"keepalive"} and not tests
+            assert any("usb0" in note for note in notices)
+            if stop:
+                cancel.set()
+                return False
+            return True  # first click fails the association check
+        if clock[0] == 501:
+            assert not tests and len([msg for msg in sent if msg.startswith("verify ")]) == 1
+            assert any("再次点击" in note for note in notices)
+            return True
+        return False
+    confirm = SimpleNamespace(wait=waiting, clear=lambda: None, is_set=lambda: False)
+    monkeypatch.setattr(session, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(session, "connected_adapters", lambda ap: ["usb0"])
+    monkeypatch.setattr(session, "inventory", lambda: [pc])
+    monkeypatch.setattr(session, "wired", lambda *a: None)
+    monkeypatch.setattr(session, "match_client", lambda ap, rows: rows[0])
+    monkeypatch.setattr(session, "dhcp_duration", lambda *a: None)
+    monkeypatch.setattr(session, "measure", lambda link, client, gw, cancel, name, port: tests.append(name))
+    args = (link, "192.0.2.1", 0, cancel, confirm, lambda note, wait: notices.append(note))
+    if stop:
+        with pytest.raises(ValueError, match="已取消"):
+            session.test_ap(*args)
+        assert not tests and set(sent) == {"keepalive"}
+    else:
+        session.test_ap(*args)
+        assert tests == ["idle", "up", "down", "recovery"] and link.result["client"] == pc
+
+
+def test_cancel_does_not_discard_restore_receipt():
+    closed = []
+    channel = SimpleNamespace(exit_status_ready=lambda: False, shutdown_write=lambda: closed.append(True))
+    link = session.Link(channel, {})
+    link.buffer = b'{"alive":true}\n{"restored":true}\n{"done":true}\n'
+    link.cancel = threading.Event()
+    link.cancel.set()
+    with pytest.raises(ValueError, match="取消"):
+        link.read(1)
+    link.finish()
+    assert closed == [True] and link.result == {"restored": True}
+
+
+def test_robot_heartbeat_eof_and_control_loss(monkeypatch):
+    replies = []
+    lease = io.BytesIO()
+    monkeypatch.setattr(robot, "emit", lambda **kw: replies.append(kw))
+    monkeypatch.setattr(robot, "sys", SimpleNamespace(stdin=io.StringIO("keepalive\n" * 150)))
+    monkeypatch.setattr(robot, "select", SimpleNamespace(select=lambda *a: ([1], [], [])))
+    robot.wait_client({}, lease)
+    assert replies == [dict(alive=True)] * 150 and lease.getvalue() == b"alive\n" * 150
+    monkeypatch.setattr(robot.select, "select", lambda *a: ([], [], []))
+    with pytest.raises(ValueError, match="通信中断"):
+        robot.wait_client({}, lease)
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_ap_service_stops_on_pipe_close_or_silence(tmp_path, disconnected):
+    # Exercise the real shell loop with a synthetic service and a shorter idle timeout.
+    fake = tmp_path / "service"
+    fake.write_text('#!/bin/sh\necho "$1" >> "$0.log"\n')
+    fake.chmod(0o700)
+    script = robot.AP_SCRIPT.replace("/opt/roboparty/bin/robopi-wifi-ap", str(fake)).replace("-t 75", "-t 0.4")
+    with subprocess.Popen(["/bin/bash", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        assert proc.stdout.readline() == b"READY\n"
+        for _ in range(5):
+            proc.stdin.write(b"alive\n")
+            proc.stdin.flush()
+            time.sleep(.1)
+            assert proc.poll() is None
+        if not disconnected:
+            proc.stdin.close()
+        assert proc.wait(timeout=3) == 0
+    assert (tmp_path / "service.log").read_text().splitlines() == ["start", "stop"]
+
+
+def spin_until(app, predicate):
+    deadline = time.monotonic() + 4
+    while not predicate() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(.005)
+    assert predicate()
+
+
+def test_automatic_image_recheck_rejects_stale_result_even_same_stream(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    panel = FactoryPanel(lambda: "http://127.0.0.1", tmp_path)
+    frame = dict(source_kind="ros2", stream_id="A", robot_id="fixture")
+    ctx = dict(connected=True, robot_id="fixture", relay_url="http://127.0.0.1", target="fixture@192.0.2.1")
+    calls, gate = [], threading.Event()
+    values = [env(), env("2.0.4"), env()]
+    monkeypatch.setattr(panel, "motor_maintenance_context", lambda: ctx)
+
+    def identify(context, stream):
+        assert context == ctx
+        calls.append(stream)
+        if len(calls) == 1:
+            assert gate.wait(3)
+        return values[len(calls) - 1]
+
+    monkeypatch.setattr(session, "read_image", identify)
+    try:
+        panel.activate_sn("SYNTH")
+        item = panel.workbench.case_items["SYS-015"]
+        assert item.isDisabled() and not item.isHidden()
+        panel.set_frame(frame)
+        spin_until(app, lambda: bool(calls))
+        panel.mark_disconnected()
+        panel.set_frame(frame)
+        gate.set()
+        spin_until(app, lambda: panel._wifi_worker is None)
+        assert item.isDisabled() and panel.wifi_environment is None
+        spin_until(app, lambda: panel.wifi_environment == values[1])
+        assert item.isDisabled() and "2.0.4" in item.toolTip(0)
+        panel.set_frame({**frame, "upload": {"collector_connected": False}})
+        assert item.isDisabled() and panel.wifi_environment is None
+        panel.set_frame(frame)
+        spin_until(app, lambda: not item.isDisabled() and panel._wifi_worker is None)
+        assert calls == ["A"] * 3 and panel.image_reading is None and panel.wifi_report_id is None
+        assert session.selected_image(panel) == device.image_key(values[2])
+        assert panel.store.db.execute("SELECT COUNT(*) FROM board_evidence").fetchone()[0] == 0
+        assert panel.select_case("SYS-015")
+        panel.set_frame(dict(frame, source_kind="simulated"))
+        assert item.isDisabled() and not item.isHidden() and "模拟" in item.toolTip(0)
+    finally:
+        gate.set()
+        spin_until(app, lambda: panel._wifi_worker is None)
+        panel.shutdown()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_ssh_image_read_is_scoped_read_only_and_closes(monkeypatch):
+    calls = []
+    value = env()
+    channel = SimpleNamespace(settimeout=lambda t: None, exec_command=calls.append, shutdown_write=lambda: None,
+                              makefile=lambda mode: io.BytesIO(json.dumps(value).encode()), recv_exit_status=lambda: 0,
+                              close=lambda: calls.append("closed"))
+    tunnel = SimpleNamespace(url="http://127.0.0.1", transport=SimpleNamespace(
+        getpeername=lambda: ("192.0.2.1", 22), open_session=lambda **kw: channel))
+    monkeypatch.setattr(session, "route", lambda ip: dict(dev="eth0"))
+    monkeypatch.setattr(device, "device_info", lambda name: dict(device=name, type="ethernet"))
+    monkeypatch.setattr(session, "FactoryClient", lambda *a, **kw: SimpleNamespace(
+        probe=lambda: dict(robot_id="fixture", source_kind="ros2", stream_id="A")))
+    with pytest.raises(ValueError, match="采集身份"):
+        session.read_image_ssh(tunnel, "fixture", "B")
+    assert not calls
+    assert session.read_image_ssh(tunnel, "fixture", "A") == value
+    assert calls[-1] == "closed" and "sudo" not in calls[0] and "print(json.dumps(identity()))" in calls[0]
+
+
+@pytest.mark.parametrize("action", ["confirm", "cancel", "lost"])
+def test_ap_buttons_and_disconnect_only_confirm_allows_traffic(tmp_path, monkeypatch, action):
+    app = QApplication.instance() or QApplication([])
+    panel = FactoryPanel(lambda: "http://127.0.0.1", tmp_path)
+    panel.activate_sn("SYNTH")
+    panel.set_frame(dict(source_kind="ros2", stream_id="A", robot_id="fixture"))
+    panel.bind_image(panel.image_session(), reading())
+    monkeypatch.setattr(panel, "validate_motor_maintenance_context", lambda ctx: None)
+    measured = []
+
+    def execute(context, request, password, result, cancel, confirm, progress):
+        assert request["action"] == "ap"
+        progress("电脑已接入机器人热点 · USB Wi-Fi（usb0）· 尚未测速", True)
+        try:
+            deadline = time.monotonic() + 3
+            while not cancel.is_set() and time.monotonic() < deadline:
+                if confirm.wait(.01) and not cancel.is_set():
+                    measured.append("usb0")
+                    return
+        finally:
+            result["restored"] = True
+
+    monkeypatch.setattr(session, "run", execute)
+    dialog = WifiDialog(panel, "SYS-015")
+    try:
+        dialog.password.setText("synthetic")
+        dialog.begin.click()
+        spin_until(app, lambda: not dialog.verify.isHidden())
+        assert "usb0" in dialog.message.text() and not measured
+        assert dialog.close_button.text() == "取消测试"
+        assert dialog.verify.text() == "已连接，核对并测速"
+        if action == "lost":
+            panel.mark_disconnected()
+        elif action == "cancel":
+            dialog.close_button.click()
+        else:
+            dialog.verify.click()
+        spin_until(app, lambda: dialog.worker is None)
+        assert measured == (["usb0"] if action == "confirm" else [])
+        row, = panel.store.wifi_history("SYNTH")
+        assert row["restored"] is True
+        if action != "confirm":
+            assert row["status"] == "已中断"
+        assert dialog.close_button.text() == "关闭"
+    finally:
+        dialog.reject()
+        spin_until(app, lambda: dialog.worker is None)
+        panel.shutdown()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_auto_image_links_only_exact_existing_report(tmp_path):
+    row = dict(reading(), report_id=str(uuid4()), id="RP002", message="fixture",
+               created_at="2026-12-18T00:00:00+00:00", tui_version="synthetic")
+    key = device.image_key(row["factory_observations"]["environment"])
+    with closing(FactoryStore(tmp_path)) as store:
+        store.save_board_snapshot("SYNTH", "fixture", "ros2", {"RP002": row})
+        assert store.wifi_report_id("SYNTH", "fixture", key) == row["report_id"]
+        assert store.wifi_report_id("SYNTH", "other", key) is None
+        assert store.wifi_report_id("SYNTH", "fixture", dict(key, uuid=str(uuid4()))) is None
+        assert store.wifi_report_id("OTHER", "fixture", key) is None

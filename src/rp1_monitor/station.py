@@ -95,6 +95,10 @@ class WifiInventoryRequest(NativeRobotRequest):
     scan: bool
 
 
+class WifiImageRequest(NativeRobotRequest):
+    stream_id: str = Field(min_length=1, max_length=128)
+
+
 class DeploymentCaptureRequest(NativeRobotRequest):
     sn: str = Field(min_length=1, max_length=96)
     capture_id: str = Field(pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
@@ -467,6 +471,18 @@ class StationManager:
                 or "sn" not in result or not isinstance(result.get("entries"), list)):
             raise ValueError("机器人返回的测试结果身份或格式不匹配")
         return result
+
+    def wifi_image(self, query):
+        from .wifi_session import read_image_ssh
+
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url)
+            tunnel = connection.tunnel
+        env = read_image_ssh(tunnel, query.robot_id, query.stream_id)
+        with self.state_lock:
+            if self.connections.get(query.robot_id) is not connection or connection.tunnel is not tunnel:
+                raise ValueError("镜像读取期间连接已变化")
+        return dict(robot_id=query.robot_id, stream_id=query.stream_id, environment=env)
 
     def wifi_inventory(self, query):
         import threading
@@ -943,6 +959,15 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         except Exception:
             raise failure("factory_latest", "E-FACTORY-LATEST", 503,
                           "机器人测试结果同步回执未确认，请重新读取", query.robot_id) from None
+
+    @app.post("/api/v1/station/wifi-image", dependencies=[Depends(reader)])
+    def wifi_image(query: WifiImageRequest):
+        try:
+            return manager.wifi_image(query)
+        except ValueError as error:
+            raise failure("wifi_image", "E-WIFI-IMAGE", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("wifi_image", "E-WIFI-IMAGE", 503, "无法核验镜像，请检查网线和采集端", query.robot_id) from None
 
     @app.post("/api/v1/station/wifi-inventory", dependencies=[Depends(reader)])
     def wifi_inventory(query: WifiInventoryRequest):

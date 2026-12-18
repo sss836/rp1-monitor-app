@@ -157,15 +157,17 @@ def region():
     return match[1]
 
 
-# The service and its hostapd/dnsmasq children live in one bounded transient
-# unit. Bind mounts affect that unit alone. No network service file is edited.
+# The SSH helper renews the lease only while the desktop is responsive.
+# EOF (helper exit) or silence (helper wedged) also runs the stop trap.
 AP_SCRIPT = """
 set -eu
 service=/opt/roboparty/bin/robopi-wifi-ap
-trap '"$service" stop >/dev/null' EXIT
-"$service" start >/dev/null
+trap 'timeout -k 2 12 "$service" stop >/dev/null || exit 1' EXIT
+timeout -k 2 15 "$service" start >/dev/null
 echo READY
-read -r -t 230 stop || true
+while IFS= read -r -t 75 message; do
+    [ "$message" = "alive" ] || break
+done
 """
 
 
@@ -199,10 +201,10 @@ def hotspot(sn):
         runtime.mkdir(mode=0o700)
         started = time.monotonic()
         proc = subprocess.Popen(
-            ["systemd-run", "--quiet", "--wait", "--pipe", "--collect", "-p", "RuntimeMaxSec=250",
+            ["systemd-run", "--quiet", "--wait", "--pipe", "--collect",
              "-p", f"BindReadOnlyPaths={config}:{AP_CONFIG}", "-p", f"BindPaths={runtime}:/run/robopi-wifi-ap",
              "/bin/bash", "-c", AP_SCRIPT], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
+            stderr=subprocess.DEVNULL, bufsize=0)
         try:
             if not select.select([proc.stdout], [], [], 18)[0] or proc.stdout.readline().strip() != b"READY":
                 raise ValueError("热点启动失败，请复查信道、驱动和 hostapd")
@@ -211,7 +213,7 @@ def hotspot(sn):
             if not any(f"{a['local']}/{a['prefixlen']}" == str(addr) for a in addresses):
                 raise ValueError("热点地址与设定不符")
             emit(ap=ap, start_ms=round((time.monotonic() - started) * 1000, 2), channel_setting=opts.get("channel"))
-            yield ap
+            yield ap, proc.stdin
         finally:
             proc.stdin.close()
             exit_code = proc.wait(timeout=18)
@@ -257,16 +259,21 @@ def ping_client(ap, peer, address, mode):
         emit(ping=output)
 
 
-def wait_client(ap):
-    deadline = time.monotonic() + 210
+def wait_client(ap, lease):
     server = None
     try:
-        while time.monotonic() < deadline:
-            if not select.select([sys.stdin], [], [], 1)[0]:
-                continue
+        while True:
+            # This is a per-message timeout, never a limit on operator wait time.
+            if not select.select([sys.stdin], [], [], 60)[0]:
+                raise ValueError("上位机通信中断，正在关闭测试热点")
             line = sys.stdin.readline(256)
             if not line or line.strip() == "finish":
                 return
+            lease.write(b"alive\n")
+            lease.flush()
+            if line.strip() == "keepalive":
+                emit(alive=True)
+                continue
             if line.startswith("verify "):
                 peer = line[7:].strip()
                 if not MAC.fullmatch(peer) or ap_details(ap["ssid"], iw_info(), ap["addr"]) != ap:
@@ -293,7 +300,6 @@ def wait_client(ap):
                 emit(port=port)
             else:
                 raise ValueError("未知无线测试阶段")
-        raise ValueError("已到测试时间上限")
     finally:
         if server and server.poll() is None:
             server.terminate()
@@ -316,8 +322,8 @@ def run_robot():
         if request["action"] == "sta":
             test_sta(request)
         else:
-            with hotspot(request["sn"]) as ap:
-                wait_client(ap)
+            with hotspot(request["sn"]) as (ap, lease):
+                wait_client(ap, lease)
 
 
 if __name__ == "__main__":

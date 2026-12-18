@@ -27,7 +27,14 @@ from pydantic import TypeAdapter
 
 from .board_check_view import BoardCheckView, board_check_view
 from .factory_basic_checks import BASIC_CHECKS, EXTRA_CHECKS, FactoryCheckReport
-from .factory_board_profile import BoardTestProfile, default_board_profile, factory_board_view, selected_image
+from .factory_board_profile import (
+    BoardTestProfile,
+    default_board_profile,
+    detected_image,
+    environment_of,
+    factory_board_view,
+    selected_image,
+)
 from .factory_codec import decode_payload
 from .factory_duration_policy import duration_requirement, duration_status
 from .factory_key_data import SCHEMA as KEY_DATA_SCHEMA
@@ -854,6 +861,26 @@ class FactoryStore:
             _, robot, source = preview
             self._check_identity(sn, robot, source)
             self.db.execute("INSERT OR IGNORE INTO manual_sample_origin VALUES(?,?,?)", preview)
+
+    def wifi_report_id(self, sn, robot, image):
+        """Link a fresh live read to existing evidence only on an exact identity match."""
+        from .wifi_device import image_key
+
+        with self.lock:
+            head = self.db.execute("SELECT payload,sha256 FROM board_evidence WHERE sn=? AND plugin_id='RP002' "
+                                   "ORDER BY sequence DESC LIMIT 1", (_sn(sn),)).fetchone()
+        if not head:
+            return None
+        if hashlib.sha256(head[0].encode()).hexdigest() != head[1]:
+            raise ValueError("RP002 原件摘要不匹配")
+        row = json.loads(head[0])
+        if row.get("robot_id") == robot and row.get("source_kind") == "ros2" and detected_image(row) == "2.0.5":
+            try:
+                if image_key(environment_of(row)) == image:
+                    return row.get("report_id")
+            except ValueError:
+                return None
+        return None
 
     def save_wifi(self, data):
         from .factory_test_catalog import WIFI_CASES

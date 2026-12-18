@@ -1,6 +1,7 @@
 """Native-only, wired SSH control channel and interface-bound wireless measurements."""
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -10,22 +11,103 @@ import time
 from pathlib import Path
 
 from . import image_environment, wifi_device, wifi_runner
-from .factory_board_profile import detected_image, environment_of
+from .factory_board_profile import detected_image, environment_of, matching_release
 from .factory_client import FactoryClient
+from .logging_setup import new_incident
 from .ssh_transport import SshTunnel
 from .wifi_device import MAC, ap_name, checked_ip, dhcp_duration, image_key, inventory, route
 
 
-def selected_image(host):
-    row = host.image_reading
-    session = host.image_session()
-    if (not session or host.store.free_test or detected_image(row) != "2.0.5"
-            or row.get("source_kind") != "ros2" or row.get("robot_id") != session[1] or not row.get("report_id")):
-        return None
+def read_image_ssh(tunnel, robot, stream):
+    """Read only the two release files over the already authenticated, wired connection."""
+    peer = tunnel.transport.getpeername()[0]
+    wired(peer, [wifi_device.device_info(route(peer)["dev"])])
+    state = FactoryClient(tunnel.url, timeout=5).probe()
+    if (state.get("robot_id"), state.get("source_kind"), state.get("stream_id")) != (robot, "ros2", stream):
+        raise ValueError("采集身份或数据流已变化，请重新核验镜像")
+    code = Path(image_environment.__file__).read_text() + "\nimport json\nprint(json.dumps(identity()))"
+    channel = tunnel.transport.open_session(timeout=5)
     try:
-        return image_key(environment_of(row))
+        channel.settimeout(7)
+        channel.exec_command(shlex.join(["/usr/bin/timeout", "5", "/usr/bin/python3", "-I", "-B", "-c", code]))
+        channel.shutdown_write()
+        with channel.makefile("rb") as stream_file:
+            data = stream_file.read(4097)
+        if len(data) > 4096 or not data or channel.recv_exit_status() != 0:
+            raise ValueError("读取出厂及运行镜像信息失败")
+        return json.loads(data)
+    finally:
+        channel.close()
+
+
+def read_image(context, stream):
+    import httpx
+
+    from .deploy_policy import station_headers
+    from .factory_client import _local_url
+
+    robot = context["robot_id"]
+    if context.get("tunnel"):
+        return read_image_ssh(context["tunnel"], robot, stream)
+    with httpx.Client(timeout=22, trust_env=False, follow_redirects=False) as client:
+        response = client.post(_local_url(context["station_url"]) + "/api/v1/station/wifi-image",
+                               headers=station_headers(context),
+                               json=dict(robot_id=robot, relay_url=context["relay_url"], stream_id=stream))
+    if response.status_code == 404:
+        raise ValueError("请重启新版工位后台，或运行 RP002 核验镜像")
+    reply = response.json()
+    if response.status_code != 200:
+        raise ValueError(reply.get("detail") or "镜像读取失败，检查网线后重试")
+    if (reply.get("robot_id"), reply.get("stream_id")) != (robot, stream):
+        raise ValueError("镜像回执与当前机器人或数据流不一致")
+    return reply["environment"]
+
+
+def eligibility(host):
+    """An automatic read is not a board self-test and cannot manufacture RP002 evidence."""
+    row = host.image_reading if host.wifi_environment is None else None
+    session = host.image_session()
+    if host.store.free_test:
+        return None, "自由测试不支持无线专项，请打开整机 SN"
+    if (host.live_frame or {}).get("source_kind") == "simulated":
+        return None, "模拟来源无法测试无线网络，请连接实机"
+    if not host.sn:
+        return None, "请先打开整机 SN"
+    if not session:
+        return None, "等待实机数据，网线连接恢复后自动核验镜像"
+    if host.wifi_recording:
+        return None, "机器人正在记录运控，请先结束记录并保存"
+    if host.wifi_issue:
+        return None, host.wifi_issue
+    env = environment_of(row) if row else host.wifi_environment
+    if not env:
+        return None, "缺少镜像信息，请检查采集连接或运行 RP002"
+    version = matching_release(env)
+    if not version:
+        for key, label in (("image", "出厂"), ("runtime", "运行")):
+            fields = env.get(key)
+            if not isinstance(fields, dict) or not fields.get("VERSION"):
+                return None, f"未读到{label}镜像版本，请核对 RP002"
+            if fields.get("BOARD") != "robopi2":
+                return None, f"{label}镜像板型不匹配，仅支持 RoboPi2"
+            if fields.get("REVISION") != fields["VERSION"]:
+                return None, f"{label}镜像的版本与修订号不一致，请核对 RP002"
+        if env["image"]["VERSION"] != env["runtime"]["VERSION"]:
+            return None, f"出厂版本 {env['image']['VERSION']} 与运行版本 {env['runtime']['VERSION']} 不一致"
+        return None, "镜像版本信息异常或核验中发生变化，请重新核验"
+    if version != "2.0.5":
+        return None, f"当前镜像 {version}，无线专项仅支持 RoboPi2 2.0.5"
+    if row and (detected_image(row) != version or row.get("source_kind") != "ros2"
+                or row.get("robot_id") != session[1] or not row.get("report_id")):
+        return None, "RP002 身份未核实，请重新检查"
+    try:
+        return image_key(env), ""
     except ValueError:
-        return None
+        return None, "镜像 UUID 缺失或格式无效，请核对 RP002"
+
+
+def selected_image(host):
+    return eligibility(host)[0]
 
 
 def wired(peer, devices):
@@ -50,6 +132,35 @@ def match_client(ap, devices):
     if path["dev"] != client["device"] or path.get("prefsrc") != str(local.ip) or path.get("gateway"):
         raise ValueError("热点路由冲突，请断开其他同网段的无线连接")
     return client
+
+
+def connected_adapters(ap):
+    """Read cached associations only. Do not trigger a scan, join or start a measurement."""
+    listing = wifi_device.command(["nmcli", "-t", "-e", "no", "-f", "ACTIVE,DEVICE,BSSID,SSID",
+                                   "device", "wifi", "list", "--rescan", "no"], timeout=3)
+    matches = set()
+    for line in listing.splitlines():
+        match = re.fullmatch(r"yes:([a-zA-Z0-9_.-]{1,15}):([0-9a-fA-F:]{17}):(.*)", line)
+        if match and match[2].lower() == ap["bssid"].lower() and match[3] == ap["ssid"]:
+            matches.add(match[1])
+    return sorted(matches)
+
+
+def adapter_status(ap):
+    try:
+        devices = connected_adapters(ap)
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        number = new_incident()
+        logging.getLogger(__name__).exception("Wi-Fi adapter preview incident=%s type=%s", number, type(exc).__name__)
+        return f"暂时无法读取电脑网卡（诊断编号 {number}）"
+    if not devices:
+        return "等待电脑网卡接入"
+    if len(devices) > 1:
+        return "多张网卡已接入 " + "、".join(devices) + "，请只保留一张"
+    device = devices[0]
+    path = Path("/sys/class/net", device, "device", "subsystem")
+    bus = {"usb": "USB Wi-Fi", "pci": "PCI Wi-Fi"}.get(path.resolve().name, "Wi-Fi")
+    return f"电脑已接入机器人热点 · {bus}（{device}）· 尚未测速"
 
 
 def ping_result(output, count):
@@ -117,6 +228,8 @@ class Link:
         self.channel.sendall((line + "\n").encode())
 
     def read(self, seconds, password=None, cancel=None):
+        if cancel is None:
+            cancel = self.cancel
         deadline = time.monotonic() + seconds
         prompt = b"RP1_WIFI_SUDO:"
         while time.monotonic() < deadline:
@@ -175,6 +288,8 @@ class Link:
             self.result["networks"] = data["networks"]
 
     def finish(self):
+        # Cancellation interrupts measurement, never the restoration receipt.
+        self.cancel = None
         if not self.channel.exit_status_ready():
             self.channel.shutdown_write()
         deadline = time.monotonic() + 70
@@ -205,23 +320,39 @@ def test_ap(link, peer, since, cancel, confirm, progress):
             raise ValueError("主控未确认当前网卡已关联")
         return client
 
-    deadline = time.monotonic() + 95
-    note = f"请用电脑系统设置手动连接 {ap['ssid']}，BSSID {ap['bssid']}，信道 {ap['channel']}。95 秒内点击核对。"
+    note = (f"请手动连接 {ap['ssid']}，BSSID {ap['bssid']}，信道 {ap['channel']}。"
+            "等待不限时。接入后请点击「已连接，核对并测速」，不会自动测速。")
     progress(note, True)
-    while time.monotonic() < deadline:
+    next_check = time.monotonic()
+    last_status = ""
+    retry = ""
+    while True:
         if cancel.is_set():
             raise ValueError("已取消等待")
         if not confirm.wait(.2):
+            if time.monotonic() >= next_check:
+                link.send("keepalive")
+                if not link.read(10).get("alive"):
+                    raise ValueError("测试热点连接中断")
+                status = adapter_status(ap)
+                if status != last_status and not confirm.is_set():
+                    last_status = status
+                    progress(f"{status}。{note}{retry}", True)
+                next_check = time.monotonic() + 4
             continue
         confirm.clear()
+        progress("核对电脑所选网卡、租约、热点与有线路径…", False)
+        if cancel.is_set():
+            raise ValueError("已取消等待")
         try:
             client = verify()
         except ValueError as exc:
-            progress(f"{exc}。请核对 {ap['ssid']} 后重试。", True)
+            if link.terminal or cancel.is_set():
+                raise
+            retry = f" 核对未通过：{exc}。请调整后再次点击确认。"
+            progress(f"{last_status}。{note}{retry}" if last_status else note + retry, True)
             continue
         break
-    else:
-        raise ValueError("等待人工接入超时")
     result.update(client=client, dhcp_ms=dhcp_duration(client["device"], client["lease_ip"], since))
     for name, desc in (("idle", "空载 Ping 100 次"), ("up", "电脑 → 机器人"), ("down", "机器人 → 电脑"),
                        ("recovery", "停压后 Ping 100 次")):
