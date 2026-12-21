@@ -63,15 +63,16 @@ class WifiDialog(QDialog):
         self.code = code
         self.worker = None
         self.session = host.image_session()
+        self.epoch = host._wifi_epoch
         self.image = wifi_session.selected_image(host)
         self.setWindowTitle(f"{code} · {WIFI_CASES[code]} · 仅 2.0.5")
         self.resize(790, 510)
         body = QVBoxLayout(self)
-        sn, robot, _ = self.session
+        sn = self.session[0]
         self.sta = code == "SYS-014"
-        label = QLabel(f"样品 {sn}　·　机器人 {robot}　·　{self.image['version']}")
-        label.setTextFormat(Qt.TextFormat.PlainText)
-        body.addWidget(label)
+        self.identity_label = QLabel()
+        self.identity_label.setTextFormat(Qt.TextFormat.PlainText)
+        body.addWidget(self.identity_label)
         note = QLabel("机器人临时连接 WPA2 工位网络。测试后移除临时连接，核对原连接。" if self.sta else
                       f"测试热点 {ap_name(sn)}　·　请在系统设置中自行选择电脑网卡，使用机器人原热点密码连接。\n"
                       "保持网线连接。结束后机器人关闭测试热点，请自行核对电脑网络。")
@@ -127,15 +128,33 @@ class WifiDialog(QDialog):
         self.watch.timeout.connect(self.check_session)
         if self.sta:
             self.ssid.currentIndexChanged.connect(self.selection_changed)
-            self.begin.setEnabled(False)
+        self._show_identity()
+        if not self.image:
+            task = "核验并搜索" if self.sta else "核验并读取网卡"
+            self.message.setText(f"请保持网线连接，输入机器人 SSH 密码，点击「{task}」。核验阶段不切换网络。")
+            self.password.setPlaceholderText("使用当前已绑定的机器人和 SSH 指纹")
+        elif self.sta:
             self.start("scan")
 
+    def _show_identity(self):
+        sn, robot, _ = self.session
+        version = self.image["version"] if self.image else "执行前核验镜像"
+        self.identity_label.setText(f"样品 {sn}　·　机器人 {robot}　·　{version}")
+        self.inspect.setText("读取两端网卡" if self.image else "核验并读取网卡")
+        if self.sta:
+            self.rescan.setText("重新搜索" if self.image else "核验并搜索")
+            self.selection_changed(self.ssid.currentIndex())
+        else:
+            self.begin.setEnabled(bool(self.image))
+
     def selection_changed(self, index):
-        self.begin.setEnabled(not self.worker and index >= 0 and self.ssid.model().item(index).isEnabled())
+        self.begin.setEnabled(bool(self.image and not self.worker and index >= 0
+                                   and self.ssid.model().item(index).isEnabled()))
 
     def check_session(self):
-        if self.worker and (self.host.image_session() != self.session
-                            or self.image != wifi_session.selected_image(self.host)
+        if self.worker and (self.host.image_session() != self.session or self.host._wifi_epoch != self.epoch
+                            or not wifi_session.can_open(self.host)
+                            or (self.image and self.image != wifi_session.selected_image(self.host))
                             or time.monotonic() - (self.host.live_frame_received or 0) > 5):
             self.reject()
 
@@ -143,10 +162,14 @@ class WifiDialog(QDialog):
         if self.worker:
             return
         try:
-            if (self.host.image_session() != self.session or not self.image
-                    or self.image != wifi_session.selected_image(self.host)
+            current = wifi_session.selected_image(self.host)
+            if (self.host.image_session() != self.session or self.host._wifi_epoch != self.epoch
+                    or not wifi_session.can_open(self.host) or (self.image and self.image != current)
                     or self.host.busy or self.host.closing):
                 raise ValueError("会话已变化或当前工位忙，请重新核对 2.0.5 镜像")
+            self.image = current
+            if not current and action not in ("inventory", "scan"):
+                raise ValueError("请先通过网线核验镜像")
             context = self.host.motor_maintenance_context() or {}
             self.host.validate_motor_maintenance_context(context)
             sn, robot, stream = self.session
@@ -161,7 +184,9 @@ class WifiDialog(QDialog):
             if action in ("ap", "sta"):
                 env = self.host.wifi_environment or environment_of(self.host.image_reading)
                 result.update(code=self.code, environment={k: env[k] for k in ("image", "runtime")})
-            credential = self.password.text() if action in ("ap", "sta") else ""
+            credential = self.password.text()
+            if not self.image and not context.get("tunnel") and not credential:
+                raise ValueError("请输入机器人 SSH 密码核验镜像")
             if action in ("ap", "sta") and not credential:
                 raise ValueError("请输入机器人 SSH / sudo 密码")
             self.worker = WifiWorker(self, context, request, credential, result)
@@ -218,7 +243,15 @@ class WifiDialog(QDialog):
             self.rescan.setEnabled(True)
             self.ssid.setEnabled(True)
             self.secret.setEnabled(True)
-        self.begin.setEnabled(not self.sta or self.ssid.currentIndex() >= 0)
+        if not self.image and data.get("environment") and not worker.cancel.is_set() and not data.get("error"):
+            try:
+                self.host.validate_motor_maintenance_context(worker.context)
+                self.host.bind_wifi_read(self.session, data["environment"], data["image"])
+                self.image = wifi_session.selected_image(self.host)
+                self.epoch = self.host._wifi_epoch
+            except Exception as exc:
+                data["error"] = incident(exc)
+        self._show_identity()
         self.close_button.setText("关闭")
         self.close_button.setEnabled(True)
         if "networks" in data and not worker.cancel.is_set() and not data.get("error"):
@@ -273,7 +306,7 @@ class WifiDialog(QDialog):
 
 
 def open_wifi(host, code, *, history=False):
-    if not wifi_session.selected_image(host) or host.busy or host.closing or host.wifi_dialog:
+    if not wifi_session.can_open(host) or host.busy or host.closing or host.wifi_dialog:
         return
     if history:
         dialog = QDialog(host)

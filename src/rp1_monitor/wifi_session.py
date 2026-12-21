@@ -54,7 +54,7 @@ def read_image(context, stream):
                                headers=station_headers(context),
                                json=dict(robot_id=robot, relay_url=context["relay_url"], stream_id=stream))
     if response.status_code == 404:
-        raise ValueError("请重启新版工位后台，或运行 RP002 核验镜像")
+        raise ValueError("工位后台缺少镜像接口，可进入无线测试通过网线 SSH 核验")
     reply = response.json()
     if response.status_code != 200:
         raise ValueError(reply.get("detail") or "镜像读取失败，检查网线后重试")
@@ -63,20 +63,36 @@ def read_image(context, stream):
     return reply["environment"]
 
 
+def _blocked(host):
+    """Conditions that prohibit even preparing a measurement."""
+    if host.store.free_test:
+        return "自由测试不支持无线专项，请打开整机 SN"
+    if (host.live_frame or {}).get("source_kind") == "simulated":
+        return "模拟来源无法测试无线网络，请连接实机"
+    if not host.sn:
+        return "请先打开整机 SN"
+    if not host.image_session():
+        return "等待实机数据，网线连接恢复后自动核验镜像"
+    if host.wifi_recording:
+        return "机器人正在记录运控，请先结束记录并保存"
+    return ""
+
+
+def can_open(host):
+    """Missing automatic metadata may be read in the dialog. Never assume a release or UUID."""
+    if _blocked(host):
+        return False
+    if host.wifi_environment is None and (host.image_reading is None or host.wifi_issue):
+        return True
+    return bool(selected_image(host))
+
+
 def eligibility(host):
     """An automatic read is not a board self-test and cannot manufacture RP002 evidence."""
+    if reason := _blocked(host):
+        return None, reason
     row = host.image_reading if host.wifi_environment is None else None
     session = host.image_session()
-    if host.store.free_test:
-        return None, "自由测试不支持无线专项，请打开整机 SN"
-    if (host.live_frame or {}).get("source_kind") == "simulated":
-        return None, "模拟来源无法测试无线网络，请连接实机"
-    if not host.sn:
-        return None, "请先打开整机 SN"
-    if not session:
-        return None, "等待实机数据，网线连接恢复后自动核验镜像"
-    if host.wifi_recording:
-        return None, "机器人正在记录运控，请先结束记录并保存"
     if host.wifi_issue:
         return None, host.wifi_issue
     env = environment_of(row) if row else host.wifi_environment
@@ -380,6 +396,8 @@ def read_station(context, request, result):
                                headers=station_headers(context),
                                json=dict(robot_id=context["robot_id"], relay_url=context["relay_url"],
                                          image=request["image"], scan=request["action"] == "scan"))
+    if response.status_code == 404:
+        raise ValueError("工位后台缺少无线读取接口，请输入机器人 SSH 密码后重新读取或搜索")
     reply = response.json()
     if response.status_code != 200:
         raise ValueError(reply.get("detail") or "请核对工位后台版本与网线连接")
@@ -395,7 +413,10 @@ def run(context, request, password, result, cancel, confirm, progress):
             or any(c in password for c in "\n\r\0") or cancel.is_set()):
         raise ValueError("请核对当前机器人与登录状态")
     tunnel = context.get("tunnel")
-    if not tunnel and request["action"] in ("inventory", "scan") and context.get("station_url"):
+    reading = request["action"] in ("inventory", "scan")
+    if not tunnel and reading and context.get("station_url") and not password:
+        if request.get("image") is None:
+            raise ValueError("请先输入机器人 SSH 密码核验镜像")
         return read_station(context, request, result)
     owned = tunnel is None
     if owned:
@@ -421,12 +442,23 @@ def run(context, request, password, result, cancel, confirm, progress):
             listing = client.list_segments()
             if listing["active_segment_id"] or any(row["state"] == "recording" for row in listing["segments"]):
                 raise ValueError("机器人正在记录运控数据，请结束记录并保存后再进行无线扫描或测试")
+        if reading and request.get("image") is None:
+            # An older station may not implement wifi-image or wifi-inventory. Only
+            # read via the bound wired SSH target, checking the live stream twice.
+            if not result.get("stream_id"):
+                raise ValueError("缺少当前实机数据流，请重新连接")
+            env = read_image_ssh(tunnel, result["robot_id"], result["stream_id"])
+            key = image_key(env)
+            if cancel.is_set():
+                raise ValueError("读取已取消")
+            request = {**request, "image": key}
+            result.update(image=key, environment=env)
         channel = tunnel.transport.open_session(timeout=5)
         link = Link(channel, result)
         link.cancel = cancel
         since = time.monotonic()
         try:
-            link.start(request, password)
+            link.start(request, "" if reading else password)
             if request["action"] in ("inventory", "scan"):
                 return
             if request["action"] == "sta":

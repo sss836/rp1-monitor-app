@@ -1535,6 +1535,22 @@ class FactoryPanel(QScrollArea):
         worker.finished.connect(finished)
         worker.start()
 
+    def bind_wifi_read(self, session, env, image):
+        """A live wired read can unlock wireless tests without creating RP002 evidence."""
+        from .wifi_device import image_key
+        from .wifi_session import can_open, selected_image
+
+        if (not session or session != self.image_session() or not can_open(self)
+                or image_key(env) != image or selected_image(self) not in (None, image)):
+            raise ValueError("核验期间机器人或镜像已变更，请重新打开测试")
+        report_id = self.store.wifi_report_id(session[0], session[1], image)
+        self._wifi_epoch += 1
+        self._wifi_timer.stop()
+        self.wifi_environment = env
+        self.wifi_report_id = report_id
+        self.wifi_issue = ""
+        self.workbench.show_environment()
+
     def bind_image(self, session, row):
         # Only a newly completed RP002 may select this session's settings.
         if (session and session == self.image_session() and row.get("source_kind") == "ros2"

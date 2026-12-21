@@ -190,7 +190,7 @@ def test_native_entry_scan_select_password_and_disable_on_disconnect(tmp_path, m
         w = panel.workbench
         for code in ("SYS-014", "SYS-015"):
             item = w.case_items[code]
-            assert not item.isHidden() and item.isDisabled() and item.toolTip(0)
+            assert not item.isHidden() and not item.isDisabled() and item.text(1) == "未测" and item.toolTip(0)
         for v in ("2.0.3", "2.0.4", "2.0.6"):
             panel.bind_image(panel.image_session(), reading(v))
             assert not panel.select_case("SYS-015") and w.case_items["SYS-014"].isDisabled()
@@ -431,13 +431,13 @@ def test_automatic_image_recheck_rejects_stale_result_even_same_stream(tmp_path,
         panel.set_frame(frame)
         gate.set()
         spin_until(app, lambda: panel._wifi_worker is None)
-        assert item.isDisabled() and panel.wifi_environment is None
+        assert not item.isDisabled() and panel.wifi_environment is None
         spin_until(app, lambda: panel.wifi_environment == values[1])
         assert item.isDisabled() and "2.0.4" in item.toolTip(0)
         panel.set_frame({**frame, "upload": {"collector_connected": False}})
         assert item.isDisabled() and panel.wifi_environment is None
         panel.set_frame(frame)
-        spin_until(app, lambda: not item.isDisabled() and panel._wifi_worker is None)
+        spin_until(app, lambda: panel.wifi_environment == values[2] and panel._wifi_worker is None)
         assert calls == ["A"] * 3 and panel.image_reading is None and panel.wifi_report_id is None
         assert session.selected_image(panel) == device.image_key(values[2])
         assert panel.store.db.execute("SELECT COUNT(*) FROM board_evidence").fetchone()[0] == 0
@@ -533,3 +533,95 @@ def test_auto_image_links_only_exact_existing_report(tmp_path):
         assert store.wifi_report_id("SYNTH", "other", key) is None
         assert store.wifi_report_id("SYNTH", "fixture", dict(key, uuid=str(uuid4()))) is None
         assert store.wifi_report_id("OTHER", "fixture", key) is None
+
+
+@pytest.mark.parametrize("code", ["SYS-014", "SYS-015"])
+def test_missing_station_image_endpoint_keeps_entry_and_allows_wired_read(tmp_path, monkeypatch, code):
+    app = QApplication.instance() or QApplication([])
+    panel = FactoryPanel(lambda: "http://127.0.0.1", tmp_path)
+    panel.activate_sn("SYNTH")
+    panel.set_frame(dict(source_kind="ros2", stream_id="A", robot_id="fixture"))
+    panel._wifi_timer.stop()
+    panel.wifi_issue = "镜像核验失败，工位后台缺少镜像接口"
+    panel.workbench.show_environment()
+    context = dict(connected=True, robot_id="fixture", station_url="http://127.0.0.1",
+                   relay_url="http://127.0.0.1", known_hosts=tmp_path / "hosts", target="fixture@192.0.2.1")
+    context["known_hosts"].touch()
+    monkeypatch.setattr(panel, "motor_maintenance_context", lambda: context)
+    events = []
+    image = env()
+    channel = SimpleNamespace(close=lambda: events.append("closed"), exit_status_ready=lambda: True,
+                              recv_ready=lambda: False)
+    tunnel = SimpleNamespace(transport=SimpleNamespace(getpeername=lambda: ("192.0.2.1", 22),
+                             open_session=lambda **kw: channel), url="http://127.0.0.1",
+                             close=lambda: events.append("tunnel closed"))
+
+    def connect(target, password, known_hosts, **kwargs):
+        assert target == context["target"] and known_hosts == context["known_hosts"] and password == "mock"
+        events.append("ssh")
+        return tunnel
+
+    def read(t, robot_id, stream):
+        assert t is tunnel and (robot_id, stream) == ("fixture", "A")
+        events.append("read")
+        return image
+
+    def start(link, request, password):
+        assert not password and request["image"] == device.image_key(image)
+        events.append(request["action"])
+        if request["action"] == "scan":
+            link.result["networks"] = [dict(ssid="test", signal=77, freq=2412, security="WPA2", supported=True)]
+
+    monkeypatch.setattr(session.SshTunnel, "connect", connect)
+    monkeypatch.setattr(session, "read_image_ssh", read)
+    monkeypatch.setattr(session, "inventory", lambda: [])
+    monkeypatch.setattr(session, "wired", lambda *args: events.append("wired"))
+    monkeypatch.setattr(session, "FactoryClient", lambda url: SimpleNamespace(
+        probe=lambda: dict(robot_id="fixture", source_kind="ros2", stream_id="A"),
+        list_segments=lambda: dict(active_segment_id=None, segments=[])))
+    monkeypatch.setattr(session.Link, "start", start)
+    monkeypatch.setattr(session, "read_station", lambda *args: pytest.fail("old station endpoint unavailable"))
+    dialog = None
+    try:
+        assert panel.select_case(code)
+        assert panel.workbench.case_items[code].text(1) == "未测"
+        dialog = WifiDialog(panel, code)
+        assert not dialog.worker and not dialog.begin.isEnabled() and session.selected_image(panel) is None
+        assert not panel.store.wifi_history("SYNTH")
+        dialog.password.setText("mock")
+        (dialog.rescan if dialog.sta else dialog.inspect).click()
+        spin_until(app, lambda: dialog.worker is None)
+        assert events == ["ssh", "wired", "read", "scan" if dialog.sta else "inventory", "closed", "tunnel closed"]
+        assert dialog.image == session.selected_image(panel) == device.image_key(image)
+        assert not panel.wifi_issue and panel.wifi_report_id is None and panel.image_reading is None
+        assert panel.workbench.case_items[code].text(1) == "未测" and not panel.store.wifi_history("SYNTH")
+        if dialog.sta:
+            assert dialog.ssid.count() == 1
+            dialog.ssid.setCurrentIndex(0)
+        assert dialog.begin.isEnabled()
+        panel.wifi_recording = True
+        panel.workbench.show_environment()
+        assert panel.workbench.case_items[code].isDisabled()
+    finally:
+        if dialog:
+            dialog.reject()
+        panel.shutdown()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_missing_metadata_never_invents_image_or_runs_with_wrong_release(monkeypatch):
+    tunnel = SimpleNamespace(url="http://127.0.0.1", transport=SimpleNamespace(
+        getpeername=lambda: ("192.0.2.1", 22),
+        open_session=lambda **kw: pytest.fail("wrong image was accepted")))
+    monkeypatch.setattr(session, "read_image_ssh", lambda *args: env("2.0.4"))
+    monkeypatch.setattr(session, "inventory", lambda: [])
+    monkeypatch.setattr(session, "wired", lambda *args: None)
+    monkeypatch.setattr(session, "FactoryClient", lambda url: SimpleNamespace(
+        probe=lambda: dict(robot_id="fixture", source_kind="ros2", stream_id="A"),
+        list_segments=lambda: dict(active_segment_id=None, segments=[])))
+    data = dict(robot_id="fixture", stream_id="A")
+    with pytest.raises(ValueError, match="2.0.5"):
+        session.run(dict(connected=True, robot_id="fixture", tunnel=tunnel), dict(action="scan", image=None),
+                    "", data, threading.Event(), threading.Event(), lambda *args: None)
+    assert "image" not in data
