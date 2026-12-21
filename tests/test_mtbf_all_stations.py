@@ -77,9 +77,11 @@ def test_all_stations_have_direct_local_mtbf(app, tmp_path, station_file, monkey
         assert not panel.resend.isVisible()
         assert not window._mtbf_request("mtbf_resend", {}, None)
         assert not window._mtbf_request("login", {}, None)
+        panel.mode.setCurrentIndex(panel.mode.findData("mtbf"))
+        wait()
         connection[0] = dict(CONTEXT)
         panel.tick()
-        assert panel.start_button.isEnabled() and panel.mark_button.isEnabled()
+        assert not panel.start_button.isEnabled() and panel.mark_button.isEnabled()
         assert panel.mark()
         wait_for(app, lambda: window._marker_worker is None)
         assert marks == [CONTEXT["robot_id"]] and "设备接受" in panel.mark_receipt.text()
@@ -90,7 +92,6 @@ def test_all_stations_have_direct_local_mtbf(app, tmp_path, station_file, monkey
         assert panel.end_button.isEnabled() and observer.active["operator"] == ""
         segment = observer.active["segment_id"]
         observer.checkpoint(300)
-        panel.auto.setChecked(True)
         panel._next_sync = 0
         panel.tick()
         wait()
@@ -98,6 +99,10 @@ def test_all_stations_have_direct_local_mtbf(app, tmp_path, station_file, monkey
         assert panel.finish("normal")
         wait()
         assert not observer.active and not panel.view["current"]
+        panel.result_dialog.issue.button(0).click()
+        panel.result_dialog.save.click()
+        wait()
+        assert panel.result_dialog is None
         received = []
         assert window._mtbf_request("mtbf_save", panel._payload(
             copy_kind="run", segment_id=segment, sha256="a" * 64, length=24), received.append)

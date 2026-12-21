@@ -1,8 +1,8 @@
 """MTBF run records on this desktop: union of the robot run journal, this desktop and the platform.
 
 Events are immutable and content-addressed (``mtbf_events``), so every end keeps the union and it
-does not matter which desktop meets which robot first. These are run records (unverified operating
-time); a formal MTBF result still needs a verified, submitted and approved archive.
+does not matter which desktop meets which robot first. The selected sample's measured time counts
+immediately. Operator observations are local and separate from the v1 journal.
 
 - Robot: the observer's journal, read and (after a reimage) restored through the station
   ``mtbf-journal`` route. Starting and ending a run segment use the observer's
@@ -28,6 +28,7 @@ from uuid import UUID
 import httpx
 
 from . import mtbf_events as core
+from . import mtbf_result
 from .deploy_policy import station_headers
 from .factory_client import FactoryClient, FactoryClientError, _local_url
 
@@ -384,7 +385,7 @@ def station_runs(context, body):
 
 def ensure(store):
     with store.lock:
-        store.db.executescript(SCHEMA)
+        store.db.executescript(SCHEMA + mtbf_result.SCHEMA)
 
 
 def save_events(store, events, *, on_robot=False, on_backend=False):
@@ -671,7 +672,7 @@ def end(context, segment_id, reason="normal", *, runs=None, plan_code=None, sn=N
 
 
 def sync_backend(store, client, *, robot_ids=(), plan_codes=(), upload=True, selected_only=False, account="",
-                 detached_sn=None, detached_segments=None, auto_site=None, auto_sn=""):
+                 detached_sn=None, detached_segments=None, auto_site=None, auto_sn="", explicit=False):
     """Plans, events of the connected robot and selected sample, then unacknowledged events in the requested scope."""
     ensure(store)
     plans = client.call("GET", BASE + "/plans")
@@ -679,7 +680,13 @@ def sync_backend(store, client, *, robot_ids=(), plan_codes=(), upload=True, sel
         raise MtbfSyncError("mtbf_platform_invalid", "平台返回的MTBF计划样品格式无效")
     from . import mtbf_auto
     valid_plans = remember_plans(store, mtbf_auto.plan_items(plans), account=account)
-    if auto_site is not None:
+    if explicit:
+        if auto_site is not None:
+            robot_ids = []
+        plan_codes = [code for code in plan_codes if code != mtbf_result.DAILY and any(
+            item["plan_code"] == code and (not auto_sn or item.get("serial_number") == auto_sn)
+            for item in valid_plans)]
+    elif auto_site is not None:
         found = mtbf_auto.matches(valid_plans, auto_sn)
         plan_codes = [found[0]["plan_code"]] if len(found) == 1 else []
         # Automatic reads are limited to the sample identified by SN, not all
@@ -692,7 +699,7 @@ def sync_backend(store, client, *, robot_ids=(), plan_codes=(), upload=True, sel
                 or len(robot_ids) != 1 or len(plan_codes) != 1):
             raise MtbfSyncError("mtbf_identity_required", "请核对研发账号写入权限、样品绑定 SN 和本机待上传范围")
     pulled, conflicts = 0, []
-    scopes = [("platform-robot", "robot_id", value) for value in dict.fromkeys(robot_ids) if value]
+    scopes = [("platform-robot", "robot_id", value) for value in dict.fromkeys(robot_ids) if value and not explicit]
     scopes += [("platform-plan", "plan_code", value) for value in dict.fromkeys(plan_codes) if value]
     for side, name, value in scopes:
         if account:
@@ -739,6 +746,7 @@ def sync_backend(store, client, *, robot_ids=(), plan_codes=(), upload=True, sel
                     raise MtbfSyncError("mtbf_target_changed", "所选运行段或事件已变化，请重新核对")
                 selected.add(identifier)
             pending = [e for e in pending if e["segment_id"] in selected]
+        pending = [event for event in pending if event["plan_code"] != mtbf_result.DAILY]
         pending.sort(key=lambda event: (event["segment_id"], event["sequence"], event["event_id"]))
         for start_at in range(0, len(pending), BATCH):
             batch = pending[start_at:start_at + BATCH]
@@ -856,9 +864,11 @@ def details(store, segment_id, plan_code, robot_id):
         if data["source"] == "incident":
             related.update(data["message"].split())
         faults.append({"at": event["at"], "seconds": event["elapsed_seconds"],
-                       "event_id": event["event_id"], "delivery": "已回执" if sent else error or "待同步", **data})
+                       "event_id": event["event_id"], "delivery": "本地留存" if event["plan_code"] == mtbf_result.DAILY else
+                       "已回执" if sent else error or "待同步", **data})
     return {"segment": core.project([event for event, *_ in sources])[0],
-            "faults": faults, "copies": [tuple(row) for row in copies if row[0] in related]}
+            "answer": mtbf_result.read(store, segment_id), "faults": faults,
+            "copies": [tuple(row) for row in copies if row[0] in related]}
 
 
 def remember_copy(store, robot_id, request, receipt):
@@ -896,13 +906,14 @@ def _checkpoint_series(store, rows):
     return series
 
 
-def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset=0, account=None, identity=None):
+def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset=0, account=None, identity=None, explicit=False):
     """What the panel shows; reads only this desktop's records (no network)."""
     ensure(store)
     clauses, args = [], []
     serial = (identity or {}).get("sn", "")
     codes = {plan_code} if plan_code else set()
-    if serial:
+    daily = plan_code == mtbf_result.DAILY
+    if serial and not explicit and not daily:
         from .mtbf_auto import sn_code
         codes.add(sn_code(serial))
         if identity.get("matched_code"):
@@ -918,6 +929,8 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
     segments = cached_projection(store, " OR ".join(clauses), tuple(args), now, active) if clauses else []
     sample = [segment for segment in segments if segment["plan_code"] in codes
               and (not serial or (segment["sn"] == serial and segment["source_kind"] == "ros2"))]
+    if daily and robot_id:
+        sample = [s for s in sample if s["robot_id"] == robot_id]
     robot = [segment for segment in segments if robot_id and segment["robot_id"] == robot_id]
     plans = cached_plans(store, account=account)
     effective = identity.get("matched_code") if serial else plan_code
@@ -938,7 +951,7 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
     elif current is None and listing is None:
         # Not connected: the newest segment of this robot that is not known to have ended.
         current = next((segment for segment in reversed(robot) if segment["state"] in {"running", "lost"}), None)
-    shown = sample if plan_code else robot
+    shown = sample if plan_code else [s for s in robot if s["plan_code"] != mtbf_result.DAILY]
     # Offline unbound segments remain visible. Never fold them into a bound SN.
     known = {(s["sn"], s["robot_id"] if not s["sn"] else "") for s in sample}
     selected_sn = serial or (plan or {}).get("serial_number") or ""
@@ -951,7 +964,7 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
     preferred = [s for s in preferred if s["source_kind"] == "ros2"] or preferred
     latest = max(preferred, key=lambda segment: (core.time_key(segment["last_at"]), segment["segment_id"]), default=None)
     from . import mtbf_auto
-    test_plan = mtbf_auto.test_plan(plan, identified=bool(serial))
+    test_plan = mtbf_auto.test_plan(plan, identified=bool(serial) and not explicit and not daily)
     plan_hours = (plan or {}).get("plan_hours")
     task_hours = (plan or {}).get("plan_task_hours") or None
     if test_plan:
@@ -962,15 +975,17 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
         # Offline selection is made from recorded sample codes, never the RD plan list.
         # It is a navigation aid only and must not bind a new sample or preselect one.
         local_codes, local_sn_labels = [], {}
-        if account == "" and not robot_id:
+        if account == "" and (not robot_id or explicit):
             local_codes = [item[0] for item in store.db.execute(
-                "SELECT DISTINCT plan_code FROM mtbf_events WHERE on_robot=1 OR on_backend=0 ORDER BY plan_code")]
+                "SELECT DISTINCT plan_code FROM mtbf_events WHERE (on_robot=1 OR on_backend=0) "
+                "AND plan_code!=? ORDER BY plan_code", (mtbf_result.DAILY,))]
             for code, sn in store.db.execute(
                     "SELECT DISTINCT plan_code,json_extract(payload,'$.sn') FROM mtbf_events "
                     "WHERE (on_robot=1 OR on_backend=0) AND plan_code LIKE 'AUTO-SN-%'"):
                 if sn and code == mtbf_auto.sn_code(sn):
                     local_sn_labels[code] = sn
-        unsent = store.db.execute("SELECT count(*) FROM mtbf_events WHERE on_backend=0").fetchone()[0]
+        unsent = store.db.execute("SELECT count(*) FROM mtbf_events WHERE on_backend=0 AND plan_code!=?",
+                                  (mtbf_result.DAILY,)).fetchone()[0]
         refused = store.db.execute("SELECT backend_error,count(*) FROM mtbf_events WHERE on_backend=0 "
                                    "AND backend_error!='' GROUP BY backend_error").fetchall()
         missing = store.db.execute("SELECT count(*) FROM mtbf_events WHERE robot_id=? AND on_robot=0",
@@ -987,7 +1002,7 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
         warnings.append("正在记录其他样品，请核对运行段编号后操作。")
     if current and "sn" in current and not current["sn"]:
         warnings.append("本段未登记实机 SN，仅本地留存。后续运行前请核对样品 SN。")
-    if account != "":
+    if account != "" and not daily:
         warnings += [f"{count} 条运行事件平台未接收：{REJECTED.get(code, code)}" for code, count in refused]
     if len(eligible) < len(sample):
         warnings.append(f"{len(sample)-len(eligible)} 段样品身份不同或未登记，保留明细，未纳入所选 SN 累计")
@@ -998,7 +1013,7 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
     if any(((s.get("key") or {}).get("missing_ratio") or 0) >= 0.5 for s in eligible):
         warnings.append("部分运行段缺失率达到 50%，记录时长不能代表实际运动时长")
     progress = core.progress(scoped, plan_task_hours=task_hours, plan_hours=plan_hours,
-                             default_plan=plan is None and not serial and not selected_sn)
+                             default_plan=not explicit and not daily and plan is None and not serial and not selected_sn)
     if progress["excluded_hours"] or progress["overlap_hours"]:
         warnings.append(f"未累计：重叠 {progress['overlap_hours']:.2f} h，冲突或缺少起点、观测 {progress['excluded_hours']:.2f} h")
     if progress["simulated_hours"]:
@@ -1008,7 +1023,7 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
         robot_status = last_status(store, robot_id).get("robot")
         if robot_status:
             status["robot"] = robot_status
-    if account != "":
+    if account != "" and not daily:
         platform_status = last_status(store, platform_scope(account) if account else "platform").get("platform")
         if platform_status:
             status["platform"] = platform_status
@@ -1020,6 +1035,9 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
     if listing is not None and robot_state.get("journal_error"):
         warnings.append("机器人运行日志暂不可写：" + robot_state["journal_error"])
     visible = list(reversed(shown))[offset:offset + RECENT]
+    for row in visible:
+        if row.get("end_fault") == "inference_paused":
+            row["state_label"] = "推理暂停"
     if test_plan and "windows" in test_plan:
         members = {row["segment_id"] for row in scoped}
         visible = [{**row, "in_test_plan": row["segment_id"] in members} for row in visible]
@@ -1032,13 +1050,14 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
         "robot_id": robot_id, "plan_code": plan_code, "plan": plan, "plans": plans,
         "local_codes": local_codes, "local_sn_labels": local_sn_labels, "test_plan": test_plan,
         "plan_segment_count": len(scoped) if test_plan and "windows" in test_plan else None,
-        "progress": progress,
+        "progress": progress, "summary": mtbf_result.summary(store, scoped, visible, now),
+        "daily": daily, "pause_detection": bool((listing or {}).get("pause_detection")),
         "incident": (listing or {}).get("incident"),
         "current": current, "latest": latest, "segments": visible,
         "offset": offset, "total": len(shown), "selected_sn": selected_sn,
-        "pending_runs": pending_runs(store, plan_code, sample, selected_sn) if account != "" and plan_code and not robot_id else [],
+        "pending_runs": pending_runs(store, plan_code, sample, selected_sn) if account != "" and plan_code and not daily and not robot_id else [],
         "listing_at": (listing or {}).get("_checked"),
-        "pending_by_robot": [{"robot_id": row[0], "count": row[1]} for row in pending],
+        "pending_by_robot": [{"robot_id": row[0], "count": row[1]} for row in pending if not daily],
         "pending_start": json.loads(intent[0]) if intent else None,
         "incident_history": (listing or {}).get("incident_history", []),
         "incident_total": (listing or {}).get("incident_total", 0),

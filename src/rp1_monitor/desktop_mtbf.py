@@ -13,7 +13,6 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -35,14 +34,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import mtbf_result
+from .desktop_mtbf_result import ResultDialog
 from .desktop_mtbf_trend import CheckpointChart
 from .mtbf_events import ACTIONS
 
-NOTICE = ("同一台可分段记录不同动作。结束记录不会停止机器人策略或电机。"
-          "运行记录（未核实）须归档核实并审批后才计入正式 MTBF。")
+NOTICE = ("请先在机器人端停止推理，再结束记录并登记问题。切换动作自动分段，换电、休息或维修请暂停记录。"
+          "问题登记保存在本机。")
 
 
 def _plan_name(code):
+    if code == mtbf_result.DAILY:
+        return "日常测试"
     return "按 SN 记录" if (code or "").startswith("AUTO-SN-") else (code or "待关联")
 
 
@@ -55,7 +58,7 @@ def _label(value="", name="cardHint"):
 
 
 def clock(seconds):
-    seconds = int(max(0, seconds or 0))
+    seconds = int(round(max(0, seconds or 0), 3))
     return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
 
 
@@ -149,6 +152,10 @@ class MtbfPanel(QWidget):
         super().__init__(parent)
         self._request, self._robot, self._online = request, robot, online
         self._available = True
+        self.result_dialog = None
+        self._paused = None
+        self._follow_segment = None
+        self._next_watch = 0
         self._identity = {}
         self._source = None
         self._source_generation = 0
@@ -209,7 +216,23 @@ class MtbfPanel(QWidget):
         self.plan.setAccessibleName("MTBF计划样品")
         # The label may include a long display name in addition to the 64-character ID.
         self.plan.lineEdit().setMaxLength(1024)
-        self.plan.lineEdit().setPlaceholderText("未识别时手动指定计划样品编号")
+        self.plan.lineEdit().setPlaceholderText("选择计划样品或填写已有编号")
+        self.mode = QComboBox()
+        self.mode.setAccessibleName("测试类型")
+        self.mode.addItem("日常测试", "daily")
+        self.mode.addItem("MTBF 测试", "mtbf")
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.plan.hide()
+        self.plan.setMinimumWidth(250)
+        self.plan.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        choices = QHBoxLayout()
+        choices.addWidget(_section("测试类型"))
+        choices.addWidget(self.mode)
+        choices.addWidget(self.plan, 2)
+        self.summary = _label()
+        self.summary.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        choices.addWidget(self.summary, 3)
+        shell.addLayout(choices)
         self.plan.currentIndexChanged.connect(lambda _index: self.refresh())
         self.plan.lineEdit().editingFinished.connect(self._plan_typed)
         self.action = QComboBox()
@@ -224,12 +247,12 @@ class MtbfPanel(QWidget):
         self.sn.setMaxLength(96)
         self.sn.setAccessibleName("MTBF机器人SN")
         self.sn.setPlaceholderText("未绑定时手填")
-        self.plan.lineEdit().textEdited.connect(lambda _: self.sn.clear())
+        self.plan.lineEdit().textEdited.connect(lambda _: self.sn.clear() if not self._identity.get("sn") else None)
         self.operator = QLineEdit()
         self.operator.setAccessibleName("MTBF执行人")
         self.operator.setMaxLength(64)
         self.operator.setPlaceholderText("默认使用研发登录人")
-        for title, widget, weight in (("计划样品", self.plan, 3), ("整机 SN", self.sn, 2),
+        for title, widget, weight in (("整机 SN", self.sn, 2),
                                       ("测试场景", self.scene, 3), ("执行人", self.operator, 2)):
             field = QVBoxLayout()
             field.setSpacing(4)
@@ -243,24 +266,27 @@ class MtbfPanel(QWidget):
         self.start_button.clicked.connect(self.start)
         self.end_button = QPushButton("结束记录")
         self.end_button.clicked.connect(lambda: self.finish("normal"))
-        self.interrupt_button = QPushButton("人工中断")
-        self.interrupt_button.clicked.connect(lambda: self.finish("interrupted", confirm=True))
+        self.end_button.setToolTip("请先在机器人端停止推理，再结束采集。填表时不计时。")
+        self.pause_button = QPushButton("暂停记录")
+        self.pause_button.setToolTip("换电、休息或维修时结束当前段，继续记录会开启新段。")
+        self.pause_button.clicked.connect(lambda: self.finish("normal", pause=True))
+        self.interrupt_button = QPushButton("策略中断")
+        self.interrupt_button.setToolTip("请先在机器人端停止推理，再点击结束本段采集并登记。")
+        self.interrupt_button.clicked.connect(lambda: self.finish("interrupted"))
         self.sync_button = QPushButton("立即同步")
         self.sync_button.clicked.connect(self.sync)
         self.more = QPushButton("更多设置")
         self.more.setCheckable(True)
         self.more.toggled.connect(self.options.setVisible)
         self.more.toggled.connect(lambda opened: self.more.setText("收起设置" if opened else "更多设置"))
-        self.auto = QCheckBox("手动模式每分钟同步")
-        self.auto.setToolTip("本地模式只同步机器人和本机。研发账号按权限同步当前机器人和所选样品。不提交正式归档。")
-        self.auto.setStyleSheet("font-size:13px;color:#29445d")
         self.mark_button = QPushButton("标记摔倒")
         self.mark_button.setToolTip("保留采集端已有缓存，继续采集约 60 秒。不会停止机器人或判定故障。")
         self.mark_button.clicked.connect(self.mark)
-        form.addWidget(self.auto)
         buttons.addWidget(_section("测试动作"))
         self.action.setMinimumWidth(110)
         buttons.addWidget(self.action)
+        self.action.activated.connect(self._switch_action)
+        self.action.setToolTip("记录中切换动作将直接结束前一段，开始记录新动作。24 轴特技使用 UFO，28 轴不适用。")
         buttons.addSpacing(8)
         for widget, bg, fg, border in (
                 (self.interrupt_button, "#fff", "#335172", "#bdcede"),
@@ -272,6 +298,7 @@ class MtbfPanel(QWidget):
                                  "QPushButton:disabled{background:#f1f4f8;color:#94a4b6;border-color:#dae2eb;}"
                                  "QPushButton:pressed{background:#d9e7f6;}")
         buttons.addWidget(self.start_button)
+        buttons.addWidget(self.pause_button)
         buttons.addWidget(self.end_button)
         buttons.addStretch()
         buttons.addWidget(self.interrupt_button)
@@ -392,8 +419,8 @@ class MtbfPanel(QWidget):
         plot_row.addWidget(plot_box, 6)
         plot_row.addWidget(incident, 4)
         layout.addWidget(self.key)
-        self.progress = _table(("动作", "累计 h", "计划 h", "完成率"), "MTBF各动作累计与计划")
-        self.segments = _table(("开始", "动作", "场景", "时长", "状态", "异常数"), "MTBF近期运行段")
+        self.progress = _table(("动作", "累计 h", "计划 h", "完成率", "今日"), "MTBF各动作累计与计划")
+        self.segments = _table(("开始", "动作", "场景", "时长", "状态", "日志数"), "MTBF近期运行段")
         self.segments.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         for column in (1, 4, 5):
             self.segments.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
@@ -408,6 +435,8 @@ class MtbfPanel(QWidget):
         self.segments.itemSelectionChanged.connect(self._selection_changed)
         self.previous_page = QPushButton("上一页")
         self.next_page = QPushButton("下一页")
+        self.report_button = QPushButton("补登记")
+        self.report_button.clicked.connect(lambda: self._report(self._selection()))
         self.details_button = QPushButton("事件详情")
         self.details_button.clicked.connect(self.details)
         self.previous_page.clicked.connect(lambda: self._page(-20))
@@ -426,7 +455,7 @@ class MtbfPanel(QWidget):
             titles.addStretch()
             if table == self.segments:
                 self.segment_heading = heading
-                for widget in (self.previous_page, self.next_page, self.details_button, self.save_run):
+                for widget in (self.previous_page, self.next_page, self.report_button, self.details_button, self.save_run):
                     titles.addWidget(widget)
             else:
                 heading.setWordWrap(False)
@@ -449,8 +478,11 @@ class MtbfPanel(QWidget):
         self._source_generation += 1
         self._source = None
         self._identity = {}
+        self._set_mode("daily")
+        self._paused = self._follow_segment = None
+        self._watching = False
+        self.summary.clear()
         self.more.setChecked(False)
-        self.auto.setChecked(False)
         self.view = self._live = None
         self._fill_plans([])
         self.plan.clearEditText()
@@ -482,18 +514,39 @@ class MtbfPanel(QWidget):
 
     def set_available(self, enabled):
         self._available = bool(enabled)
+        if self.result_dialog:
+            self.result_dialog.save.setEnabled(self._available)
+            self.result_dialog.later.setEnabled(self._available)
+            if enabled and self.result_dialog.message.text() == "正在保存…":
+                self.result_dialog.message.setText("未收到保存回执。请核对主窗口提示后重试，输入已保留。")
         if enabled and self._transfer:
             self._transfer = None
             self.receipt.setText("未确认保存。传输中断时可重新点击同一份文件，自动核验并继续下载。")
         self._update_buttons()
 
     def _automatic(self):
-        # Only an explicit entry in More settings can select an older, manual plan.
-        return bool(self._identity.get("sn") or self._identity.get("conflict") or not self.selected_plan())
+        # Automatic identification verifies the device, never chooses the plan.
+        return bool(self._identity.get("sn") or self._identity.get("conflict")
+                    or not self.selected_plan() and not self.sn.text().strip())
+
+    def _set_mode(self, mode):
+        self.mode.blockSignals(True)
+        self.mode.setCurrentIndex(self.mode.findData(mode))
+        self.mode.blockSignals(False)
+        self.plan.setVisible(mode == "mtbf")
+
+    def _mode_changed(self):
+        self._paused = None
+        self.plan.setVisible(self.mode.currentData() == "mtbf")
+        self.plan.clearEditText()
+        self.summary.clear()
+        self._update_buttons()
+        if self._available:
+            self.sync()
 
     def selected_plan(self):
-        if self._identity.get("sn"):
-            return self._identity.get("plan_code") or ""
+        if self.mode.currentData() == "daily":
+            return ""
         value = self.plan.currentText().strip()
         index = self.plan.currentIndex()
         if index >= 0 and value == self.plan.itemText(index).strip():
@@ -501,16 +554,22 @@ class MtbfPanel(QWidget):
         return value
 
     def _payload(self, **extra):
-        return {"robot": self._robot(), "plan_code": self.selected_plan(), **extra}
+        return {"robot": self._robot(), "plan_code": self.selected_plan(),
+                "recording_mode": self.mode.currentData(), **extra}
 
     def _run_request(self, operation, **values):
         payload = self._payload(**values)
+        if self._follow_segment:
+            payload["follow_segment"] = self._follow_segment
         if payload["robot"] and self._automatic():
             payload.update(automatic=True, sn=self._identity.get("sn") or "")
         generation = self._source_generation
 
         def done(value):
             if generation != self._source_generation or payload["robot"] != self._robot():
+                return
+            if value.get("still_running"):
+                self._next_watch = time.monotonic() + 5
                 return
             if operation == "mtbf_view" and self.view and value.get("mtbf"):
                 # Local paging cannot refresh a live receipt, change the recording identity
@@ -520,10 +579,17 @@ class MtbfPanel(QWidget):
                 value = {"mtbf": {**self.view, **{key: page[key] for key in fields if key in page}}}
                 self.show_view(value, history_only=True)
             else:
+                if operation == "mtbf_start" and (value.get("run") or {}).get("segment_id"):
+                    self._follow_segment = value["run"]["segment_id"]
+                    self._paused = None
+                if operation == "mtbf_end" and values.get("pause") and (value.get("run") or {}).get("state") == "sealed":
+                    self._paused = values["segment_id"]
                 self.show_view(value)
 
         # The window serializes requests. Recover from an ambiguous result with a read only.
-        if operation != "mtbf_view":
+        if values.get("watch"):
+            self._next_watch = time.monotonic() + 10
+        elif operation != "mtbf_view":
             self._next_sync = time.monotonic() + 12
         if not self._request(operation, payload, done):
             self._next_sync = time.monotonic() + 2
@@ -538,7 +604,7 @@ class MtbfPanel(QWidget):
                 or self.view.get("robot_id") != robot["robot_id"] or not self.view.get("connected")
                 or not self._live or time.monotonic() - self._last_receipt > 90
                 or current.get("robot_id") != robot["robot_id"] or current.get("source_kind") != "ros2"
-                or self.selected_plan() != current.get("plan_code")
+                or (mtbf_result.DAILY if self.mode.currentData() == "daily" else self.selected_plan()) != current.get("plan_code")
                 or (current.get("sn") or "") != self.sn.text().strip()
                 or ((self.view.get("plan") or {}).get("serial_number") or current.get("sn")) != current.get("sn")):
             return None
@@ -548,7 +614,7 @@ class MtbfPanel(QWidget):
         """Read the attached device on entry, otherwise browse local history."""
         robot = self._robot()
         self._observe_source(robot)
-        if robot and self._automatic():
+        if robot and (self._automatic() or self._watching):
             return self.sync()
         return self._request("mtbf_view", self._payload(), self.show_view)
 
@@ -633,6 +699,45 @@ class MtbfPanel(QWidget):
         return self._request("mtbf_resend", self._payload(robot_id=robot_id, sn=sn,
                              segments={s["segment_id"]: s["digest"] for s in selected}), self.show_view)
 
+    def _report(self, row):
+        if self.result_dialog or not mtbf_result.can_report(row):
+            return
+        target = {key: row[key] for key in ("robot_id", "plan_code", "sn", "segment_id", "event_digest")}
+
+        def submit(answer):
+            return self._request("mtbf_result", {**target, "answer": answer}, saved)
+
+        def saved(value):
+            if self.result_dialog is dialog and value.get("answer"):
+                dialog.accept()
+                self.status.setText("本段问题登记已保存，可在事件详情查看。")
+                for index, item in enumerate((self.view or {}).get("segments", ())):
+                    if item["segment_id"] == target["segment_id"]:
+                        answer = value["answer"]
+                        if item.get("in_summary") and item.get("has_issue") is None and answer["has_issue"]:
+                            self.view["summary"]["issues"] += 1
+                            self.view["summary"]["repairs"] += int(answer["repair"])
+                            self._show_summary(self.view)
+                        item["has_issue"] = answer["has_issue"]
+                        self.segments.item(index, 4).setText(self._state_text(item))
+                self._update_buttons()
+                self._next_sync = 0
+
+        dialog = self.result_dialog = ResultDialog(row, clock(row["duration_seconds"]), submit, self)
+        dialog.finished.connect(lambda _: setattr(self, "result_dialog", None))
+        dialog.save.setEnabled(self._available)
+        dialog.open()
+
+    @staticmethod
+    def _state_text(row):
+        answer = row.get("has_issue")
+        label = row["state_label"]
+        if answer is not None:
+            return label + (" · 有问题" if answer else " · 无问题")
+        if row.get("state") in {"interrupted", "fault"} and mtbf_result.can_report(row):
+            return label + " · 未登记"
+        return label
+
     def _selection_changed(self):
         self._update_buttons()
         selected = self._selection()
@@ -642,8 +747,8 @@ class MtbfPanel(QWidget):
         selected = self._selection()
         if not self._available or not selected:
             return False
-        return self._request("mtbf_details", self._payload(plan_code=selected["plan_code"],
-                              segment_id=selected["segment_id"]), self._show_details)
+        return self._request("mtbf_details", {"robot": self._robot(), "plan_code": selected["plan_code"],
+                              "segment_id": selected["segment_id"]}, self._show_details)
 
     def _show_details(self, result):
         data = result["details"]
@@ -655,7 +760,16 @@ class MtbfPanel(QWidget):
                  key_text(s.get("key")), *s.get("issues", []),
                  f"故障日志与标记 {s['fault_count']} 条，含疑似摔倒标记 {s['marker_count']} 条。未经核实，不计作正式故障。",
                  "采集端同源高等级日志可能限频。标记与事件回执不表示原始证据已上传。",
-                 "平台故障关联与原始取证核验待交接，本页尚无该类型的正式归档接口。"]
+                 "故障现象和维修登记保存在本机，按本段结束事件关联。"]
+        if s.get("end_fault"):
+            lines.append("结束原因 · " + ("推理暂停" if s["end_fault"] == "inference_paused" else s["end_fault"]))
+        answer = data.get("answer")
+        if answer:
+            lines.append(f"本机登记于 {answer['saved_at']} · " + ("存在问题" if answer["has_issue"] else "不存在问题"))
+            if answer["has_issue"]:
+                lines.extend(["问题原因 · " + answer["cause"], "故障现象 · " + answer["phenomenon"],
+                              "故障日志 · " + (answer["log"] or "未提供"),
+                              "需要维修 · " + ("是" if answer["repair"] else "否")])
         for event in data["faults"]:
             lines.append(f"\n{event['at']} · +{clock(event['seconds'])} · {event['source']} · "
                          f"{event['delivery']}\n{event['message']}\n事件 {event['event_id']}")
@@ -827,7 +941,7 @@ class MtbfPanel(QWidget):
         self._observe_source(self._robot())
         return self._run_request("mtbf_sync")
 
-    def start(self):
+    def start(self, *, switch_from=None):
         if self._robot() is None:
             self.status.setText("请先在设备连接中接入真实机器人，再开始运行段。")
             return False
@@ -835,33 +949,35 @@ class MtbfPanel(QWidget):
         if self._identity.get("conflict"):
             self.status.setText(self._identity.get("reason") or "实机身份冲突，核对后再开始。")
             return False
-        if not self.selected_plan():
-            reason = self._identity.get("reason") or "正在核对实机 SN"
-            self.status.setText(reason + " · 旧设备未登记时可在更多设置填写计划样品编号。")
+        if self.mode.currentData() == "mtbf" and not self.selected_plan():
+            self.status.setText("请手动选择 MTBF 计划样品或填写已有计划样品编号。")
+            return False
+        if self._automatic() and not self._identity.get("sn"):
+            self.status.setText(self._identity.get("reason") or "请先同步核对实机 SN，旧设备可在更多设置填写 SN。")
             return False
         if len(self.selected_plan()) > 64:
             self.status.setText("计划编号最多 64 个字符，请从列表选择或核对手输编号。")
             return False
         return self._run_request("mtbf_start", sn=self.sn.text().strip(), action=self.action.currentData(),
-                                 scene=self.scene.text().strip(), operator=self.operator.text().strip())
+                                 scene=self.scene.text().strip(), operator=self.operator.text().strip(),
+                                 switch_from=switch_from)
 
-    def finish(self, reason, *, confirm=False):
+    def _switch_action(self, _index):
+        row = self._current()
+        if row and row["action"] != self.action.currentData():
+            if not self.start(switch_from=row["segment_id"]):
+                self.action.setCurrentIndex(self.action.findData(row["action"]))
+
+    def finish(self, reason, *, pause=False):
         current = self._current()
         if current is None:
             self.status.setText("已连接的机器人没有正在记录的运行段；请先同步核对。")
             return False
-        context = self._robot()
-        if confirm:
-            title = "人工中断" if reason == "interrupted" else "正常结束"
-            message = (f"机器人 {current['robot_id']} · SN {current.get('sn') or '未登记'}\n"
-                       f"计划 {_plan_name(current['plan_code'])} · {ACTIONS.get(current['action'], '')}\n"
-                       f"运行段 {current['segment_id']}\n仅结束记录，机器人策略和电机不受影响。")
-            if not self._confirm(title, message):
-                return False
-        if not self._available or context != self._robot() or current is not self._current():
+        if not self._available or current is not self._current():
             self.status.setText("运行段状态已变化，请重新同步核对。")
             return False
-        return self._run_request("mtbf_end", segment_id=current["segment_id"], reason=reason, sn=current.get("sn", ""))
+        return self._run_request("mtbf_end", segment_id=current["segment_id"], reason=reason,
+                                 sn=current.get("sn", ""), pause=pause)
 
     def _fill_plans(self, plans, local_codes=(), *, preselect=True, local_sn_labels=None):
         typed = self.selected_plan()
@@ -871,9 +987,11 @@ class MtbfPanel(QWidget):
             for item in plans:
                 code = item["plan_code"]
                 name = str(item.get("display_name") or code)[:200]
+                if (item.get("test_plan") or {}).get("name"):
+                    name = item["test_plan"]["name"] + " · " + name
                 self.plan.addItem(name if name == code else f"{name}（{code}）", code)
             if typed.startswith("AUTO-SN-") and typed not in local_codes:
-                self.plan.addItem(self._identity.get("plan_label") or _plan_name(typed), typed)
+                self.plan.addItem("历史记录 · 按 SN 记录", typed)
             for code in local_codes:
                 sn = (local_sn_labels or {}).get(code)
                 self.plan.addItem(f"SN  {sn}" if sn else _plan_name(code), code)
@@ -889,6 +1007,18 @@ class MtbfPanel(QWidget):
         finally:
             self.plan.blockSignals(False)
 
+    def _show_summary(self, view):
+        progress = view["progress"]
+        summary = view.get("summary") or {}
+        total_today = clock(sum((summary.get("today") or {}).values()))
+        daily = self.mode.currentData() == "daily"
+        line = f"今日 {total_today}  ·  累计 {clock(progress['hours_total'] * 3600)}"
+        if not daily:
+            line += f"  ·  问题 {summary.get('issues', 0)} 段  ·  需维修 {summary.get('repairs', 0)} 段"
+        if progress.get("source_kind") == "simulated":
+            line = "模拟数据 simulated · " + line
+        self.summary.setText(line if view.get("plan_code") else "")
+
     def show_view(self, value, *, history_only=False):
         view = (value or {}).get("mtbf")
         if not view:
@@ -898,7 +1028,7 @@ class MtbfPanel(QWidget):
         if identity is not None:
             if not robot or identity.get("robot_id") != robot["robot_id"]:
                 return
-            if not identity.get("sn"):
+            if not identity.get("sn") or (self._identity.get("sn") and self._identity["sn"] != identity["sn"]):
                 self.plan.clearEditText()
                 self.sn.clear()
             self._identity = identity
@@ -909,7 +1039,8 @@ class MtbfPanel(QWidget):
         selected = self._selection().get("segment_id")
         previous = self.view or {}
         if (previous.get("plan_code"), previous.get("robot_id")) != (view.get("plan_code"), view.get("robot_id")):
-            self.sn.clear()
+            if not view.get("current"):
+                self.sn.clear()
             self.receipt.hide()
         self.view = view
         if view.get("connected") and not history_only:
@@ -919,9 +1050,10 @@ class MtbfPanel(QWidget):
         self.pending.clear()
         for item in view.get("pending_by_robot", []):
             self.pending.addItem(f"{item['robot_id']} · {item['count']} 条", item["robot_id"])
-        if not self._identity and view.get("current") and not view.get("plan_code") and view["current"].get("plan_code"):
+        if view.get("current") and view["current"].get("plan_code") and view.get("connected"):
+            self._set_mode("daily" if view["current"]["plan_code"] == mtbf_result.DAILY else "mtbf")
             self.plan.blockSignals(True)
-            self.plan.setEditText(view["current"]["plan_code"])
+            self.plan.setEditText(view["current"]["plan_code"] if self.mode.currentData() == "mtbf" else "")
             self.plan.blockSignals(False)
         self._fill_plans(view.get("plans") or [], view.get("local_codes", ()), preselect=False,
                          local_sn_labels=view.get("local_sn_labels"))
@@ -931,18 +1063,23 @@ class MtbfPanel(QWidget):
         self.sn.setReadOnly(bool(serial))
         self.sn.setToolTip("请核对实机铭牌。缺少 SN 的离线段仅能本地留存，不能自动归入已绑定样品。")
         progress = view["progress"]
+        summary = view.get("summary") or {}
+        today = summary.get("today") or {}
+        total_today = clock(sum(today.values()))
+        daily = self.mode.currentData() == "daily"
+        self._show_summary(view)
         rows = [(item["label"], f"{item['hours']:.2f}",
                  "—" if item["plan_hours"] is None else f"{item['plan_hours']:g}",
-                 "—" if item["completion"] is None else f"{item['completion'] * 100:.1f}%")
+                 "—" if item["completion"] is None else f"{item['completion'] * 100:.1f}%", clock(today.get(item["action"], 0)))
                 for item in progress["actions"]]
         rows.append(("合计", f"{progress['hours_total']:.2f}", "—" if not progress['plan_hours'] else f"{progress['plan_hours']:g}",
-                     "—" if progress["completion"] is None else f"{progress['completion'] * 100:.1f}%"))
+                     "—" if progress["completion"] is None else f"{progress['completion'] * 100:.1f}%", total_today))
         _fill(self.progress, rows if view.get("plan_code") else [])
         self.segments.clearSelection()
         _fill(self.segments, [(
             _local_time(item["started_at"]) + (" · 历史" if item.get("in_test_plan") is False else ""),
             ACTIONS.get(item["action"], item["action"]), item["scene"],
-            clock(item["duration_seconds"]), item["state_label"], item["fault_count"] or "")
+            clock(item["duration_seconds"]), self._state_text(item), item["fault_count"] or "")
             for item in view["segments"]])
         for i, row in enumerate(view["segments"]):
             if selected and row["segment_id"] == selected:
@@ -976,8 +1113,15 @@ class MtbfPanel(QWidget):
         if current and current.get("state") == "running" and current.get("action") in ACTIONS:
             self.action.setCurrentIndex(self.action.findData(current["action"]))
         self._highlight_action()
-        self._watching = bool(current and current.get("state") == "running" and self._automatic())
-        if not self._identity and current and current.get("sn") and current["plan_code"] == self.selected_plan() and not serial:
+        self._watching = bool(current and current.get("state") == "running")
+        if self._watching:
+            if self._follow_segment != current["segment_id"]:
+                self.scene.setText(current.get("scene") or "")
+            self._paused = None
+            self._follow_segment = current["segment_id"]
+            if not history_only:
+                self._next_watch = time.monotonic() + 5
+        if not self._identity and current and current.get("sn") and not serial and view.get("connected"):
             self.sn.setText(current["sn"])
         self._live = ((current["segment_id"], current["duration_seconds"], self._last_receipt)
                       if current and current["state"] == "running" and view.get("connected") else None)
@@ -1004,9 +1148,26 @@ class MtbfPanel(QWidget):
             parts.append("当前账号只读，运行事件未上传平台")
         if view.get("online") and not parts[0].startswith(("平台同步", "机器人同步")):
             parts.insert(0, "研发平台已登录")
+        if daily:
+            parts = [part for part in parts if part.startswith("机器人同步") or "请求" in part]
+            parts.append("日常记录仅本机与机器人保存")
+        if self._watching:
+            parts.append("推理暂停自动结束记录" if view.get("pause_detection") else "先停止推理，再结束记录")
         self.status.setText(" · ".join(parts))
         self.warnings.setText("\n".join(view.get("warnings") or ()))
         self.warnings.setVisible(bool(view.get("warnings")))
+        if not history_only and not current and self._follow_segment:
+            ended = value.get("followed") or next((s for s in view["segments"]
+                                                   if s["segment_id"] == self._follow_segment), None)
+            if ended and ended.get("ended_at") and ended["segment_id"] == self._follow_segment:
+                self._follow_segment = None
+                if (ended["segment_id"] != self._paused and not self._identity.get("conflict")
+                        and ended["state"] in {"interrupted", "normal"}
+                        and ended["robot_id"] == view.get("robot_id")
+                        and (not self._identity.get("sn") or self._identity["sn"] == ended["sn"])):
+                    self._report(ended)
+            elif view.get("connected"):
+                self._next_sync = time.monotonic() + 5
         self.tick()
 
     def _highlight_action(self):
@@ -1073,7 +1234,15 @@ class MtbfPanel(QWidget):
         # Drop a former discovery immediately. Manual history remains browsable offline.
         different_robot = robot and self.view and self.view.get("robot_id") != robot["robot_id"]
         reconnect = robot and self.view and self.view.get("identity") and not self._identity
+        if changed or different_robot:
+            self._follow_segment = None
+            if self.result_dialog:
+                self.result_dialog.reject()
         if self._identity or changed or different_robot or reconnect:
+            self._paused = None
+            self.summary.clear()
+            if changed or (self.view or {}).get("robot_id"):
+                self._set_mode("daily")
             if changed or different_robot or reconnect:
                 self._watching = False
                 self.view = None
@@ -1111,7 +1280,7 @@ class MtbfPanel(QWidget):
             text = "未连接真实机器人：已开始的运行段继续在机器人上记录，重连后自动核对。"
             if current and current.get("state") in {"running", "lost"}:
                 text += "当前时长为最后一次同步值。"
-        elif self._identity and self._automatic():
+        elif self._identity and (self._automatic() or current and not self._current()):
             serial = self._identity.get("sn")
             label = self._identity.get("plan_label") or _plan_name(self.selected_plan())
             if self._identity.get("conflict") or not serial:
@@ -1121,7 +1290,7 @@ class MtbfPanel(QWidget):
             else:
                 code = self._identity.get("matched_code")
                 if code and label.startswith(code):
-                    label = "已关联计划" + label[len(code):]
+                    label = "所选计划" + label[len(code):]
                 text = f"SN  {serial}   ·   {label}"
         elif self._automatic():
             text = f"已连接 {robot['robot_id']} · 正在自动核对 SN"
@@ -1146,14 +1315,16 @@ class MtbfPanel(QWidget):
             self.current.setText(f"SN  {current.get('sn') or '未登记'}     /     {label}{scene} · "
                                  f"已运行 {clock(seconds)} · {state}")
         else:
-            self.current.setText("当前没有运行段")
+            self.current.setText("记录已暂停 · 暂停期间不计时" if self._paused else "当前没有运行段")
         self._update_buttons()
         editing = self.options.isVisible() and any(widget.hasFocus() for widget in
                    (self.plan, self.plan.lineEdit(), self.scene, self.operator, self.sn))
-        if (robot and self._available and not self._confirming and not editing and time.monotonic() >= self._next_sync
-                and ((self._automatic() and (self.isVisible() or self._watching))
-                     or (self.auto.isChecked() and self._current()))):
-            self.sync()
+        if robot and self._available and not self._confirming and not self.result_dialog and not editing:
+            if time.monotonic() >= self._next_sync and (self._watching or self._automatic() and self.isVisible()):
+                self.sync()
+            elif (self._watching and self._follow_segment and view.get("pause_detection")
+                  and time.monotonic() >= self._next_watch):
+                self._run_request("mtbf_sync", watch=True)
 
     def _update_buttons(self):
         connected = self._robot() is not None
@@ -1162,7 +1333,13 @@ class MtbfPanel(QWidget):
         robot_id = (self._robot() or {}).get("robot_id")
         active = (view.get("current") or {}).get("state") == "running" and view.get("robot_id") == robot_id
         conflict = bool(self._identity.get("conflict"))
-        missing = self._identity and not self.selected_plan()
+        daily = self.mode.currentData() == "daily"
+        missing = not daily and (not self.selected_plan() or self.selected_plan().startswith("AUTO-SN-"))
+        self.start_button.setText("继续记录" if self._paused else "开始记录")
+        self.mode.setEnabled(self._available and not active)
+        self.pause_button.setEnabled(self._available and running)
+        self.report_button.setVisible(not daily)
+        self.report_button.setEnabled(self._available and mtbf_result.can_report(self._selection()))
         self.start_button.setEnabled(self._available and connected and not active and not conflict and not missing)
         self.details_button.setEnabled(self._available and bool(self._selection()))
         self.previous_page.setEnabled(self._available and view.get("offset", 0) > 0)
@@ -1178,8 +1355,6 @@ class MtbfPanel(QWidget):
         self.clear_intent.setVisible(bool(connected and view.get("pending_start") and view.get("robot_id") == robot_id))
         self.clear_intent.setEnabled(self._available)
         self.mark_receipt.setVisible(bool(self._marker_robot and self._marker_robot == robot_id))
-        self.auto.setVisible(not self._automatic())
-        self.auto.setEnabled(self._available)
         self.end_button.setEnabled(self._available and running)
         self.interrupt_button.setEnabled(self._available and running)
         self.sync_button.setEnabled(self._available)
@@ -1195,8 +1370,9 @@ class MtbfPanel(QWidget):
         self.history_next.setEnabled(self._available and connected and self._history_offset+50 < self._history_total)
         self.mark_button.setEnabled(connected and not self.marker_pending)
         self.mark_button.setText("标记中…" if self.marker_pending else "标记摔倒")
-        editable = self._available and not running and not conflict
-        self.plan.setEnabled(editable and not self._identity.get("sn"))
-        self.sn.setEnabled(editable and not self._identity.get("sn"))
-        for widget in (self.action, self.scene, self.operator):
+        editable = self._available and not active and not conflict
+        self.plan.setEnabled(editable and not daily)
+        self.sn.setEnabled(self._available and not conflict and not self._identity.get("sn") and not running)
+        self.action.setEnabled(editable or self._available and running)
+        for widget in (self.scene, self.operator):
             widget.setEnabled(editable)

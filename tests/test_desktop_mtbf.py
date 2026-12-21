@@ -36,15 +36,17 @@ def test_panel_runs_a_segment_offline_and_follows_the_connection(app, tmp_path, 
     panel = MtbfPanel(request, lambda: connected["robot"], lambda: service.client is not None)
     try:
         panel.refresh()
-        assert sent[-1] == ("mtbf_view", {"robot": None, "plan_code": ""})
+        assert sent[-1] == ("mtbf_view", {"robot": None, "plan_code": "", "recording_mode": "daily"})
         assert not panel.start_button.isEnabled() and panel.sync_button.isEnabled()
-        assert "未连接真实机器人" in panel.connection.text() and "未登录研发平台" in panel.status.text()
+        assert "未连接真实机器人" in panel.connection.text() and "日常记录" in panel.status.text()
+        assert not panel.selected_plan()
+        panel.mode.setCurrentIndex(panel.mode.findData("mtbf"))
         assert panel.progress.rowCount() == 0
         assert panel.start() is False and "接入真实机器人" in panel.status.text()
 
         connected["robot"] = dict(CONTEXT)
         panel.tick()
-        assert panel.start_button.isEnabled() and not panel.end_button.isEnabled()
+        assert not panel.start_button.isEnabled() and not panel.end_button.isEnabled()
         assert panel.start() is False and "计划样品编号" in panel.status.text()
         panel.plan.setEditText(PLAN)
         panel.action.setCurrentIndex(panel.action.findData("DANCE"))
@@ -53,14 +55,14 @@ def test_panel_runs_a_segment_offline_and_follows_the_connection(app, tmp_path, 
         assert sent[-1][0] == "mtbf_start" and sent[-1][1]["action"] == "DANCE" and sent[-1][1]["plan_code"] == PLAN
         assert "跳舞 · 展厅" in panel.current.text() and "运行中" in panel.current.text()
         assert panel.end_button.isEnabled() and panel.interrupt_button.isEnabled()
-        assert not panel.start_button.isEnabled() and not panel.action.isEnabled() and not panel.scene.isEnabled()
+        assert not panel.start_button.isEnabled() and panel.action.isEnabled() and not panel.scene.isEnabled()
         assert panel.progress.rowCount() == 6 and panel.progress.item(5, 0).text() == "合计"
 
         observer.checkpoint(3600.0)
         panel.sync()
         assert "已运行 01:00:0" in panel.current.text()
         assert panel.progress.item(3, 0).text() == "跳舞" and panel.progress.item(3, 1).text() == "1.00"
-        assert panel.progress.item(3, 2).text() == "33"
+        assert panel.progress.item(3, 2).text() == "—"
         assert "电机最高温 50.0℃" in panel.key.text() and "样本 3600" in panel.key.text()
 
         # Disconnected: the robot keeps recording; the desktop cannot end what it cannot reach.
@@ -74,7 +76,8 @@ def test_panel_runs_a_segment_offline_and_follows_the_connection(app, tmp_path, 
         panel.tick()
         assert panel.finish("interrupted") is True
         assert sent[-1][1]["reason"] == "interrupted"
-        assert panel.current.text() == "当前没有运行段" and panel.segments.item(0, 4).text() == "人工中断"
+        assert panel.current.text() == "当前没有运行段" and panel.segments.item(0, 4).text() == "人工中断 · 未登记"
+        panel.result_dialog.reject()
         assert panel.start_button.isEnabled() and panel.warnings.isHidden()
 
         # A segment whose events stopped 2 hours ago without an end is shown as lost.
@@ -108,7 +111,7 @@ def test_window_opens_mtbf_without_login_and_in_the_research_workspace_after(app
     wait_for(app, lambda: window.platform_worker is None)
     assert window.platform_stack.currentWidget() is window.mtbf_page
     assert window.mtbf_page.isAncestorOf(window.mtbf_panel) and window.mtbf_nav.isChecked()
-    assert service.calls[-1] == ("mtbf_view", {"robot": None, "plan_code": "", "local_only": True})
+    assert service.calls[-1] == ("mtbf_view", {"robot": None, "plan_code": "", "recording_mode": "daily", "local_only": True})
     assert not window.mtbf_panel.start_button.isEnabled() and window.mtbf_panel.sync_button.isEnabled()
 
     service.login_session["system"] = "RD"
@@ -123,12 +126,11 @@ def test_window_opens_mtbf_without_login_and_in_the_research_workspace_after(app
     assert service.calls[-1][1]["local_only"] is False
     assert service.calls[-1][1]["session_generation"] == service.current_session["generation"]
     panel = window.mtbf_panel
-    panel.auto.setChecked(True)
     panel.plan.setEditText("PRIVATE")
     panel.operator.setText("PREVIOUS")
     panel.scene.setText("PRIVATE SCENE")
     panel.sn.setText("PRIVATE SN")
     window._set_session({"authenticated": False, "user": None})
-    assert not panel.auto.isChecked() and not panel.selected_plan()
+    assert panel.mode.currentData() == "daily" and not panel.selected_plan()
     assert not panel.operator.text() and not panel.scene.text() and not panel.sn.text()
     assert not window._mtbf_online() and panel.view is None and window.mtbf_nav.isVisible()

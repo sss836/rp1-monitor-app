@@ -1449,13 +1449,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.mtbf_login_button.setVisible(bool(site) and not self._mtbf_online())
         self.mtbf_login_button.setEnabled(idle)
         if self._mtbf_online():
-            hint = "研发账号已登录，联网后自动同步运行记录。" if self._mtbf_can_upload() else "研发只读账号，运行记录保留在本机。"
+            hint = "研发账号已登录，按权限同步所选 MTBF 样品的运行事件。" if self._mtbf_can_upload() else "研发只读账号，运行记录保留在本机。"
         elif not site:
             hint = "本地模式 · 连接实机后自动识别 SN，仅同步机器人与本机。"
         elif self.session.get("system") == "MFG" and self.session.get("authenticated"):
             hint = "本地记录已保留。请先退出量产账号，再登录研发账号同步。"
         else:
-            hint = "接入实机自动识别 SN 和计划样品。离线可记录，登录研发账号后联网自动补传。"
+            hint = "实机 SN 用于核对身份。日常测试无需计划，MTBF 测试请手动选计划样品。"
         self.mtbf_hint.setText(hint)
         self.workspace_tabs.setTabVisible(self.mtbf_tab_index, self.domain == "RESEARCH")
         self.mtbf_nav.setVisible(True)
@@ -1607,6 +1607,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
         message = getattr(error, "message", None)
         if not isinstance(message, str) or not message:
             message = "平台操作未确认成功，请核对配置或刷新台账后重试。"
+        if self._request_action == "mtbf_result" and self.mtbf_panel.result_dialog:
+            self.mtbf_panel.result_dialog.message.setText(message)
+        if self._request_action in {"mtbf_start", "mtbf_end"}:
+            self.mtbf_panel._next_sync = 0
         if self._request_action == "logout" and session and not session.get("authenticated"):
             self.username_edit.clear()
             self.password_edit.clear()

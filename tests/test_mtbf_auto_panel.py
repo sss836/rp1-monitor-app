@@ -10,7 +10,7 @@ pytest.importorskip("pyqtgraph")
 from test_desktop_platform import app  # noqa: F401
 from test_mtbf_sync import CONTEXT, PLAN, ROBOT, SEGMENT, identity, run_events
 
-from rp1_monitor import mtbf_auto, mtbf_events
+from rp1_monitor import mtbf_auto, mtbf_events, mtbf_result
 from rp1_monitor.desktop_mtbf import MtbfPanel
 
 
@@ -37,8 +37,9 @@ def ui(app):  # noqa: F811
 
 
 def response(sn="SN-1", *, plans=(), running=False, conflict=False, reason="", pending=0):
-    match = mtbf_auto.resolve({"robot_id": ROBOT, "sn": sn, "conflict": conflict, "reason": reason}, plans)
-    code = match["plan_code"]
+    code = mtbf_result.DAILY
+    match = {"robot_id": ROBOT, "sn": sn, "conflict": conflict, "reason": reason,
+             "plan_code": code, "matched_code": code, "plan_label": "日常测试"}
     current = None
     if running:
         current = {**identity(SEGMENT, plan_code=code), "state": "running", "state_label": "运行中",
@@ -56,21 +57,22 @@ def test_auto_discovery_and_one_click_recording(ui):
     operation, payload, complete = ui.calls[-1]
     assert operation == "mtbf_sync" and payload["automatic"] and not payload["plan_code"]
     complete(response())
-    assert "SN-1" in panel.connection.text() and "等待计划关联" in panel.connection.text()
+    assert "SN-1" in panel.connection.text() and "日常测试" in panel.connection.text()
     panel.action.setCurrentIndex(panel.action.findData("DANCE"))
     panel.start_button.click()
     operation, payload, complete = ui.calls[-1]
     assert operation == "mtbf_start" and payload["automatic"] and payload["action"] == "DANCE"
-    assert payload["sn"] == "SN-1" and payload["plan_code"] == mtbf_auto.sn_code("SN-1")
-    complete(response(running=True, pending=1))
+    assert payload["sn"] == "SN-1" and payload["recording_mode"] == "daily" and not payload["plan_code"]
+    value = response(running=True)
+    complete(value)
     assert not panel.start_button.isEnabled() and panel.end_button.isEnabled()
     assert "AUTO-SN-" not in panel.current.text() + panel.plan.currentText() + panel.connection.text()
-    assert "待自动上传 1" in panel.status.text()
+    assert "日常记录" in panel.status.text()
     panel.hide()
     panel._next_sync = 0
     panel.tick()
     assert ui.calls[-1][0] == "mtbf_sync" and ui.calls[-1][1]["automatic"]
-    ui.calls[-1][2](response(running=True))
+    ui.calls[-1][2](value)
     panel.show()
     panel.end_button.click()
     operation, payload, complete = ui.calls[-1]
@@ -85,8 +87,13 @@ def test_reconnection_drops_identity_and_late_callbacks(ui):
     old_callback = ui.calls[-1][2]
     plans = [{"plan_code": PLAN, "serial_number": "SN-1", "editable": True}]
     old_callback(response(plans=plans))
-    assert PLAN not in panel.connection.text() and "已关联计划" in panel.connection.text()
-    assert PLAN in panel.plan.currentText() and not panel.plan.isEnabled()
+    assert PLAN not in panel.connection.text() and "日常测试" in panel.connection.text()
+    assert not panel.selected_plan() and not panel.plan.isVisible()
+    panel.mode.setCurrentIndex(1)
+    assert not panel.selected_plan() and panel.plan.isEnabled()
+    assert not panel.start_button.isEnabled()
+    panel.plan.setCurrentIndex(0)
+    assert panel.selected_plan() == PLAN
     ui.robot = None
     panel.tick()
     assert not panel.sn.text() and not panel.selected_plan()
@@ -108,6 +115,9 @@ def test_missing_identity_does_not_reuse_a_previous_sample(ui):
     panel = ui.panel
     plans = [{"plan_code": PLAN, "serial_number": "SN-1", "editable": True}]
     ui.calls[-1][2](response(plans=plans))
+    assert not panel.selected_plan()
+    panel.mode.setCurrentIndex(1)
+    panel.plan.setCurrentIndex(0)
     assert panel.selected_plan() == PLAN
     panel.sync()
     ui.calls[-1][2](response("", plans=plans, reason="没有实机登记"))
@@ -115,10 +125,11 @@ def test_missing_identity_does_not_reuse_a_previous_sample(ui):
     assert not panel.selected_plan() and not panel.sn.text() and not panel.start()
     panel.more.click()
     assert panel.plan.isVisible() and panel.plan.isEnabled()
+    before = len(ui.calls)
     panel.plan.setEditText("OLD-01")
     panel._next_sync = 0
     panel.tick()
-    assert len(ui.calls) == 2 and panel.selected_plan() == "OLD-01"
+    assert len(ui.calls) == before and panel.selected_plan() == "OLD-01"
 
 
 def test_combined_history_reads_details_by_original_key(ui):

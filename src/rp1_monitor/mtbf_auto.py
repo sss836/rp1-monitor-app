@@ -80,6 +80,8 @@ def pending(store, site, account, plans):
             ORDER BY a.segment_id""", (site, owner)).fetchall()
         for segment, sn, code in candidates:
             found = matches(plans, sn)
+            if code != sn_code(sn):
+                found = [item for item in found if item["plan_code"] == code]
             if (len(found) != 1 or found[0].get("editable") is not True
                     or code not in (sn_code(sn), found[0]["plan_code"])):
                 continue

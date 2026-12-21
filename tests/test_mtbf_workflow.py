@@ -28,7 +28,12 @@ def test_two_different_actions_same_robot_no_typing(app, tmp_path, device, stati
         monkeypatch.setattr(panel, "_robot", window._mtbf_robot)
         window.open_mtbf()
         idle()
-        assert panel.sn.text() == SN
+        assert panel.sn.text() == SN and not panel.selected_plan()
+        panel.mode.setCurrentIndex(panel.mode.findData("mtbf"))
+        idle()
+        assert not panel.selected_plan() and not panel.start_button.isEnabled()
+        panel.plan.setCurrentIndex(0)
+        idle()
         assert not panel.options.isVisible() and "480" in panel.progress_heading.text()
         for i, action in enumerate(("WALK_UNLOADED", "DYNAMIC_FAST"), 1):
             panel.action.setCurrentIndex(panel.action.findData(action))
@@ -39,6 +44,11 @@ def test_two_different_actions_same_robot_no_typing(app, tmp_path, device, stati
             panel.end_button.click()
             idle()
             assert not device.active and len(server.rows) == 3 * i
+            assert panel.result_dialog and not panel.result_dialog.fields.isVisible()
+            panel.result_dialog.issue.button(0).click()
+            panel.result_dialog.save.click()
+            idle()
+            assert panel.result_dialog is None
             assert panel.segments.rowCount() == i
         assert len({row["segment_id"] for _, row in server.rows}) == 2
     finally:

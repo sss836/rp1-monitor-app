@@ -199,6 +199,7 @@ def test_offscreen_identity_guard_and_marker_lane(monkeypatch, tmp_path):
     wait_for(app, lambda: window.platform_worker is None)
     assert service.calls[-1][0] == "mtbf_view"
     panel._robot = lambda: CONTEXT
+    panel._set_mode("mtbf")
     panel._fill_plans([{"display_name":"x"*65,"plan_code":PLAN}])
     assert panel.selected_plan() == PLAN
     run = {**identity(SEGMENT, plan_code="OTHER"), "state":"running", "duration_seconds":1}
