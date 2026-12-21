@@ -1,9 +1,13 @@
 """Ledger tab and reminder dialog with a synchronous fake request; no platform or robot access."""
 
+import gc
 import os
+
+import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import QEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialogButtonBox  # noqa: E402
 
 from rp1_monitor.desktop_ledger import LedgerPanel, LedgerReminderDialog  # noqa: E402
@@ -11,6 +15,19 @@ from rp1_monitor.desktop_ledger import LedgerPanel, LedgerReminderDialog  # noqa
 
 def app():
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(autouse=True)
+def release_ledger_widgets():
+    # Destroy these top-level Qt objects while their Python callbacks are
+    # still valid. Leaving cycles to interpreter shutdown can crash PySide.
+    application = app()
+    yield
+    for widget in application.topLevelWidgets():
+        if isinstance(widget, (LedgerPanel, LedgerReminderDialog)):
+            widget.deleteLater()
+    application.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    gc.collect()
 
 
 def ledger(pending=(), blockers=(), unsent=0, state="OPEN"):

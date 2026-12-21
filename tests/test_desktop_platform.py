@@ -290,6 +290,71 @@ def test_scan_starts_local_record_and_checks_connected_sample(ui, monkeypatch):
     assert service.calls == calls
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, interrupt):
+    import queue
+    from uuid import uuid4
+    from PySide6.QtWidgets import QMessageBox
+    from rp1_monitor import calibration_mapping as mapping, postzero_reader as reader
+
+    window, _ = ui
+    factory, panel = window.factory_panel, window.joint_inspection_panel
+    window.open_local_workbench(9)
+    factory.sn_edit.setEditText("QA-ZERO")
+    factory.open_sn()
+    factory.workbench.select_case("SYS-006")
+    buttons = factory.workbench.zero_buttons
+    assert not any(b.isEnabled() for b in buttons.values())
+    dof = factory.model.currentData()
+    context = dict(can_preflight=True, robot_id="QA-robot", source_kind="ros2", stream_id=str(uuid4()),
+                   configured_dof=dof, connected=True)
+    monkeypatch.setattr(panel, "calibration_context", lambda: context)
+    monkeypatch.setattr(panel, "connection_context", lambda: context)
+    factory.tool_buttons["software_zero"].click()
+    dialog = panel.motor_control_dialog
+    assert dialog and dialog.zero_only and dialog.sample == ("QA-ZERO", dof)
+    assert dialog.worker is None and not dialog.start_button.isVisible()
+    monkeypatch.setattr(dialog, "launch_context", lambda: context)
+    worker = SimpleNamespace(commands=queue.Queue(), isRunning=lambda: True, cancel_event=threading.Event())
+    worker.stop = worker.cancel_event.set
+    dialog.worker = worker
+    dialog.session_id = str(uuid4())
+    def event(kind, **fields):
+        dialog.on_event(dict(type=kind, session_id=dialog.session_id, **fields))
+    try:
+        binding = mapping.version_bound_mapping(dof, configuration_sha256=reader.HIP_ZERO[dof])
+        event("metadata", motors=binding["motors"], dof=dof, position_basis="motor_output_sdk_rad",
+              calibration_check_ready=True, configuration_sha256=reader.HIP_ZERO[dof],
+              reset_sha256="a"*64, reset_path="configs/default.yaml")
+        event("state", state="enabled")
+        event("feedback", enabled=True, positions_rad=mapping.logical_to_motor([0.]*dof, binding),
+              torques_nm=[0.]*dof, feedback_time=1.)
+        dialog.site_ready.setChecked(True)
+        monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+        dialog.zero_button.click()
+        assert worker.commands.get_nowait()["command"] == "software_zero"
+        event("state", state="zeroing")
+        event("software_zero", phase="hold", progress=1., remaining_s=1., angles_deg=[.1]*dof)
+        assert not buttons["pass"].isEnabled()
+        if interrupt:
+            event("error", message="目视保持时 left_knee_joint 实测 +5.00°，超出模型范围 -162.15° 至 +3.44°，已中止全身归零")
+            assert "左膝" in dialog.error_banner.text()
+        event("state", state="stopping")
+        event("state", state="disabled", zero_angles_deg=[.1]*dof, disable_sent=True, hardware_stop_verified=False)
+    finally:
+        dialog.worker = None
+        dialog.close()
+        app.processEvents()
+    assert factory.result_rows[2]["latest"]["status"] == "incomplete"
+    assert buttons["pass"].isEnabled() is not interrupt
+    assert buttons["fail"].isEnabled()
+    verdict = "fail" if interrupt else "pass"
+    buttons[verdict].click()
+    wait_for(app, lambda: not factory.busy)
+    assert factory.result_rows[2]["latest"]["status"] == verdict
+    assert not any(b.isEnabled() for b in buttons.values())
+
+
 def test_factory_light_test_requires_receipt_and_explicit_observation(app, ui, monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 

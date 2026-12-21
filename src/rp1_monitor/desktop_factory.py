@@ -298,6 +298,7 @@ class FactoryPanel(QScrollArea):
         self._motion_paused = False
         self.sn = ""
         self.test_robot = None
+        self.zero_save_errors = {}
         self.remote_rows = []
         self.local_rows = []
         self.attachments = []
@@ -1040,6 +1041,7 @@ class FactoryPanel(QScrollArea):
             values = [f"{TYPES[row['test_type']]} / {'模拟数据·非实机' if row['source_kind']=='simulated' else 'ROS2·实机待验收'}", f"{row['started_at']} / {row['state']}", row["segment_id"], f"{valid.get('health',0)} / {valid.get('motion',0)}；缺失{len(row['missing_counts'])}项"]
             self._fill(self.local_table, index, values)
         self.result_rows = self.store.results(self.sn)
+        self.workbench.update_zero_review()
         pairing = self.result_rows[0]["estop_pairing"]
         labels = {"pass": "通过（人工）", "fail": "不通过（人工）", "incomplete": "未测试"}
         latest_pairing = pairing["latest"] or {}
@@ -1709,6 +1711,40 @@ class FactoryPanel(QScrollArea):
                 self.refresh_local()
             self.notice.setText(f"已保存SN：{sn} 的灯板现场确认：{'亮了' if lit else '没亮'}。")
         self._job(lambda: self.store.save_light_observation(sn, lit), complete)
+
+    def record_software_zero(self, attempt):
+        """Bind the receipt to the sample captured before motion, never the next SN."""
+        try:
+            if (attempt["sn"], attempt["dof"]) != (self.sn, self.model.currentData()):
+                raise ValueError("样品或机型已变化，未关联本轮软件归零")
+            self.store.save_software_zero(attempt)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            import logging
+            from .logging_setup import new_incident, scrub
+
+            incident = new_incident()
+            logging.getLogger(__name__).exception("factory.software_zero_save", extra={"incident": incident})
+            message = f"SYS-006 本轮记录未保存，{scrub(str(exc))}（诊断编号 {incident}）"
+            self.zero_save_errors[attempt["sn"]] = message
+            self.notice.setText(message)
+            self.workbench.update_zero_review()
+            return
+        self.zero_save_errors.pop(self.sn, None)
+        self.refresh_local()
+        self.notice.setText("SYS-006 软件归零记录已保存。请现场确认电机已失能，并人工核对本轮结果。")
+
+    def confirm_software_zero(self, status):
+        sn = self.sn
+        if not sn or self.busy or self.closing or sn in self.zero_save_errors or self.result_summary.busy:
+            return
+        latest = self.result_rows[2]["latest"] or {}
+        if latest.get("sn") != sn or not latest.get("software_zero"):
+            self.notice.setText("请先取得当前 SN 的软件归零记录。")
+            return
+        def saved(_):
+            self.refresh_local()
+            self.notice.setText(f"SYS-006 · {sn} 已保存人工结论 · {STATUS_NAMES[status]}。复测历史保留。")
+        self._job(lambda: self.store.confirm_software_zero(sn, latest["result_id"], status), saved)
 
     def confirm_calibration(self):
         sn = self.sn

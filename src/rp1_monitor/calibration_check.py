@@ -30,6 +30,15 @@ PREPARATION_MAX_TOLERANCE_DEG = 15.0
 PREPARATION_CYCLE_MARGIN_S = 0.15
 DEPLOY_RESET_PROFILE = "deploy_reset_4s"
 DEPLOY_RESET_DURATION_S = 4.0
+
+
+def deploy_reset_targets(start, end, phase):
+    """RobotInterface::reset_joints uses one cubic phase for the entire body."""
+    phase = max(0.0, min(1.0, phase))
+    blend = phase * phase * (3.0 - 2.0 * phase)
+    return [a + blend * (b - a) for a, b in zip(start, end, strict=True)]
+
+
 GROUP_PHASES = ("并行接近所选单侧", "各轴末端同步降速", "记录所选模型端点", "各轴缓退1°")
 DEFAULT_OPTIONS = {
     "speed_deg_s": 3.0,
@@ -431,9 +440,7 @@ class PreparationMove:
     def sample_targets(self, elapsed_s):
         """Hold the fresh initial target while gains ramp, then move smoothly."""
         if self.deploy_reset:
-            phase = max(0.0, min(1.0, elapsed_s / DEPLOY_RESET_DURATION_S))
-            blend = phase * phase * (3.0 - 2.0 * phase)
-            return [a + blend * (b - a) for a, b in zip(self.initial_positions, self.end_positions)]
+            return deploy_reset_targets(self.initial_positions, self.end_positions, elapsed_s / DEPLOY_RESET_DURATION_S)
         return [move.sample(max(0.0, elapsed_s - self.gain_ramp_s))[0] for move in self.moves]
 
     def _bounded_positions(self, values, name):

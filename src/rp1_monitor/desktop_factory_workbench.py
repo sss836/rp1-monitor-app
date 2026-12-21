@@ -54,6 +54,7 @@ class _Disclosure(QPushButton):
 
 
 _SHORT_NAMES = {
+    "SYS-006": "软件归零核对",
     "SYS-002": "灯板确认", "SYS-003": "电机固件", "SYS-004": "电机参数",
     "SYS-012": "急停对频", "SYS-011": "UFO特技",
 }
@@ -67,7 +68,7 @@ _DESCRIPTIONS = {
     "SYS-013": "先固定手臂，清空手指全行程范围。点击后，所选手会使能、回零并自动完成一轮空载动作。",
     "SYS-012": "现场完成远程急停开关对频后，直接记录是否通过。",
     "SYS-005": "保留现有标零工具，完成操作后返回当前SN确认流程状态。",
-    "SYS-006": "标零位复查按机型执行。对侧行程（限位）为选测，可跳过并继续整机测试。",
+    "SYS-006": "打开软件归零，点击“连接并只读预检”核对全部关节。预检有异常时禁止使能。归零保持期间目视核对刻线，确认电机已失能后在这里选择结论。",
     "SYS-007": "由人员操作独立急停遥控器，完成后确认现场测试结果。",
     "SYS-008": "开始监听SOC，分别标记换电前后的两块电池，再确认主控与通信状态。",
     "SYS-009": "站立记录达到2小时；策略由人员在机器人端手动启动。",
@@ -84,7 +85,7 @@ _HELP = {
     "SYS-013": "固定手臂并退出策略和其他手部程序。清空手指全行程空间，确认可以独立切断手部供电。左右手分别记录，均通过后整项通过。\n" + DEXHAND_RULE,
     "SYS-012": "本页只保存人员点击的通过／不通过结论，不发送对频、急停或电源命令。",
     "SYS-005": "前往“角度与标定”中的现有标零流程。工具使用设备设置中的主界面连接，跳转只定位入口，不自动执行。返回后确认完成或中断；逐电机写零结果仍需后续标定检查。",
-    "SYS-006": "标零位复查按机型执行。对侧行程（限位）为选测，可跳过并继续整机测试。",
+    "SYS-006": "只回到软件 0°，不写入硬件零位。刻线对齐选通过，未对齐选不通过。归零中断时请查看关节和范围，核对现场后重测或记录不通过。编码器复查和对侧行程检查单独保留。",
     "SYS-007": "独立急停按钮切断电机电源，主控应保持供电；电机反馈中断不能混同主控掉电。本页只记录人工结论，不发送急停或电源命令；本项不单独要求两小时。",
     "SYS-008": "要求主控全程不断电、无重启，换电后供电、BMS通信及运行正常。允许全程连接网线；SOC变化不能自动证明已换电或通过。缺失、过期不补零，断流标未知；缺少SOC仍可记录人工结论。",
     "SYS-009": "站立记录达到2小时（7200秒）满足时长要求；结论由人员依据实际测试填写。",
@@ -289,10 +290,11 @@ class FactoryWorkbench(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(10)
         if code == "SYS-006":
-            for target, caption in (("zero_reference_check", "标零位复查"), ("calibration_check", "对侧行程检查（选测）")):
+            for target, caption in (("software_zero", "打开软件归零"), ("zero_reference_check", "标零位复查"),
+                                    ("calibration_check", "对侧行程检查（选测）")):
                 host.tool_buttons[target] = self._button(actions, caption,
                     lambda _checked=False, route=target, item=row["item"]: host.tool_requested.emit(route, item),
-                    primary=target == "zero_reference_check")
+                    primary=target == "software_zero")
         elif code in ("SYS-001", "SYS-005"):
             target, caption = {
                 "SYS-001": ("board", "前往基础自检（17项）"),
@@ -382,9 +384,23 @@ class FactoryWorkbench(QWidget):
                 body.addWidget(host.calibration_confirmation_note)
                 self._button(body, "标定结束，确认状态", host.confirm_calibration)
             elif code == "SYS-006":
+                review = QHBoxLayout()
+                self.zero_buttons = {}
+                for status, caption in (("pass", "通过"), ("fail", "不通过")):
+                    button = self._button(review, caption, lambda _checked=False, value=status:
+                                          host.confirm_software_zero(value), primary=status == "pass")
+                    button.setAccessibleName(f"SYS-006 人工核对 {caption}")
+                    self.zero_buttons[status] = button
+                review.addStretch()
+                body.addLayout(review)
+                self.zero_note = _label("请先打开软件归零，完成后由人员判定。", "workbenchMuted")
+                body.addWidget(self.zero_note)
                 host.calibration_stage_note = _label("标定检查：尚未关联；先选SN，已有结果可导入。")
-                body.addWidget(host.calibration_stage_note)
-                self._button(body, "导入已有标定检查 JSON", host.import_calibration_check)
+                extras = QWidget()
+                extra_layout = QVBoxLayout(extras)
+                extra_layout.addWidget(host.calibration_stage_note)
+                self._button(extra_layout, "导入已有标定检查 JSON", host.import_calibration_check)
+                self._disclosure(body, "其他检查记录与导入", extras)
             elif code == "SYS-012":
                 host.estop_pairing_note = _label("未测试；请先选择整机SN。")
                 body.addWidget(host.estop_pairing_note)
@@ -502,8 +518,32 @@ class FactoryWorkbench(QWidget):
             button.setEnabled(enabled and bool(host.sn) and host.model.currentData() == 28)
         for button in host.estop_pairing_buttons.values():
             button.setEnabled(enabled and bool(host.sn))
+        host.tool_buttons["software_zero"].setEnabled(enabled and bool(host.sn))
+        self.update_zero_review()
         self._update_confirmation_controls()
         self.refresh_status()
+
+    def update_zero_review(self):
+        host = self.host
+        latest = host.result_rows[2]["latest"] if host.sn and getattr(host, "result_rows", None) else None
+        receipt = (latest or {}).get("software_zero")
+        current = receipt and latest["sn"] == host.sn and receipt["dof"] == host.model.currentData()
+        pending = bool(current and latest["status"] == "incomplete")
+        error = host.zero_save_errors.get(host.sn)
+        ready = pending and not (self._busy or host.busy or host.closing or error)
+        self.zero_buttons["pass"].setEnabled(bool(ready and receipt["angles_deg"] is not None))
+        self.zero_buttons["fail"].setEnabled(bool(ready))
+        if error:
+            message = error
+        elif not current:
+            message = "请先打开软件归零，完成后由人员判定。"
+        elif not pending:
+            message = "本次人工结论已保存。重新归零可开始复测，原记录保留。"
+        elif receipt["angles_deg"] is None:
+            message = f"本轮已中断，可记录不通过或重新归零。{receipt['reason']}"
+        else:
+            message = "请按现场看到的刻线选择结论。到位反馈不会自动判通过。"
+        self.zero_note.setText(message)
 
     def _update_confirmation_controls(self):
         idle = not self._busy and not self.host.busy and not self.host.closing

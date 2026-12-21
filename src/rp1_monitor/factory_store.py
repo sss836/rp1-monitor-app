@@ -746,6 +746,9 @@ class FactoryStore:
             checks = (self.calibration_check(sn), self.angle_calibration_check(sn), self.zero_reference_check(sn))
             if any(check and check["report"]["dof"] != dof for check in checks):
                 raise ValueError("机型与本SN已保存的标定检查不一致")
+            zero = self._latest_software_zero(sn)
+            if zero and zero["angles_deg"] is not None and zero["dof"] != dof:
+                raise ValueError("机型与本SN已完成的软件归零记录不一致")
             self.db.execute("INSERT INTO sn_models VALUES(?,?) ON CONFLICT(sn) DO UPDATE SET dof=excluded.dof", (sn, dof))
 
     def close(self):
@@ -1315,7 +1318,61 @@ class FactoryStore:
                 self.db.execute("INSERT INTO attachments VALUES(?,?,?,?)", (identifier, sn, item, _json(payload)))
             return payload
 
-    def save_result(self, sn, item, status, notes="", segment_ids=None, attachment_ids=None, completed=None, *, _receipt_note=None):
+    def _latest_software_zero(self, sn):
+        row = self.db.execute("SELECT payload FROM results WHERE sn=? AND item=3 ORDER BY rowid DESC LIMIT 1",
+                              (sn,)).fetchone()
+        return json.loads(row[0]).get("software_zero") if row else None
+
+    def save_software_zero(self, attempt):
+        """Store the native receipt for review, never infer the operator's verdict."""
+        from .postzero_reader import supported_observation
+        from .software_zero import TOLERANCE_DEG
+
+        sn = _sn(attempt["sn"])
+        robot = _robot_id.validate_python(attempt["robot_id"])
+        dof, angles = attempt["dof"], attempt["angles_deg"]
+        if (attempt["source_kind"] != "ros2" or dof not in (24, 28)
+                or not supported_observation(dof, attempt["configuration_sha256"])
+                or len(attempt["reset_sha256"]) != 64
+                or any(c not in "0123456789abcdef" for c in attempt["reset_sha256"])):
+            raise ValueError("SYS-006 归零记录的来源或配置无效")
+        if angles is not None and (not isinstance(angles, list) or len(angles) != dof
+                or attempt.get("hold_seen") is not True or attempt.get("cancelled") or attempt["reason"]
+                or any(type(v) not in (int, float) or not abs(v) <= TOLERANCE_DEG for v in angles)):
+            raise ValueError("归零结束反馈无效，请复核实际记录")
+        receipt = {k: str(UUID(str(attempt[k]))) for k in ("session_id", "stream_id", "run_id")}
+        receipt.update(robot_id=robot, dof=dof, observed_at=_now(), angles_deg=angles,
+                       configuration_sha256=attempt["configuration_sha256"], reset_sha256=attempt["reset_sha256"],
+                       reason=attempt["reason"][:500] if angles is None else "")
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.model_dof(sn) != dof:
+                raise ValueError("归零记录与样品轴数不一致")
+            self._check_identity(sn, robot, "ros2")
+            self.db.execute("INSERT OR IGNORE INTO manual_sample_origin VALUES(?,?,?)", (sn, robot, "ros2"))
+            return self.save_result(sn, 3, "incomplete", "归零中断" if angles is None else "软件归零结束，待人工核对刻线",
+                                    _software_zero=receipt)
+
+    def confirm_software_zero(self, sn, result_id, status):
+        if status not in ("pass", "fail"):
+            raise ValueError("请人工选择通过或不通过")
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            latest = self.results(sn)[2]["latest"] or {}
+            receipt = latest.get("software_zero")
+            if not receipt or latest["result_id"] != result_id or latest["status"] != "incomplete":
+                raise ValueError("本轮归零记录已变化，请重新核对")
+            if self.model_dof(sn) != receipt["dof"]:
+                raise ValueError("样品轴数已变化，不能关联旧归零结果")
+            self._check_identity(sn, receipt["robot_id"], "ros2")
+            if receipt["angles_deg"] is None and status == "pass":
+                raise ValueError("本轮软件归零中断，不能判通过")
+            note = "现场人工核对刻线" if receipt["angles_deg"] is not None else "软件归零中断，现场人员确认不通过"
+            return self.save_result(sn, 3, status, note, attachment_ids=latest["attachment_ids"],
+                                    _software_zero=receipt)
+
+    def save_result(self, sn, item, status, notes="", segment_ids=None, attachment_ids=None, completed=None, *,
+                    _receipt_note=None, _software_zero=None):
         sn, item = _sn(sn), _item(item)
         if item == 5 and self.model_dof(sn) == 28:
             raise ValueError("28轴的特技测试不适用，无需填写通过或完成")
@@ -1331,6 +1388,8 @@ class FactoryStore:
         segment_ids = list(dict.fromkeys(str(UUID(str(value))) for value in (segment_ids or [])))
         attachment_ids = list(dict.fromkeys(str(UUID(str(value))) for value in (attachment_ids or [])))
         with self.lock:
+            if item == 3 and _software_zero is None and self._latest_software_zero(sn):
+                raise ValueError("请在 SYS-006 核对本轮软件归零记录并选择结论")
             for identifier in segment_ids:
                 manifest = self._segment(identifier)
                 if manifest["sn"] != sn or (5 if manifest["test_type"] == "stunt" else 4) != item:
@@ -1354,7 +1413,11 @@ class FactoryStore:
                     payload["completion_note"] += "确认时本机站立记录未能证明达到7200秒，时长证据待复核。"
             if _receipt_note:
                 payload["maintenance_note"] = _receipt_note
-            with self.db if _receipt_note is None else nullcontext():
+            if _software_zero:
+                payload["software_zero"] = _software_zero
+                if status == "incomplete":
+                    payload["conclusion_source"] = "pending_review"
+            with self.db if _receipt_note is None and _software_zero is None else nullcontext():
                 self._remember_manual_origin(sn)
                 self.db.execute("INSERT INTO results VALUES(?,?,?,?,?)", (payload["result_id"], sn, item, payload["created_at"], _json(payload)))
             return payload

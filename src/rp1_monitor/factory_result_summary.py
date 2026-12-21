@@ -804,6 +804,7 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                        _inputs=[confirmations[-1] if confirmations else None, head])
         if calibration or angle_check or conclusions.get(3):
             row, head = by_key["SYS-006"], conclusions.get(3)
+            zero = (head or {}).get("software_zero")
             source_kind = _human_source(binding) if calibration or head else angle_check["source_kind"]
             row.update(source_kind=source_kind, verdict=_STATUS.get((head or {}).get("status"), "待复核"),
                        actual_result=_manual_summary(head, label="标定检查人工结论", time_key="created_at"),
@@ -837,6 +838,21 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 evidence.append(_reference(store, "calibration_checks", angle_check["run_id"]))
                 row["evidence"] = "\n".join(evidence)
                 row["_inputs"].append(angle_check)
+            if zero:
+                # The optional limit inspection retains its original evidence.
+                # It must not decide the new visual inspection on the operator's behalf.
+                angles = zero["angles_deg"]
+                measured = (f"软件归零保持结束，最大绝对偏差 {max(map(abs, angles)):.2f}°。"
+                            if angles is not None else "软件归零中断。" + zero["reason"])
+                verdict = _STATUS[head["status"]]
+                review = ("待人工核对" if head["status"] == "incomplete" else
+                          f"人工核对：{verdict}，记录时间 {head['created_at']}")
+                row.update(test_name="软件归零与刻线核对", verdict=verdict, zero_interrupted=angles is None,
+                           actual_result=f"{review}。{measured}\n{zero['robot_id']} · {zero['dof']} 轴 · {zero['observed_at']}",
+                           criterion="全身软件归零并保持后，人员目视核对各关节刻线。由人员选择通过或不通过，归零中断不能判通过。",
+                           criterion_source="SYS-006 人工核对 · Deploy " + zero["reset_sha256"][:12],
+                           notes="对侧行程和编码器复查单独保留。归零动作不会写入硬件零位。",
+                           evidence=_reference(store, "results", head["result_id"]), _inputs=[head])
         if zero_check:
             row = by_key["SYS-006"]
             row["zero_reference_summary"] = _zero_reference_summary(zero_check)
@@ -1053,6 +1069,11 @@ def _apply_report_edits(store, sn, edits):
         if not isinstance(reason, str) or len(reason) > 2000:
             raise ValueError("改判原因必须为不超过2000字的文字")
         changed_verdict = "verdict" in fields and fields["verdict"] != current[key]["verdict"]
+        if key == "SYS-006" and "zero_interrupted" in current[key] and changed_verdict:
+            if current[key]["zero_interrupted"] and fields.get("verdict") == "通过":
+                raise ValueError("本轮软件归零中断，不能判通过")
+            if current[key]["original_verdict"] == "待复核":
+                raise ValueError("请先在 SYS-006 核对本轮软件归零记录并选择结论")
         audit = None
         if key == "SYS-009" and changed_verdict and fields["verdict"] in {"通过", "不通过"}:
             context = standing_review_context(store, sn, row=current[key])

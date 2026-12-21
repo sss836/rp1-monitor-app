@@ -209,3 +209,81 @@ def test_merged_install_requires_package_evidence(tmp_path, monkeypatch):
     assert "待复核" in describe(validate(value))
     with pytest.raises(ValueError):
         validate(dict(value, commit_id="a"*40))
+
+
+@pytest.fixture
+def terminal_build(unpacked_deploy, tmp_path, monkeypatch):
+    root = unpacked_deploy
+    monkeypatch.setattr(runtime, "check_processes", lambda: None)
+    for name in ("_build_runtime", "_publish_receipt", "prepare_runtime"):
+        monkeypatch.setattr(runtime, name, lambda *_a, **_k: pytest.fail("unexpected build or write"))
+    latest = root / "log/latest_build"
+    events = root / "log/build_simulated/events.log"
+    events.parent.mkdir(parents=True)
+    latest.symlink_to(events.parent.name)
+    paths = runtime._artifact_paths(root)
+    for package, name in runtime.BUILD_PACKAGES.items():
+        build, install = root / "build" / package, root / "install" / package
+        build.mkdir(parents=True)
+        install.mkdir(parents=True)
+        (build / "colcon_build.rc").write_text("0")
+        cache = [f"CMAKE_HOME_DIRECTORY:INTERNAL={root / 'src' / name}", f"CMAKE_INSTALL_PREFIX:PATH={install}"]
+        if name == "inference":
+            for dep in ("roboparty_motors", "roboparty_imu"):
+                cache.append(f"{dep}_DIR:PATH={root / 'install' / dep}")
+        (build / "CMakeCache.txt").write_text("\n".join(cache))
+        artifacts = [path for path in paths.values() if path.is_relative_to(install)]
+        (build / "install_manifest.txt").write_text("\n".join(map(str, artifacts)))
+        for artifact in artifacts:
+            artifact.parent.mkdir(parents=True, exist_ok=True)
+            (build / artifact.name).write_bytes(b"simulated")
+            artifact.write_bytes(b"simulated")
+    (root / "install/.colcon_install_layout").write_text("isolated")
+    events.write_text("".join(
+        f"[1] ({pkg}) JobEnded: {{'identifier': '{pkg}', 'rc': 0}}\n" for pkg in runtime.BUILD_PACKAGES
+    ) + "[2] (-) EventReactorShutdown: {}\n")
+    return root, tmp_path / "runtime-build.json", events
+
+
+def test_missing_receipt_reuses_only_complete_unchanged_build(terminal_build):
+    from rp1_monitor.motor_control_runtime import verify_control_build
+    root, receipt, events = terminal_build
+    sources, artifacts, log = verify_control_build(root, receipt)
+    assert len(sources) == len(artifacts) == 3 and root / log == events
+    assert not receipt.exists()
+    events.write_text(events.read_text().replace("'rc': 0", "'rc': 1"))
+    with pytest.raises(ValueError, match="失败"):
+        verify_control_build(root, receipt)
+    assert not receipt.exists()
+
+
+def test_invalid_receipt_or_mixed_tree_never_falls_back(terminal_build):
+    from rp1_monitor.motor_control_runtime import verify_control_build
+    root, receipt, _ = terminal_build
+    receipt.write_text("{}")
+    with pytest.raises(ValueError, match="构建记录核验失败"):
+        verify_control_build(root, receipt)
+    assert receipt.read_text() == "{}"
+    receipt.unlink()
+    receipt.symlink_to("absent")
+    with pytest.raises(ValueError, match="路径无效"):
+        verify_control_build(root, receipt)
+    receipt.unlink()
+    (root / "install/share/roboparty_inference").mkdir(parents=True)
+    with pytest.raises(ValueError, match="布局冲突"):
+        verify_control_build(root, receipt)
+
+
+def test_terminal_build_unstable_or_incomplete(terminal_build, monkeypatch):
+    from rp1_monitor.motor_control_runtime import verify_control_build
+    root, receipt, _ = terminal_build
+    original = runtime.artifact_inventory
+    inventory = iter([original(root), {}])
+    with monkeypatch.context() as changed:
+        changed.setattr(runtime, "artifact_inventory", lambda _: next(inventory))
+        with pytest.raises(ValueError, match="发生变化"):
+            verify_control_build(root, receipt)
+    runtime._artifact_paths(root)["robot_py"].unlink()
+    with pytest.raises(ValueError, match="robot_py"):
+        verify_control_build(root, receipt)
+    assert not receipt.exists()

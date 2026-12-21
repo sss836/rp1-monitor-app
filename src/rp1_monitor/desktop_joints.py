@@ -246,7 +246,7 @@ class JointInspectionPanel(QWidget):
             self.motor_control_dialog.invalidate()
         self.render()
 
-    def open_motor_control(self):
+    def open_motor_control(self, *, zero_only=False):
         if self.zero_reference_capture_active():
             self.feedback.setText("请先结束标零位复查，再打开标定检查。")
             return
@@ -274,6 +274,9 @@ class JointInspectionPanel(QWidget):
                 return
             self.calibration_terminal_opened = False
         if self.motor_control_dialog and self.motor_control_dialog.isVisible():
+            if self.motor_control_dialog.zero_only != zero_only:
+                self.feedback.setText("请先结束已打开的标定检查窗口，再切换检查项目。")
+                return
             self.motor_control_dialog.raise_()
             self.motor_control_dialog.activateWindow()
             return
@@ -284,11 +287,14 @@ class JointInspectionPanel(QWidget):
             self.motor_control_dialog.deleteLater()
         self.motor_control_dialog = ManualCalibrationDialog(
             self.calibration_context, self.connection_context, self,
-            observed_pose=self.observed_pose,
+            observed_pose=self.observed_pose, zero_only=zero_only,
         )
+        if zero_only:
+            self.motor_control_dialog.setWindowModality(Qt.WindowModality.WindowModal)
         self.manual_dialog_created.emit(self.motor_control_dialog)
         self.feedback.clear()
         self.motor_control_dialog.show()
+        return self.motor_control_dialog
 
     def select_monitor_source(self):
         source = self.monitor_source.currentData()

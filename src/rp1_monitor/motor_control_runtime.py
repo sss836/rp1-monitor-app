@@ -18,6 +18,7 @@ import select
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -33,7 +34,7 @@ try:
     from . import motor_trajectory as trajectory
     from . import postzero_reader as reader
     from .gentle_motion import SmoothMove
-    from .software_zero import SoftwareZero
+    from .software_zero import SoftwareZero, load_reset_profile
     from .preparation_control import PreparationController, interpolate_gains
     from .preparation_gains import preparation_gain_profile
     from .torque_estimation import estimate_output_torque
@@ -46,7 +47,7 @@ except ImportError:  # Explicit modules supplied by the SSH bootstrap.
     import motor_trajectory as trajectory
     import postzero_reader as reader
     from gentle_motion import SmoothMove
-    from software_zero import SoftwareZero
+    from software_zero import SoftwareZero, load_reset_profile
     from preparation_control import PreparationController, interpolate_gains
     from preparation_gains import preparation_gain_profile
     from torque_estimation import estimate_output_torque
@@ -570,6 +571,7 @@ class ControlSession:
         self._last_encoder_query = float("-inf")
         self.encoder_mapping = encoder_mapping
         self.inspection_mapping = self.digest = self.zero = None
+        self.reset_profile = None
 
     def state(self, state, message):
         self.emit({"type": "state", "state": state, "message": message})
@@ -593,7 +595,7 @@ class ControlSession:
             gains["feedforward"] = feedforward
         self.driver.command(positions, **gains)
 
-    def disable(self):
+    def disable(self, *, zero_angles_deg=None):
         self.zero = None
         self.state("stopping", "正在结束目标发送并发送失能指令")
         if self.manual_engine is not None:
@@ -616,8 +618,13 @@ class ControlSession:
         self.disable_sent = self.driver.disable()
         self.enabled = False
         self.driver.close()
-        self.state("disabled", "已向SDK提交失能指令；请现场核对机器人，未验证物理停稳" if self.disable_sent
+        message = ("已向SDK提交失能指令，请现场确认电机已失能。" if self.disable_sent
                    else "失能发送未得到完整执行回执，请现场核对")
+        if zero_angles_deg is not None and self.disable_sent:
+            self.emit(dict(type="state", state="disabled", message=message, zero_angles_deg=zero_angles_deg,
+                           disable_sent=True, hardware_stop_verified=False))
+        else:
+            self.state("disabled", message)
 
     def handle(self, command):
         name = command.get("command")
@@ -816,7 +823,8 @@ class ControlSession:
         if (not self.enabled or self.plan or self.manual_engine or self.preparation
                 or self.check_engine or self.check_handoff or not self.inspection_mapping):
             raise ValueError("一键零位需要空闲、已使能且映射已核对的标定会话")
-        if (set(command) != {"session_id", "command", "confirmed", "digest", "start", "feedback_time"}
+        if (set(command) != {"session_id", "command", "confirmed", "digest", "start", "feedback_time", "reset_sha256"}
+                or not self.reset_profile or command["reset_sha256"] != self.reset_profile["sha256"]
                 or command["confirmed"] is not True or command["digest"] != self.digest
                 or type(command["feedback_time"]) not in (int, float)
                 or not 0 <= self.clock() - command["feedback_time"] <= 1.0):
@@ -828,6 +836,9 @@ class ControlSession:
             self.dof, self.motors, root=reader.ROOT, configuration_sha256=self.digest, inspection=True)
         if verified != self.inspection_mapping:
             raise ValueError("标定检查映射发生变化")
+        profile = load_reset_profile(reader.ROOT, verified)
+        if profile != self.reset_profile:
+            raise ValueError("Deploy 复位配置已改变，请重新连接核对")
         self.control.check()
         positions, torques = self.driver.feedback.snapshot()
         if self.clock() - command["feedback_time"] > 1.0:
@@ -837,14 +848,18 @@ class ControlSession:
                 or any(type(x) not in (int, float) or not math.isfinite(x)
                        or abs(x - y) > math.radians(1) for x, y in zip(start, positions))):
             raise ValueError("确认后起始姿态已变化，未开始回位")
-        self.zero = SoftwareZero(verified, self.digest, positions, torques, self.clock(), self.damping_kd)
+        if joint_mapping.software_zero_turns(start, verified) != joint_mapping.software_zero_turns(positions, verified):
+            raise ValueError("确认后关节反馈跨过整圈换算边界，未开始回位")
+        self.zero = SoftwareZero(verified, self.digest, positions, torques, self.clock(), self.damping_kd,
+                                 profile=profile)
         self.state("zeroing", "正在低速回到软件零位")
 
     def _tick_zero(self, now, positions, torques):
         zero = self.zero
         target, kp, kd = zero.step(now, positions, torques)
         if zero.remaining <= 0:
-            self.disable()
+            # Only the normal end of the full hold can issue a review receipt.
+            self.disable(zero_angles_deg=list(map(math.degrees, zero.actual)))
             return
         self._send_target(target, kp=kp, kd=kd)
         if now - self.last_emit >= 0.2:
@@ -1411,8 +1426,48 @@ class ControlSession:
                        "progress": progress, "enabled": self.enabled, "feedback_time": now})
 
 
+def verify_control_build(root, receipt_path):
+    """Use the normal receipt gate or prove an unrecorded terminal build in memory."""
+    root, receipt = Path(root), Path(receipt_path)
+    install = root / "install"
+    if root.resolve(strict=True) != root or not install.is_dir() or install.is_symlink():
+        raise ValueError("请核对 Deploy 路径并在机器人端完成安装构建")
+    merged = reader.rp24.inference_prefix(root) == install
+    try:
+        receipt.lstat()
+    except FileNotFoundError:
+        missing = True
+    else:
+        missing = False
+        if not receipt.is_file() or receipt.resolve(strict=True) != receipt:
+            raise ValueError("标定构建记录路径无效，请核对构建记录")
+    report = verifier.verify_runtime_receipt(root, receipt)
+    if report["status"] == "code_built":
+        return None
+    if merged or not missing or os.path.lexists(receipt):
+        raise ValueError("Deploy 构建记录核验失败，请核对版本和产物。" + "；".join(report["reasons"]))
+    marker = install / ".colcon_install_layout"
+    if not marker.is_file() or marker.read_text().strip() != "isolated":
+        raise ValueError("缺少独立安装布局记录，无法核对终端构建")
+    try:
+        verifier.check_processes()
+        sources = verifier.source_fingerprint(root)
+        artifacts = verifier.artifact_inventory(root)
+        log = verifier._colcon_evidence(root, sources)
+        verifier.check_processes()
+        if (sources != verifier.source_fingerprint(root) or artifacts != verifier.artifact_inventory(root)
+                or log != verifier._colcon_evidence(root, sources) or os.path.lexists(receipt)):
+            raise ValueError("核验期间构建内容发生变化")
+        return sources, artifacts, log
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        detail = str(error) if isinstance(error, ValueError) else (
+            f"无法读取 {Path(error.filename).name}" if getattr(error, "filename", None) else "无法核对源码或产物")
+        raise ValueError("未能核验终端构建，" + detail + "。请在机器人端核对 colcon 构建。") from error
+
+
 def run_session(dof, session_id):
     session_id = str(UUID(session_id))
+    enable_requested = False
     lock, session, control = None, None, InputPump(sys.stdin.buffer, session_id)
     def emit(event):
         print(json.dumps({**event, "session_id": session_id, "source_kind": "hardware"},
@@ -1437,20 +1492,29 @@ def run_session(dof, session_id):
             encoder_mapping = joint_mapping.encoder_observation_mapping(dof, motors, reader.ROOT)
         except (OSError, ValueError):
             encoder_mapping = None
+        profile, reset_reason = None, check_reason
+        if check_ready:
+            try:
+                profile = load_reset_profile(reader.ROOT, mapping)
+            except (OSError, ValueError, RuntimeError) as error:
+                reset_reason = str(error)[:240]
         emit({"type": "metadata", "dof": dof, "motors": motors, "configuration_sha256": digest,
               "position_basis": "motor_output_sdk_rad", "affinity": affinity,
               "torque_basis": "estimated_from_motor_iq", "timestamp_basis": "kernel_so_timestampns",
               "calibration_check_ready": check_ready, "calibration_check_reason": check_reason,
+              "reset_sha256": profile["sha256"] if profile else None,
+              "reset_limits": profile.get("limits") if profile else None,
+              "reset_path": profile["path"] if profile else None, "reset_reason": reset_reason,
               "calibration_mapping": mapping_summary, "encoder_observation_ready": encoder_mapping is not None})
         validate_driver_sources(reader.ROOT)
-        report = verifier.verify_runtime_receipt(
-            reader.ROOT, "/home/robo/.local/state/rp1-monitor/calibration/runtime-build.json")
-        if report["status"] != "code_built":
-            raise ValueError("现有驱动缺少匹配的构建记录，请先独立构建：" + "；".join(report["reasons"]))
+        receipt = "/home/robo/.local/state/rp1-monitor/calibration/runtime-build.json"
+        build = verify_control_build(reader.ROOT, receipt)
+        control.check()
         session = ControlSession(motors, dof, control, emit, encoder_mapping=encoder_mapping)
         session.digest = digest
         session.inspection_mapping = mapping if check_ready else None
-        session.state("ready", "配置核对完成；尚未导入SDK、使能或发送电机指令")
+        session.reset_profile = profile
+        session.state("ready", ("已只读核验终端 colcon 构建" if build else "构建记录核验通过") + "，尚未使能。")
         began, next_tick = time.monotonic(), time.monotonic()
         last_process_check = began
 
@@ -1479,9 +1543,17 @@ def run_session(dof, session_id):
                 command = None
             if command:
                 if command["command"] == "enable":
+                    enable_requested = True
                     check_other_writers()
+                    if session.enabled or verify_control_build(reader.ROOT, receipt) != build:
+                        raise ValueError("会话或构建记录已变化，请重新连接核对")
+                    control.check()
+                    if control.disable_requested.is_set():
+                        raise StopRequested("已取消使能")
                     if not check_ready or reader.load_configuration(dof, inspection=True)[1] != digest:
                         raise ValueError("控制会话中配置发生改变")
+                    if profile and load_reset_profile(reader.ROOT, mapping) != profile:
+                        raise ValueError("使能前 Deploy 复位配置变化，请重新连接核对")
                 try:
                     session.handle(command)
                 except StartPoseRejected as error:
@@ -1527,7 +1599,7 @@ def run_session(dof, session_id):
             os.close(lock)
         try:
             emit({"type": "complete", "reason": reason, "disable_sent": disable_sent,
-                  "hardware_stop_verified": False})
+                  "hardware_stop_verified": False, "preflight_only": not enable_requested and not disable_sent})
         except (OSError, ValueError):
             pass
 

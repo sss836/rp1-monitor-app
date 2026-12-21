@@ -63,7 +63,7 @@ def test_catalog(dof=24, *, wifi=False):
                     (ESTOP_PAIRING_CASE_CODE, "远程急停开关对频测试", "remote_estop_pairing")))
     rows.extend(dict(code=code, category="CAL", name=name, source_id=source, item=item, applicable=True)
                 for item, code, name, source in ((2, CALIBRATION_CASE_CODES[2], "整机标定", "calibration"),
-                    (3, CALIBRATION_CASE_CODES[3], "标定检查", "calibration_check")))
+                    (3, CALIBRATION_CASE_CODES[3], "软件归零与刻线核对", "calibration_check")))
     rows.extend(dict(code=FUNCTION_CASE_CODES[key], category="FUNC", name=name, source_id=key,
                      item=4, applicable=True) for key, name in (("remote_estop", "远程急停"), ("battery_hot_swap", "热换电")))
     rows.append(dict(code="SYS-013", category="FUNC", name="灵巧手连接与动作", source_id="dexhand_wave",

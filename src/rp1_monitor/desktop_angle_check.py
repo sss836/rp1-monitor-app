@@ -4,10 +4,62 @@ import json
 import math
 from copy import deepcopy
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from PySide6.QtCore import QIODevice, QSaveFile
 
 from .manual_calibration_check import MAX_ENCODER_FRAME_GAP_S, ManualCalibrationCheck
+from .software_zero import zero_limit_issue
+
+
+class ZeroPoseScan:
+    """One pass of read-only joint queries. Never used as a motion start vector."""
+
+    def __init__(self, plan, binding, deploy_limits):
+        self.plan, self.binding, self.deploy_limits = plan, binding, deploy_limits
+        self.rows = []
+        self.request = None
+        self.last_stamp = 0
+
+    @property
+    def done(self):
+        return len(self.rows) == self.plan["dof"]
+
+    @property
+    def issues(self):
+        return [row for row in self.rows if row[2]]
+
+    def next_query(self, now):
+        if self.request or self.done:
+            return None
+        name = self.plan["joint_names"][len(self.rows)]
+        request_id = str(uuid4())
+        self.request = (name, request_id, now)
+        return dict(command="read_joint_encoders", joint=name, request_id=request_id)
+
+    def accept(self, event, now):
+        if not self.request or (event["joint"], event["request_id"]) != self.request[:2]:
+            return False
+        name, _, sent = self.request
+        self.request = None
+        i = len(self.rows)
+        samples = event["samples"]
+        indices = self.binding["rows"][i]["motor_indices"]
+        expected = [(j, self.binding["motors"][j]["interface"], self.binding["motors"][j]["motor_id"])
+                    for j in indices]
+        angle = event["position_rad"]
+        if angle is None:
+            issue = event["error"] or "反馈缺失"
+        elif (not 0 <= now - sent <= .65
+              or [(s["index"], s["interface"], s["motor_id"]) for s in samples] != expected
+              or any(s["status"] != "fresh" or s["rx_monotonic_ns"] <= self.last_stamp for s in samples)):
+            angle, issue = None, "反馈过期、重复或电机映射不符"
+        else:
+            self.last_stamp = max(s["rx_monotonic_ns"] for s in samples)
+            deploy = self.deploy_limits[i] if self.deploy_limits is not None else None
+            issue = zero_limit_issue(angle, self.plan["original_ranges_rad"][i], deploy)
+        self.rows.append((i, angle, issue))
+        return True
 
 
 class EncoderAngleCheck:

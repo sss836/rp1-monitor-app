@@ -793,6 +793,26 @@ class AppMonitorWindow(MonitorWindow):
             self.navigate(MOTOR_MAINTENANCE_PAGE)
             self.motor_maintenance_panel.show_section(section)
             return
+        if target == "software_zero":
+            factory, panel = self.factory_panel, self.joint_inspection_panel
+            if not factory.sn:
+                factory.notice.setText("请先打开本次样品 SN，再进行 SYS-006 软件归零。")
+                return
+            context = panel.calibration_context()
+            robot = context.get("robot_id")
+            binding = factory.store.sn_identity(factory.sn)
+            if context.get("can_preflight") is not True or not robot:
+                factory.notice.setText("请先连接当前样品对应的机器人。" + "。".join(context.get("issues") or []))
+                return
+            if (binding and binding != {"robot_id": robot, "source_kind": "ros2"}
+                    or factory.test_robot and factory.test_robot != robot):
+                factory.notice.setText("当前连接与样品 SN 绑定的机器人不一致，未打开软件归零。")
+                return
+            self.factory_guidance = {"sn": factory.sn, "item": 3, "case_code": "SYS-006",
+                                     "hint": "软件归零后由人员核对刻线并确认结论。"}
+            if not panel.open_motor_control(zero_only=True):
+                factory.notice.setText(panel.feedback.text() or "请先核对已打开的标定检查窗口。")
+            return
         if target == "zero_reference_check":
             factory = self.factory_panel
             sn = factory.sn
@@ -871,6 +891,15 @@ class AppMonitorWindow(MonitorWindow):
     def connect_factory_manual_dialog(self, dialog):
         target = {"sn": None, "robot_id": None}
         guidance = self.factory_guidance or {}
+        panel = self.factory_panel
+        robot, source = dialog.initial_identity[:2]
+        if panel.sn and robot and source == "ros2":
+            binding = panel.store.sn_identity(panel.sn)
+            if (binding == {"robot_id": robot, "source_kind": source}
+                    or not binding and (panel.test_robot == robot or
+                                        guidance.get("item") == 3 and guidance.get("sn") == panel.sn)):
+                dialog.bind_sample(lambda: (panel.sn, panel.model.currentData()))
+                dialog.zero_finished.connect(panel.record_software_zero)
         if guidance.get("item") == 3 and guidance.get("sn") and guidance["sn"] == self.factory_panel.sn:
             dialog.angle_sn = guidance["sn"]
         def started(context):

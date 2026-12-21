@@ -493,11 +493,23 @@ def encoder_joint_angle(mapping, joint, samples, previous=None):
     return pitch if joint.endswith("_ankle_pitch_joint") else roll
 
 
-def logical_to_motor(q, mapping, previous=None):
+def software_zero_turns(positions, mapping):
+    """Freeze Deploy's joint_turn_ in SDK motor order and motor sign for one reset."""
+    if mapping["source_sha256"].get("src/inference/src/robot_interface.cpp") != HIP_INTERFACE:
+        return None
+    positions = _sdk_positions(positions, mapping, "归零起始反馈")
+    # Deploy selects [-pi, pi) on signed positions once at initialization.
+    # Store whole revolutions, not floating-point residuals, for the confirmation check.
+    return tuple(sign * math.floor((sign * pos + math.pi) / _TWO_PI)
+                 for pos, sign in zip(positions, mapping["motor_sign"], strict=True))
+
+
+def logical_to_motor(q, mapping, previous=None, *, turns=None):
     """Convert video-order logical angles to complete physical SDK targets.
 
-    ``previous`` is the physical SDK vector used only to select continuous 2π
-    branches. URDF/probe stroke and velocity limits remain the executor's job.
+    SYS-006 can supply fixed motor turns from the confirmed start pose.
+    Otherwise ``previous`` selects the nearest continuous 2π branches.
+    URDF/probe stroke and velocity limits remain the executor's job.
     """
     dof = _validated(mapping)
     q = _vector(q, dof, "逻辑关节角度")
@@ -513,20 +525,25 @@ def logical_to_motor(q, mapping, previous=None):
         theta, _ = _ankle(q[pair["pitch_index"]], q[pair["roll_index"]], pair["side"])
         for angle, i in zip(theta, pair["motor_indices"]):
             positions[i] = angle * mapping["motor_sign"][i]
-    if previous is not None:
+    if turns is not None:
+        positions = [angle + turn * _TWO_PI for angle, turn in zip(positions, turns, strict=True)]
+    elif previous is not None:
         positions = [_nearest(angle, old) for angle, old in zip(positions, previous)]
     return _sdk_positions(positions, mapping, "目标电机角度")
 
 
-def motor_to_logical(positions, torques, mapping, previous=None):
+def motor_to_logical(positions, torques, mapping, previous=None, *, turns=None):
     """Return video-order angles and estimated joint Nm from physical SDK data.
 
     ``torques`` must already be motor-output Nm estimates, never Iq or ROS effort.
     ``previous`` is a previous video-order logical vector, unlike the forward API.
+    For SYS-006, subtract the same motor turns throughout the move before FK.
     Both ankle motor readings are required; freshness is checked by the caller.
     """
     dof = _validated(mapping)
     positions = _sdk_positions(positions, mapping, "反馈电机角度")
+    if turns is not None:
+        positions = [pos - turn * _TWO_PI for pos, turn in zip(positions, turns, strict=True)]
     torques = _vector(torques, dof, "电机估算输出力矩")
     previous = None if previous is None else _vector(previous, dof, "上一逻辑关节角度")
     q, tau = [None] * dof, [None] * dof
@@ -534,7 +551,7 @@ def motor_to_logical(positions, torques, mapping, previous=None):
         if row["coupled_side"] is None:
             j, i = row["joint_index"], row["motor_index"]
             q[j] = positions[i] * mapping["motor_sign"][i]
-            if previous is not None:
+            if previous is not None and turns is None:
                 q[j] = _nearest(q[j], previous[j])
             tau[j] = torques[i] * mapping["motor_sign"][i]
     for pair in mapping["closed_chain_pairs"]:

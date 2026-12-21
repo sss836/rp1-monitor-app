@@ -4,7 +4,9 @@ No robot connection is made on import. The desktop's explicit actions are the
 only callers; the telemetry relay and central web server never invoke this API.
 """
 
+import ast
 import base64
+import io
 import json
 import lzma
 import math
@@ -13,6 +15,7 @@ import re
 import shlex
 import struct
 import time
+import tokenize
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
@@ -21,6 +24,7 @@ from .manual_calibration_check import validate_report as validate_manual_report
 from .postzero_reader import CONFIGURATIONS as CONFIGURATIONS
 from .postzero_reader import QUERY_TIMEOUT_NS, supported_observation
 from .ssh_transport import parse_ssh_target
+from .software_zero import TOLERANCE_DEG, valid_reset_limits
 
 PASSWORD_PROMPT = b"RP1_MOTOR_CONTROL_SUDO_PASSWORD:"
 # Reports retain attempt history (engine bound 8MiB) plus receive evidence.
@@ -33,19 +37,36 @@ class MotorControlError(ValueError):
     pass
 
 
+def _embedded_source(path):
+    """Keep the SSH argument small and exclude build/write code from the verifier."""
+    source = path.read_text(encoding="utf-8")
+    if path.stem == "calibration_runtime":
+        tree = ast.parse(source)
+        excluded = {"_build_lock", "_build_environment", "prepare_runtime", "build_runtime",
+                    "_build_runtime", "_publish_receipt", "main"}
+        tree.body = [node for node in tree.body if not (isinstance(node, ast.FunctionDef) and node.name in excluded)]
+        if not isinstance(tree.body[-1], ast.If) or ast.unparse(tree.body[-1].test) != "__name__ == '__main__'":
+            raise MotorControlError("标定构建工具入口已变化，请核对上位机版本")
+        tree.body.pop()
+        return ast.unparse(tree)
+    # Preserve literals (including embedded # characters) and line numbers.
+    return tokenize.untokenize(token for token in tokenize.generate_tokens(io.StringIO(source).readline)
+                               if token.type != tokenize.COMMENT)
+
+
 def helper_source():
     root = Path(__file__).parent
     sources = []
     for name in ("calibration_runtime", "rp24", "postzero_reader", "gentle_motion", "torque_estimation",
                  "motor_trajectory", "calibration_mapping", "preparation_gains", "preparation_control", "calibration_check",
                  "manual_check_plan", "manual_calibration_check", "software_zero"):
-        source = (root / (name + ".py")).read_text(encoding="utf-8")
+        source = _embedded_source(root / (name + ".py"))
         sources.append(
             f"module = types.ModuleType({name!r})\n"
             f"sys.modules[{name!r}] = module\n"
             f"exec(compile({source!r}, '<rp1-{name}>', 'exec'), module.__dict__)\n"
         )
-    runtime = (root / "motor_control_runtime.py").read_text(encoding="utf-8")
+    runtime = _embedded_source(root / "motor_control_runtime.py")
     return ("import sys, types\n" + "".join(sources)
             + "namespace = {'__name__': 'rp1_motor_control_runtime', '__package__': ''}\n"
             + f"exec(compile({runtime!r}, '<rp1-motor-control>', 'exec'), namespace)\n"
@@ -188,6 +209,15 @@ def validate_event(raw, session_id, dof):
     kind = event.get("type")
     if kind == "metadata":
         motors = event.get("motors")
+        if event.get("reset_limits") is not None and not valid_reset_limits(event["reset_limits"], dof):
+            raise MotorControlError("Deploy 软件归零的关节限位无效")
+        if event.get("reset_sha256") is not None:
+            model = "rp1_24dof" if dof == 24 else "rp1"
+            if (not isinstance(event["reset_sha256"], str)
+                    or not re.fullmatch("[0-9a-f]{64}", event["reset_sha256"])
+                    or event.get("reset_path") not in (model + "/robot.yaml", model + "/configs/default.yaml")
+                    or event.get("calibration_check_ready") is not True or event.get("reset_reason")):
+                raise MotorControlError("Deploy 归零配置与本次机型不符")
         if (event.get("dof") != dof or event.get("position_basis") != "motor_output_sdk_rad"
                 or not supported_observation(dof, event.get("configuration_sha256"))
                 or not isinstance(motors, list) or len(motors) != dof):
@@ -224,6 +254,12 @@ def validate_event(raw, session_id, dof):
     elif kind == "joint_encoder_positions":
         _validate_joint_encoder_positions(event, dof)
     elif kind == "state":
+        if "zero_angles_deg" in event and (
+                event.get("state") != "disabled" or event.get("disable_sent") is not True
+                or event.get("hardware_stop_verified") is not False
+                or not _numbers(event["zero_angles_deg"], dof)
+                or max(map(abs, event["zero_angles_deg"])) > TOLERANCE_DEG):
+            raise MotorControlError("软件归零结束回执不完整或偏差超限，不能确认到位")
         if event.get("state") not in {"ready", "enabled", "preparing", "prepared", "running", "disabled", "stopping", "fault", "zeroing"}:
             raise MotorControlError("未知电机控制状态")
     elif kind == "manual_state":
@@ -253,7 +289,9 @@ def validate_event(raw, session_id, dof):
         except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
             raise MotorControlError("人工标定检查结果的来源、参数或逐关节证据无效") from None
     elif kind == "complete":
-        if type(event.get("disable_sent")) is not bool or event.get("hardware_stop_verified") is not False:
+        if (type(event.get("disable_sent")) is not bool or event.get("hardware_stop_verified") is not False
+                or type(event.get("preflight_only", False)) is not bool
+                or event.get("preflight_only") and event["disable_sent"]):
             raise MotorControlError("控制结束记录无效，不能推断物理停稳")
     elif kind == "enable_diagnostics":
         motors = event.get("motors")
