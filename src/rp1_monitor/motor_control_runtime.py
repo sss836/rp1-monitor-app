@@ -29,6 +29,7 @@ try:
     from . import calibration_check as check_logic
     from . import calibration_mapping as joint_mapping
     from . import calibration_runtime as verifier
+    from . import lro_calibration as lro
     from . import manual_calibration_check as manual_logic
     from . import manual_check_plan
     from . import motor_trajectory as trajectory
@@ -42,6 +43,7 @@ except ImportError:  # Explicit modules supplied by the SSH bootstrap.
     import calibration_check as check_logic
     import calibration_mapping as joint_mapping
     import calibration_runtime as verifier
+    import lro_calibration as lro
     import manual_calibration_check as manual_logic
     import manual_check_plan
     import motor_trajectory as trajectory
@@ -61,10 +63,6 @@ SESSION_LIMIT_S = 3600
 LOCK_PATH = "/run/lock/rp1-monitor-motor-control.lock"
 MAX_COMMAND_BYTES = 8 * 1024 * 1024
 DRIVER_SOURCE_SHA256 = {
-    "src/motors/src/drivers/lro/lro_motor_driver.cpp":
-        "0d593b397b1071dde3642aaab6c79a3e8883206a47e8cc1a02a195ef7a1f3885",
-    "src/motors/src/drivers/lro/lro_motor_driver.hpp":
-        "ba9c9192ba95737f48c546c7c799cdaae6f2851f6d438b43f20d320a61513d08",
     "src/motors/src/protocol/canfd/socket_canfd.cpp":
         "e1c07b8a059895d2094697a132a1c7bcb7294a6e908b8ad56db9ef56a540f404",
     "src/motors/src/pybind_module.cpp":
@@ -82,6 +80,7 @@ def validate_driver_sources(root):
         source = (root / relative).resolve(strict=True)
         if not source.is_relative_to(root) or hashlib.sha256(source.read_bytes()).hexdigest() != digest:
             raise ValueError("LRO协议/SDK与本控制入口核对版本不符，请重新核对：" + relative)
+    return lro.reviewed_lro_sources(root)
 
 
 class StopRequested(Exception):
@@ -630,8 +629,12 @@ class ControlSession:
         name = command.get("command")
         if self.zero is not None:
             raise ValueError("一键零位执行中，不能叠加其他操作")
-        if self.digest == reader.HIP_ZERO[self.dof] and name in {"run", "prepare_check", "check", "continue_check"}:
-            raise ValueError("新版髋偏航配置未开放其他轨迹")
+        if name in {"run", "prepare_check", "check", "continue_check"}:
+            if self.digest == reader.HIP_ZERO[self.dof]:
+                raise ValueError("新版髋偏航配置未开放其他轨迹")
+            if (self.inspection_mapping
+                    and self.inspection_mapping["source_sha256"][lro.CPP] == lro.MOTORS_234[lro.CPP]):
+                raise ValueError("新版 LRO 驱动未开放其他轨迹")
         if name == "software_zero":
             self._start_zero(command)
         elif name == "read_encoder":
@@ -878,6 +881,8 @@ class ControlSession:
         self.tick()
         mapping = joint_mapping.version_bound_mapping(
             self.dof, self.motors, root=reader.ROOT, configuration_sha256=self.digest, inspection=True)
+        if mapping != self.inspection_mapping:
+            raise ValueError("人工标定检查映射发生变化，请重新连接核对")
         if plan["zero_configuration_sha256"] not in mapping["source_sha256"].values():
             raise ValueError("人工检查计划与当前标零配置不符")
         self.tick()
@@ -1506,7 +1511,9 @@ def run_session(dof, session_id):
               "reset_limits": profile.get("limits") if profile else None,
               "reset_path": profile["path"] if profile else None, "reset_reason": reset_reason,
               "calibration_mapping": mapping_summary, "encoder_observation_ready": encoder_mapping is not None})
-        validate_driver_sources(reader.ROOT)
+        driver = validate_driver_sources(reader.ROOT)
+        if check_ready and any(mapping["source_sha256"].get(k) != v for k, v in driver.items()):
+            raise ValueError("标定检查期间 LRO 驱动发生变化，请重新连接核对")
         receipt = "/home/robo/.local/state/rp1-monitor/calibration/runtime-build.json"
         build = verify_control_build(reader.ROOT, receipt)
         control.check()
@@ -1545,7 +1552,8 @@ def run_session(dof, session_id):
                 if command["command"] == "enable":
                     enable_requested = True
                     check_other_writers()
-                    if session.enabled or verify_control_build(reader.ROOT, receipt) != build:
+                    if (session.enabled or validate_driver_sources(reader.ROOT) != driver
+                            or verify_control_build(reader.ROOT, receipt) != build):
                         raise ValueError("会话或构建记录已变化，请重新连接核对")
                     control.check()
                     if control.disable_requested.is_set():

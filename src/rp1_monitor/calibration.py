@@ -20,15 +20,9 @@ CALIBRATION_CONFIRMATION = "CALIBRATE 24"
 CALIBRATION_CONFIG_28 = CALIBRATION_ROOT + "/scripts/config/set_zero_rp1.yaml"
 CALIBRATION_CONFIG_28_SHA256 = LEGACY_ZERO[28]
 CALIBRATION_RUNTIME_RECEIPT = "/home/robo/.local/state/rp1-monitor/calibration/runtime-build.json"
-CALIBRATION_DRIVER_SOURCE_SHA256 = {
-    "src/motors/src/drivers/lro/lro_motor_driver.cpp":
-        "0d593b397b1071dde3642aaab6c79a3e8883206a47e8cc1a02a195ef7a1f3885",
-    "src/motors/src/drivers/lro/lro_motor_driver.hpp":
-        "ba9c9192ba95737f48c546c7c799cdaae6f2851f6d438b43f20d320a61513d08",
-}
 
-# This short launcher carries identifiers and expected digests only. The
-# application code runs from the robot's previously installed collector release.
+# Select once after remote identity and helper verification. The installed
+# preflight checks this same pair both before and after operator confirmation.
 REMOTE_BOOTSTRAP = r"""
 import hashlib
 import json
@@ -77,7 +71,9 @@ def run():
                 checked_motor_family(installed)
         except (KeyError, TypeError, yaml.YAMLError):
             raise ValueError("无法确认 Deploy 电机类型") from None
-    namespace = dict(globals(), __name__="__main__",
+    driver = reviewed_lro_sources(ROOT, allow_crlf=True)
+    print("LRO 驱动源码已核对，匹配 " + ("Motors 2.3.4" if driver == MOTORS_234 else "旧版基准"), flush=True)
+    namespace = dict(globals(), __name__="__main__", DRIVER_SOURCE_SHA256=driver,
                      RUNTIME_HELPER_PATH=str(scripts / "calibration_runtime.py"),
                      RUNTIME_HELPER_BYTES=sources["calibration_runtime.py"])
     exec(compile(sources["calibration_preflight.py"], str(scripts / "calibration_preflight.py"), "exec"), namespace)
@@ -118,7 +114,6 @@ def preflight_parameters(robot_id, dof=24):
         "DOF": dof,
         "EXPECTED_COUNTS": [7, 7, 5, 5] if dof == 24 else [7, 7, 7, 7],
         "ROBOT_ID": robot_id,
-        "DRIVER_SOURCE_SHA256": CALIBRATION_DRIVER_SOURCE_SHA256,
         "RUNTIME_RECEIPT": CALIBRATION_RUNTIME_RECEIPT,
     }
 
@@ -150,8 +145,9 @@ def remote_calibration_script(robot_id, dof=24, *, rp=False):
         name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
         for name in ("calibration_preflight.py", "calibration_runtime.py")
     }
+    selector = Path(__file__).with_name("lro_calibration.py").read_text(encoding="utf-8")
     return "\n".join(f"{name} = {json.dumps(value, ensure_ascii=True)}"
-                     for name, value in constants.items()) + "\n" + REMOTE_BOOTSTRAP
+                     for name, value in constants.items()) + "\n" + selector + "\n" + REMOTE_BOOTSTRAP
 
 
 def _existing_path(value, label):

@@ -11,8 +11,10 @@ import math
 from pathlib import Path
 
 if __package__:
+    from . import lro_calibration as lro
     from .postzero_reader import HIP_INTERFACE, HIP_ROBOT, HIP_ZERO, RP134_ROBOT, RP134_ZERO, reviewed_text_digest
 else:  # In-memory SSH helper.
+    import lro_calibration as lro
     from postzero_reader import HIP_INTERFACE, HIP_ROBOT, HIP_ZERO, RP134_ROBOT, RP134_ZERO, reviewed_text_digest
 
 
@@ -38,10 +40,6 @@ _SOURCE_SHA256 = {
         "d21b68e790bba2fef5a1f33a12fa1a4e1a172c6a54f179ed9de36b8d0ff09eec",
     "src/inference/src/utils/close_chain_mapping.hpp":
         "307b15fead0ad19176b21d91a4ea0495d5f632ddcd478f75373661ee16bcfdab",
-    "src/motors/src/drivers/lro/lro_motor_driver.cpp":
-        "0d593b397b1071dde3642aaab6c79a3e8883206a47e8cc1a02a195ef7a1f3885",
-    "src/motors/src/drivers/lro/lro_motor_driver.hpp":
-        "ba9c9192ba95737f48c546c7c799cdaae6f2851f6d438b43f20d320a61513d08",
 }
 # The pinned 103d0f policy-gain configuration has been identified offline,
 # but the changed RobotInterface lifecycle and gain path lack hardware/closed-
@@ -173,8 +171,14 @@ def version_bound_mapping(dof, motors=None, *, root=None, configuration_sha256=N
                 if (not source.is_relative_to(base) or not source.is_file()
                         or hashlib.sha256(source.read_bytes()).hexdigest() != expected):
                     raise ValueError("标定映射源码/配置SHA256不符：" + relative)
+            driver = lro.reviewed_lro_sources(base)
+            if not inspection and driver != lro.LEGACY:
+                raise ValueError("新版 LRO 驱动仅支持已核对的标定检查和观测")
         except (OSError, RuntimeError, TypeError) as error:
             raise ValueError("标定映射源码/配置缺失或无法只读核对") from error
+    else:
+        driver = lro.LEGACY
+    sources.update(driver)
     # Copy nested constants so callers cannot mutate the frozen profile.
     robot = json.loads(json.dumps(profile["robot"]))
     joint_names, deploy_names = _names(dof, True), _names(dof)
@@ -280,7 +284,11 @@ def encoder_observation_mapping(dof, motors, root, *, allow_crlf=False):
         bound = _encoder_observation_binding(
             version_bound_mapping(dof, motors, configuration_sha256=zero),
             policy_gains=robot_digest == _UNVERIFIED_POLICY_CONFIG_SHA256[dof])
-        for relative, expected in bound["source_sha256"].items():
+        sources = bound["source_sha256"]
+        sources.update(lro.reviewed_lro_sources(base, allow_crlf=allow_crlf))
+        for relative, expected in sources.items():
+            if relative in lro.LEGACY:
+                continue  # Already checked together, including the header.
             if _encoder_source_digest(base, relative, (expected,), allow_crlf=allow_crlf) != expected:
                 raise ValueError("编码器映射源码/配置SHA256不符：" + relative)
     except (OSError, RuntimeError, TypeError) as error:
@@ -293,9 +301,12 @@ def _expected_binding(dof, sources):
     zero_path = _profile(dof)["zero_config_path"]
     if not isinstance(sources, dict):
         raise ValueError("缺少标零配置来源")
-    if sources.get(zero_path) in (RP134_ZERO[dof], HIP_ZERO[dof]):
-        return version_bound_mapping(dof, configuration_sha256=sources[zero_path])
-    return version_bound_mapping(dof)
+    zero = sources.get(zero_path)
+    revision = zero if zero in (RP134_ZERO[dof], HIP_ZERO[dof]) else None
+    expected = version_bound_mapping(dof, configuration_sha256=revision)
+    if sources.get(lro.CPP) == lro.MOTORS_234[lro.CPP]:
+        expected["source_sha256"].update(lro.MOTORS_234)
+    return expected
 
 
 def _validated(mapping, *, expected=None):

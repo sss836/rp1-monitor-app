@@ -56,6 +56,7 @@ def helper_source(mode):
     if mode == "joint_monitor":
         root = Path(__file__).parent
         support = {"postzero_reader": source,
+                   "lro_calibration": (root / "lro_calibration.py").read_text(encoding="utf-8"),
                    "calibration_mapping": (root / "calibration_mapping.py").read_text(encoding="utf-8")}
         monitor = (root / "joint_angle_monitor.py").read_text(encoding="utf-8")
         return (

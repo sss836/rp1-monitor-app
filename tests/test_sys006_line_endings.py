@@ -6,6 +6,7 @@ import yaml
 
 from rp1_monitor import calibration_mapping as mapping
 from rp1_monitor import joint_angle_monitor as monitor
+from rp1_monitor import lro_calibration as lro
 from rp1_monitor import postzero_reader as reader
 
 
@@ -16,7 +17,8 @@ def digest(data):
 @pytest.mark.parametrize("dof", [24, 28])
 @pytest.mark.parametrize("revision", ["legacy", "RP1.3.4", "encoder-only"])
 @pytest.mark.parametrize("eol", ["lf", "crlf", "mixed"])
-def test_read_only_binding(tmp_path, monkeypatch, dof, revision, eol):
+@pytest.mark.parametrize("driver", [lro.LEGACY, lro.MOTORS_234], ids=["old", "2.3.4"])
+def test_read_only_binding(tmp_path, monkeypatch, dof, revision, eol, driver):
     profile = mapping._profile(dof)
     modern = revision == "RP1.3.4"
     policy = revision == "encoder-only"
@@ -26,7 +28,7 @@ def test_read_only_binding(tmp_path, monkeypatch, dof, revision, eol):
     canonical = digest(raw)
     zero, robot = profile["zero_config_path"], profile["robot_config_path"]
     interface = "src/inference/src/robot_interface.cpp"
-    files = {name: ("// " + name + "\n// reviewed\n").encode() for name in mapping._SOURCE_SHA256}
+    files = {name: ("// " + name + "\n// reviewed\n").encode() for name in mapping._SOURCE_SHA256 | driver}
     files.update({zero: raw, robot: b"# robot\nmotors: {}\n"})
     for name, data in files.items():
         path = tmp_path / name
@@ -39,6 +41,8 @@ def test_read_only_binding(tmp_path, monkeypatch, dof, revision, eol):
         monkeypatch.setitem(profile, "zero_config_sha256", canonical)
     for name in mapping._SOURCE_SHA256:
         monkeypatch.setitem(mapping._SOURCE_SHA256, name, digest(files[name]))
+    for name in driver:
+        monkeypatch.setitem(driver, name, digest(files[name]))
     if modern:
         monkeypatch.setitem(mapping.RP134_ROBOT, dof, digest(files[robot]))
         monkeypatch.setattr(mapping, "_RP134_ROBOT_INTERFACE_SHA256", digest(files[interface]))
@@ -57,6 +61,19 @@ def test_read_only_binding(tmp_path, monkeypatch, dof, revision, eol):
     assert bound["source_sha256"] == {
         name: digest(data) for name, data in files.items() if not policy or name != zero
     }
+    row = bound["rows"][0]
+    assert isinstance(mapping.encoder_joint_angle(bound, row["name"], {row["motor_index"]: 0.0}), float)
+    if not policy and eol == "lf":
+        verified = mapping.version_bound_mapping(dof, motors, root=tmp_path, configuration_sha256=canonical,
+                                                 inspection=True)
+        assert verified["source_sha256"] == bound["source_sha256"]
+        assert len(mapping.logical_to_motor([0.0] * dof, verified)) == dof
+        if driver is lro.MOTORS_234:
+            with pytest.raises(ValueError, match="LRO"):
+                mapping.version_bound_mapping(dof, motors, root=tmp_path, configuration_sha256=canonical)
+            verified["source_sha256"][lro.HPP] = lro.LEGACY[lro.HPP]
+            with pytest.raises(ValueError, match="source_sha256"):
+                mapping.logical_to_motor([0.0] * dof, verified)
     assert original == {name: (tmp_path / name).read_bytes() for name in files}
     if eol != "lf":
         with pytest.raises(ValueError):

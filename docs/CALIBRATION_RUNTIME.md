@@ -1,5 +1,13 @@
 # 标零前的驱动构建与检查
 
+## Motors 2.3.4 与旧版 LRO
+
+从上位机 `0.4.6+20261221.4` 起，SYS-005 标零预检、SYS-006 只读复查和原生标定检查支持 [Deploy f689e1c3](https://github.com/Roboparty/roboparty_deploy/commit/f689e1c3379d7e009510e31959b70b99aab9c4cf) 选择的 [Motors 2.3.4](https://github.com/Roboparty/roboparty_motors/tree/015ebe2340d9dfea4e1ddfa2c278378514ae584b/src/drivers/lro)，并保留[旧版基准](https://github.com/Roboparty/roboparty_motors/tree/a5c930a06a1648c2bc15c2c83ad0512ee9185258/src/drivers/lro)。标零终端显示匹配的 LRO 源码基准。该信息不能证明整个软件包的版本、电机固件版本或实机标定结果。
+
+上位机按整组 SHA-256 核对 `lro_motor_driver.cpp` 和 `lro_motor_driver.hpp`。新组摘要前缀分别为 `7665990ea5bc` 和 `6464feb48f82`，旧组为 `0d593b397b10` 和 `ba9c9192ba95`。如提示混用或修改，请核对两个文件是否来自同一份已审查的 Motors 源码，并核对对应构建产物。现场确认前后须保持同一组。机器人端两个预检工具的内容和校验值沿用上一版，已有匹配工具无需为本次升级重装。
+
+2.3.4 增加普通 CAN 支持，LRO 构建增加 `motors_can` 依赖。已核对 CAN-FD 的位置偏移、反馈解析、标零指令和八槽批量 MIT 编码，原有 SocketCAN FD 与 Python 绑定源文件未变。本次仅适配 24/28 轴四路 CAN-FD LRO 标定，未开放普通 CAN、其他轨迹或限位动作。新旧驱动的源码、产物与构建记录仍需一致。离线文件核对不能代替现场验证。
+
 ## 标定检查中的只读核验
 
 在“标定检查”点击“连接并核对”时，上位机优先验证已有的 `runtime-build.json`。记录确实不存在且当前 Deploy 是 colcon 独立安装时，直接核查最近一次构建的结束事件、依赖包状态、CMake 路径、安装清单、源码和二进制指纹。使能前会再次核对。仅在当前会话内复用核对结果，不安装、不编译、不写入记录。已有记录无效、布局混用、构建失败或文件改变时继续阻止操作。核验阶段退出只说明本次没有发送使能指令，不能证明电机已失能。
