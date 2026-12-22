@@ -40,17 +40,16 @@ from .desktop_urdf_guide import UrdfJointGuide
 from .logging_setup import new_incident, scrub
 from .manual_calibration_check import MAX_ENCODER_FRAME_GAP_S, validate_report
 from .software_zero import (
-    ARM_TRIM_NM,
     ELBOW_DAMP_S,
     ELBOW_NAMES,
-    ELBOW_TRIM_DEG,
     ELBOW_UNLOAD_S,
     zero_limit_issue,
 )
 from .zero_review import TOLERANCE_DEG, angle_text, joint_title, within_tolerance
 
 _TRIM_STATUS = {'settling': '等待稳定', 'near_zero': '保持', 'backoff': '回退', 'opposite': '方向待核对',
-                'outside': '偏差过大，未修正', 'blocked': '响应不足，暂停修正', 'limit': '已达修正上限',
+                'outside': '实测偏差异常，暂停修正', 'blocked': '响应不足，等待跟随', 'limit': '已达关节限位',
+                'probing': '缓慢修正，核对跟随', 'oscillating': '反复越过零位，暂停修正',
                 'adjusting': '修正中', 'waiting': '等待同步反馈', 'frozen': '保持原补偿', 'unloading': '缓降中'}
 
 _STATUSES = {'pending': '未测', 'active': '检查中', 'passed': '合格', 'failed': '不合格（本轮保留）',
@@ -1207,8 +1206,8 @@ class ManualCalibrationDialog(QDialog):
             f'当前偏差最大为 {joint_title(binding["joint_names"][joint])}，{math.degrees(actual[joint]):+.2f}°。\n'
             f'从实测姿态开始，使用 Deploy 的 Kp/2.5、Kd 原值，全身目标在 {DEPLOY_RESET_DURATION_S:g} 秒内同步移至软件 0°。\n'
             f'轨迹结束恢复完整 Kp。缓降前全身实测软件角均须在 ±{TOLERANCE_DEG:g}° 内，超差时仍可缓降和失能。\n'
-            f'保持时全身逐轴补偿，双肘最多 {ELBOW_TRIM_DEG:g}°、肩部 6°、其他关节 3°，受增益和限位约束。'
-            f'肩肘确认跟随后补偿指令折算上限可达 {ARM_TRIM_NM:g} N·m。请确保工装固定、双手空载、全身无干涉。\n'
+            f'保持时按实测反馈逐轴调整命令角，进入 ±{TOLERANCE_DEG:g}° 后保持。'
+            '命令可超过原补偿上限。无跟随或达到关节限位时暂停增加补偿，电机仍使能。发现异常请立即停止并失能。\n'
             f'正常结束时双肘用 {ELBOW_UNLOAD_S:g} 秒逐渐卸力，再保留 {ELBOW_DAMP_S:g} 秒阻尼后请求失能。红色停止跳过缓降。\n'
             '请确认关节映射正确、整机直立固定、定位销已移除、双手空载、前臂下落无干涉、人员远离且急停可用。\n'
             '可随时停止并失能。不写硬件零位，不自动判定刻线对齐。确认开始？',
@@ -1292,7 +1291,10 @@ class ManualCalibrationDialog(QDialog):
         phase = f"复位轨迹 {event['progress']:.0%}"
         if holding:
             phase = f'持续保持 · ±{TOLERANCE_DEG:g}° 内 {len(angles)-outside}/{len(angles)} 轴 · '
-            phase += f'{outside} 轴超差，{states.count("adjusting")} 轴修正中' if outside else '请目视核对刻线'
+            adjusting = states.count("adjusting") + states.count("probing")
+            phase += f'{outside} 轴超差，{adjusting} 轴修正中' if outside else '请目视核对刻线'
+            if any(s in ("blocked", "limit", "outside", "oscillating", "opposite") for s in states):
+                phase += ' · 存在暂停轴，仍使能，异常请立即停止并失能'
         if self._pending:
             phase = '已请求双肘缓降，仍使能'
         peak = event['tracking_peak']

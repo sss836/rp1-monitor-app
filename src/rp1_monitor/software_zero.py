@@ -15,37 +15,33 @@ else:
     from manual_check_plan import builtin_manual_plan
 
 
-# Limit the additional spring command as well as the angle. Neither is a
-# measurement of available joint torque. No feedforward is added on top.
-ELBOW_TRIM_DEG = 14.0
-TRIM_NM = 2.5
-ARM_TRIM_NM = 3.0
+# Kp times the change in command is not a measured joint torque.
+ZERO_TOLERANCE_DEG = .5
 TRIM_RATE_NM_S = .5
 ELBOW_TRIM_RATE_DEG_S = 2.0
 ELBOW_UNLOAD_S = 6.0
 ELBOW_DAMP_S = 1.0
 ELBOW_NAMES = ("left_elbow_joint", "right_elbow_joint")
 TRIM_STATES = ("settling", "near_zero", "backoff", "opposite", "outside", "blocked",
-               "limit", "adjusting", "waiting", "frozen", "unloading")
+               "limit", "adjusting", "waiting", "frozen", "unloading", "probing", "oscillating")
 
 
-def trim_degrees(name):
-    if name in ELBOW_NAMES:
-        return ELBOW_TRIM_DEG
-    return 6. if "_shoulder_" in name else 3.
-
-
-def valid_elbow_trim(values):
-    return (isinstance(values, list) and len(values) == 2
-            and all(type(v) in (float, int) for v in values)
-            and 0 <= values[0] <= ELBOW_TRIM_DEG and -ELBOW_TRIM_DEG <= values[1] <= 0)
+def valid_elbow_trim(values, dof):
+    if not valid_zero_angles(values, 2) or not values[0] >= 0 >= values[1]:
+        return False
+    plan = builtin_manual_plan(dof)
+    left, right = (plan["original_ranges_rad"][plan["joint_names"].index(n)] for n in ELBOW_NAMES)
+    return values[0] <= round(math.degrees(left[1]), 8) and values[1] >= round(math.degrees(right[0]), 8)
 
 
 def valid_joint_trim(values, dof, elbows):
-    if not valid_zero_angles(values, dof) or not valid_elbow_trim(elbows):
+    if (not valid_zero_angles(values, dof) or not valid_zero_angles(elbows, 2)
+            or not elbows[0] >= 0 >= elbows[1]):
         return False
-    names = builtin_manual_plan(dof)["joint_names"]
-    return (all(abs(v) <= trim_degrees(n) for v, n in zip(values, names, strict=True))
+    plan = builtin_manual_plan(dof)
+    names = plan["joint_names"]
+    return (all(round(math.degrees(lo), 8) <= v <= round(math.degrees(hi), 8)
+                for v, (lo, hi) in zip(values, plan["original_ranges_rad"], strict=True))
             and [values[names.index(n)] for n in ELBOW_NAMES] == elbows)
 
 
@@ -56,10 +52,11 @@ class JointSupport:
         self.joint, self.motor = row["joint_index"], row["motor_index"]
         self.motors = row["motor_indices"]
         self.elbow = down is not None
-        self.arm = self.elbow or "_shoulder_" in row["name"]
         self.down = down or 1
         self.limits = limits
-        self.max_angle = math.radians(ELBOW_TRIM_DEG if self.elbow else trim_degrees(row["name"]))
+        # A gross residual after reset is not a trim request. This checks
+        # the measured pose only, never the accumulated command.
+        self.abnormal = math.radians(15. if self.elbow else 6. if "_shoulder_" in row["name"] else 3.)
         # Reserve space for pitch and roll acting simultaneously. The final
         # coupled motor commands are independently checked after inverse kinematics.
         self.kp = kp * len(self.motors)
@@ -70,6 +67,10 @@ class JointSupport:
         self.level = 0.0
         self.samples = []
         self.initial_sag = None
+        self.confirmed_level = 0.
+        self.slow_response = False
+        self.last_side = 0
+        self.reversals = 0
         self.status = "settling"
         self.received = None
 
@@ -104,50 +105,64 @@ class JointSupport:
             return
         values = [v for _, v in window]
         span = max(values) - min(values)
-        if abs(angle) <= math.radians(.15):
+        tolerance = math.radians(ZERO_TOLERANCE_DEG)
+        if abs(angle) <= tolerance:
+            if all(abs(v) <= tolerance for v in values):
+                self.last_side = self.reversals = 0
             self.status = "near_zero"
             return
+        # A slowly following or sticky joint can move in bursts. Let that
+        # motion settle; do not keep adding command during a breakaway.
+        if self._probing():
+            self.slow_response = True
+        quiet = self.initial_sag is None or self.slow_response
+        if span > math.radians(.2 if quiet else 1.):
+            self.status = "blocked" if self.level >= self.confirmed_level + self.margin - 1e-9 else "settling"
+            return
+        side = math.copysign(1., angle)
+        if self.last_side and self.last_side != side:
+            self.reversals += 1
+        self.last_side = side
+        if self.reversals >= 3:
+            self.status = "oscillating"
+            return
         if not self.elbow and self.level == 0.:
-            self.down = math.copysign(1., angle)
+            self.down = side
         sag = angle * self.down
         if sag < 0:
             self.level = max(0., self.level - min(self.rate, -sag) * dt)
+            self.confirmed_level = min(self.confirmed_level, self.level)
             self.status = "backoff" if self.level else "opposite"
             if not self.level:
                 self.initial_sag = None
                 window.clear()
             return
-        if sag > (math.radians(15) if self.elbow else self.max_angle):
+        if sag > self.abnormal:
             self.status = "outside"
             return
         if self.initial_sag is None:
-            if span > math.radians(.2):
-                self.status = "settling"
-                return
-            self.initial_sag = sag
-            travel = self.limits[1] if self.down < 0 else -self.limits[0]
-            nominal = math.radians(12.) if self.elbow else self.max_angle
-            self.limit = min(nominal, TRIM_NM / self.kp, travel)
-            # Only a load already observed at full gain can justify more
-            # correction. Never grant extra travel to a stationary joint.
-            self.follow_limit = self.limit
-            if self.arm:
-                self.follow_limit = min(self.max_angle, ARM_TRIM_NM / self.kp, travel, self.initial_sag)
-        # Allow breakaway against static friction. Further travel must be
-        # earned by actual motion toward zero, never by time or oscillations.
-        improvement = self.initial_sag - sag
-        if self.level >= self.limit - 1e-9 and improvement >= .8 * self.limit:
-            self.limit = max(self.limit, self.follow_limit)
-        remaining = self.margin + improvement - self.level
-        if improvement < -math.radians(.5) or remaining <= 1e-9:
+            self.initial_sag = self.best_sag = sag
+            self.travel = self.limits[1] if self.down < 0 else -self.limits[0]
+        # Only sustained, new progress toward zero renews the allowance for
+        # unconfirmed movement. A repeated plateau or oscillation earns none.
+        worst = max(v * self.down for v in values)
+        if self.best_sag - worst >= math.radians(.05):
+            self.best_sag = worst
+            net = self.initial_sag - self.best_sag
+            # A soft response counts, but a tiny improvement must not
+            # replenish an entire probe. Never bank credit before commanding.
+            self.confirmed_level = min(self.level, 2 * net)
+        remaining = self.confirmed_level + self.margin - self.level
+        if sag > self.best_sag + math.radians(.5) or remaining <= 1e-9:
             self.status = "blocked"
-        elif self.level >= self.limit:
+        elif self.level >= self.travel:
             self.status = "limit"
-        elif span > math.radians(1):
-            self.status = "settling"
         else:
-            self.level = min(self.limit, self.level + min(remaining, min(self.rate, sag) * dt))
-            self.status = "adjusting"
+            self.level = min(self.travel, self.level + min(remaining, min(self.rate, sag) * dt))
+            self.status = "probing" if self._probing() else "adjusting"
+
+    def _probing(self):
+        return self.level - self.confirmed_level > .4 * self.margin
 
 
 class ElbowSupport(JointSupport):
@@ -367,9 +382,7 @@ class SoftwareZero:
         for pair in self.binding["closed_chain_pairs"]:
             for m in pair["motor_indices"]:
                 change = abs(target[m] - self.target[m])
-                offset = abs(target[m] - self.base_target[m])
-                if (offset > min(math.radians(3.), TRIM_NM / self.hold_kp[m]) + 1e-9
-                        or change > min(math.radians(1.), TRIM_RATE_NM_S / self.hold_kp[m]) * dt + 1e-9):
+                if change > min(math.radians(1.), TRIM_RATE_NM_S / self.hold_kp[m]) * dt + 1e-9:
                     raise ValueError("踝部联动补偿超出电机指令范围，已中止全身归零")
         return target
 
@@ -439,6 +452,5 @@ class SoftwareZero:
         if progress == 1:
             # Holding describes the command only. The measured pose remains independent.
             self.phase, self.holding_since = "hold", now
-            self.base_target = target[:]
             return target, self.hold_kp, self.kd
         return target, self.moving_kp, self.kd

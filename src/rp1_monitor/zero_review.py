@@ -1,9 +1,9 @@
 """SYS-006 inspection of measured logical angles, independent of motion control."""
 
 from .manual_check_plan import builtin_manual_plan
-from .software_zero import valid_zero_angles
+from .software_zero import ZERO_TOLERANCE_DEG, valid_zero_angles
 
-TOLERANCE_DEG = 0.5
+TOLERANCE_DEG = ZERO_TOLERANCE_DEG
 _LABELS = {'hip': '髋', 'knee': '膝', 'ankle': '踝', 'waist': '腰',
            'shoulder': '肩', 'elbow': '肘', 'wrist': '腕'}
 

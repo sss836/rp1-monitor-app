@@ -65,7 +65,7 @@ def test_simulated_gravity_hold_and_gravity_driven_release(dof, right):
         if i >= 950:
             assert zero.phase == "lowering" and zero.tracking_peak == peak
             assert zero.review_angles == pytest.approx(before, abs=1e-6)
-            assert abs(before[17]) < .2 and abs(before[right]) < .2
+            assert abs(before[17]) <= .5 and abs(before[right]) <= .5
         for j, (m, down) in enumerate(arms):
             trim = zero.elbow_trim_deg[j]
             if i >= 200:
@@ -128,8 +128,104 @@ def test_position_trim_with_simulated_static_friction_and_motion_feedback(down, 
             if previous*speed < 0:
                 speed = 0.
             x += .001 * speed
-    assert abs(math.degrees(x)) < 1.5
-    assert e.status == "limit" and e.level == pytest.approx(2.5 / 12.5)
+    assert abs(math.degrees(x)) <= .5
+    assert e.status == "near_zero"
+
+
+@pytest.mark.parametrize("down", [-1, 1])
+def test_delayed_elbow_feedback_crosses_previous_plateaus_and_holds(down):
+    # Synthetic load curves through the two observed points, not a hardware replay.
+    row = dict(joint_index=17, motor_index=17, motor_indices=[17], sign=1)
+    e = ElbowSupport(row, down, 12.5, (-1.6, 1.6))
+    plateau, residual = (4.61, 9.61) if down < 0 else (11.46, 1.92)
+    crossed = False
+    stable = []
+    for i in range(1400):
+        command = math.degrees(e.level)
+        if down < 0:
+            # Stuck at first. Breakaway during the last part of the probe.
+            # Then stay still until the command has exceeded the old plateau.
+            sag = 10.22 - min(.61, max(0., command - 3.3)) - .95 * max(0., command - 4.9)
+        else:
+            sag = 10.38 - (10.38 - residual) * min(command / plateau, 1.) - .55 * max(0., command - plateau)
+        if abs(command - plateau) < .025:
+            assert sag == pytest.approx(residual, abs=.025)
+            crossed = True
+        e.update(math.radians(down*sag), i/50, .02)
+        assert abs(math.degrees(e.level) - command) <= .040001
+        if i >= 1300:
+            assert abs(sag) <= .5 and e.status == "near_zero"
+            stable.append(e.level)
+    assert crossed and len(set(stable)) == 1
+    assert math.degrees(e.level) > plateau
+
+
+def test_stalled_command_needs_real_progress_and_never_renews_on_noise():
+    row = dict(joint_index=17, motor_index=17, motor_indices=[17], sign=1)
+    e = ElbowSupport(row, -1, 12.5, (-1.6, 1.6))
+    for i in range(700):
+        angle = -10. if i < 200 else -10. + .02 * (-1)**i
+        e.update(math.radians(angle), i/50, .02)
+        if i >= 200:
+            assert e.status == "blocked" and math.degrees(e.level) == pytest.approx(4.)
+    # A genuine delayed response renews progress, not a one-frame jump.
+    e.update(math.radians(-9.), 14., .02)
+    assert math.degrees(e.level) == pytest.approx(4.)
+    for i in range(701, 750):
+        e.update(math.radians(-9.), i/50, .02)
+    assert math.degrees(e.level) > 4.
+    for i in range(750, 1250):
+        e.update(math.radians(-9.), i/50, .02)
+    assert e.status == "blocked" and math.degrees(e.level) == pytest.approx(6.)
+
+
+def test_deploy_hold_tolerance_and_repeated_overshoot():
+    row = dict(joint_index=17, motor_index=17, motor_indices=[17], sign=1)
+    e = ElbowSupport(row, -1, 12.5, (-1.6, 1.6))
+    for i in range(101):
+        e.update(math.radians(-.5 if i < 50 else .5), i/50, .02)
+        assert e.level == 0.
+    for i in range(101, 300):
+        e.update(math.radians(-1. if (i//50) % 2 == 0 else 1.), i/50, .02)
+    assert e.status == "oscillating"
+    frozen = e.level
+    for i in range(300, 401):
+        e.update(math.radians(-1.), i/50, .02)
+    assert e.level == frozen
+
+
+@pytest.mark.parametrize("dof", [24, 28])
+def test_feedback_can_drive_beyond_old_caps_including_paired_ankle(dof):
+    b, _ = simulated(dof)
+    zero_pose = [0.]*dof
+    indices = [0, 4, 14, 17, b["joint_names"].index("right_elbow_joint")]
+    residuals = [2.8, -2.8, 5.5, -14., 14.]
+    q = zero_pose[:]
+    for j, angle in zip(indices, residuals, strict=True):
+        q[j] = math.radians(angle)
+    pos = mapping.logical_to_motor(q, b)
+    zero = SoftwareZero(b, reader.HIP_ZERO[dof], pos, zero_pose, 0.,
+                        profile=dict(kp=[12.5]*dof, kd=[.75]*dof))
+    for i in range(1201):
+        t = i/50
+        target, _, _ = zero.step(t, pos, zero_pose, feedback_times=[t]*dof)
+        if i >= 200:
+            # A compliant response to the physical motor targets.
+            logical, _ = mapping.motor_to_logical(target, zero_pose, b)
+            for j, angle in zip(indices, residuals, strict=True):
+                q[j] = math.radians(angle) + .7 * logical[j]
+            pos = mapping.logical_to_motor(q, b)
+    trims = zero.joint_trim_deg
+    assert all(abs(trims[j]) > old for j, old in zip(indices, (3, 3, 6, 14, 14), strict=True))
+    assert max(map(abs, q)) <= math.radians(.5)
+    assert zero.feedback_target == zero_pose
+    zero.release_requested = True
+    zero.step(24.02, pos, zero_pose, feedback_times=[24.02]*dof)
+    event = dict(type="state", state="disabled", zero_angles_deg=zero.review_angles,
+                 elbow_trim_deg=zero.review_trim_deg, joint_trim_deg=zero.review_joint_trim_deg,
+                 elbow_release_complete=True, disable_sent=True, hardware_stop_verified=False,
+                 session_id=str(uuid4()), source_kind="hardware")
+    assert transport.validate_event(json.dumps(event), event["session_id"], dof) == event
 
 
 def test_elbow_trim_respects_deploy_limit_and_is_independent():
@@ -628,7 +724,7 @@ def test_session_requires_confirmation_and_disables(monkeypatch, end):
         packet = dict(data[-1], session_id=session_id, source_kind="hardware")
         assert transport.validate_event(json.dumps(packet), session_id, 28) == packet
         for change in [dict(angles_deg=[]), dict(angles_deg=[float('nan')]*28), dict(progress=.9),
-                       dict(joint_trim_deg=[0.]*27), dict(joint_trim_deg=[3.1]+[0.]*27),
+                       dict(joint_trim_deg=[0.]*27), dict(joint_trim_deg=[200.]+[0.]*27),
                        dict(joint_status=["unknown"]*28), dict(joint_status=[]),
                        dict(targets_deg=[]), dict(targets_deg=[1.]*28),
                        dict(elbow_trim_deg=[12.1, 0]), dict(elbow_trim_deg=[0, 1.]), dict(elbow_trim_deg=[0]),
@@ -701,7 +797,7 @@ def test_sys006_receipt_and_review_are_separate_and_bound(tmp_path, dof):
                    angles_deg=[-.5, .5] + [.1]*(dof-2), elbow_trim_deg=[9., -8.], reason="")
     for change in (dict(angles_deg=[.1]), dict(angles_deg=[float("inf")]*dof), dict(hold_seen=False), dict(source_kind="simulated"),
                    dict(manual_disable_requested=False), dict(cancelled=True), dict(release_seen=False),
-                   dict(elbow_release_complete=False), dict(elbow_trim_deg=[0., 1.])):
+                   dict(elbow_release_complete=False), dict(elbow_trim_deg=[0., 1.]), dict(elbow_trim_deg=[200., 0.])):
         with pytest.raises(ValueError):
             store.save_software_zero(dict(attempt, **change))
     peak = dict(joint_index=0, target_deg=19., actual_deg=25.5)

@@ -1367,7 +1367,7 @@ class FactoryStore:
         if angles is not None and (not valid_zero_angles(angles, dof)
                 or attempt.get("hold_seen") is not True or attempt.get("manual_disable_requested") is not True
                 or attempt.get("release_seen") is not True or attempt.get("elbow_release_complete") is not True
-                or not valid_elbow_trim(attempt.get("elbow_trim_deg"))
+                or not valid_elbow_trim(attempt.get("elbow_trim_deg"), dof)
                 or attempt.get("cancelled") or attempt["reason"]):
             raise ValueError("归零结束反馈无效，请复核实际记录")
         receipt = {k: str(UUID(str(attempt[k]))) for k in ("session_id", "stream_id", "run_id")}
