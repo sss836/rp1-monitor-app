@@ -18,7 +18,6 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -57,7 +56,6 @@ CREATE TABLE IF NOT EXISTS ledger_clock (
 CREATE TABLE IF NOT EXISTS ledger_robot_archive (
     robot_id TEXT PRIMARY KEY, sample TEXT, archive_id TEXT, os_instance_id TEXT, hw_fingerprint TEXT,
     checked_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ledger_status (
     sample TEXT NOT NULL, side TEXT NOT NULL, at TEXT NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL,
     PRIMARY KEY(sample, side));
@@ -377,12 +375,7 @@ def last_status(store, sn):
 def origin_of(store):
     """The desktop's station id; without one, a random id kept for this installation."""
     station = store.report_settings().get("station_id")
-    if station:
-        return station[:120]
-    ensure(store)
-    with store.lock, store.db:
-        store.db.execute("INSERT OR IGNORE INTO ledger_meta VALUES('origin',?)", ("desktop-" + uuid.uuid4().hex[:12],))
-        return store.db.execute("SELECT value FROM ledger_meta WHERE key='origin'").fetchone()[0]
+    return station[:120] if station else store.desktop_origin
 
 
 def robot_step(store, context, sn, entries, *, exchange=station_ledger):

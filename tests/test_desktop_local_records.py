@@ -6,12 +6,14 @@ from rp1_monitor.desktop_local_records import BatchVerification, LocalRecordsPag
 from rp1_monitor.local_records import RecordSummary
 
 
-def test_missing_station_explains_preview_failure_and_disables_evidence_retry(tmp_path, monkeypatch):
+def test_missing_station_uses_stable_desktop_id_without_changing_settings(tmp_path, monkeypatch):
     from contextlib import closing
 
     from PySide6.QtWidgets import QDialog
 
     from rp1_monitor.factory_store import FactoryStore
+    from rp1_monitor.factory_trace_upload import read_trace
+    from rp1_monitor.ledger_sync import origin_of
 
     app = QApplication.instance() or QApplication([])
     with closing(FactoryStore(tmp_path / "private")) as store:
@@ -31,13 +33,26 @@ def test_missing_station_explains_preview_failure_and_disables_evidence_retry(tm
         page.grid.selectRow(0)
         assert not page.retry_button.isEnabled()
         page.retry_button.click()
+        sources = []
+
+        def preview(dialog):
+            from pathlib import Path
+
+            _, item = dialog.entries[0]
+            sources.append(item["source_id"])
+            path = Path(item["path"])
+            assert read_trace(path, path.read_bytes())
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(BatchVerification, "exec", preview)
         page.submit_one()
-        assert "上位机编号" in page.status.text() and "保存编号" in page.status.text()
-        assert "诊断编号" in page.status.text() and "无法冻结" not in page.status.text()
-        assert list((tmp_path / "reports").glob("*.csv"))
+        page.submit_one()
+        assert sources == [origin_of(store)] * 2
+        assert sources[0].startswith("desktop-")
+        assert store.report_settings()["station_id"] == ""
         store.save_report_edits("", [], "PC-01")
-        monkeypatch.setattr(BatchVerification, "exec", lambda dialog: QDialog.DialogCode.Rejected)
         page.submit_one()
+        assert sources[-1] == "PC-01"
         assert page.status.text() == "已取消"
         page.request.assert_not_called()
         page.close()

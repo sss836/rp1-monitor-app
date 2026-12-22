@@ -764,6 +764,43 @@ class FactoryPanel(QScrollArea):
         self.notice.setText(f"当前SN：{self.sn or '未选择，请先打开SN'} · {code} · {entry['name']}。"
                             "已有结果与测试规则已带入，可编辑当前最终版、添加附件并导出。")
 
+    def _review_choice(self, row, verdict):
+        """Resolve only the selected row. Keep the actual draft until the write succeeds."""
+        summary = self.result_summary
+        key = row["row_key"]
+        draft = deepcopy(summary._drafts.get(self.sn, {}).get(key))
+        if not draft:
+            return verdict, {}
+        if (draft["source_token"], draft["edit_token"]) != (row["source_token"], row["edit_token"]):
+            selected = summary._review_drafts(self.sn, [draft], {
+                key: (row, "草稿对应的证据或已保存结果已更新，请核对最新记录。", True)
+            })
+            if not selected:
+                return None, {}
+            draft = selected[0]
+        fields = draft["fields"]
+        previous = fields.get("verdict")
+        if previous and previous != verdict:
+            dialog = QMessageBox(QMessageBox.Icon.Question, "确认本项结论",
+                                 f"{self.sn} · {key} {row['test_name']}\n"
+                                 f"草稿为「{previous}」，本次选择「{verdict}」。人员和备注会一并保留。",
+                                 parent=self)
+            chosen = dialog.addButton(f"采用本次「{verdict}」", QMessageBox.ButtonRole.AcceptRole)
+            use_draft = previous in {"通过", "不通过"} and verdict != "不适用"
+            keep = dialog.addButton(f"采用草稿「{previous}」" if use_draft else "查看草稿",
+                                    QMessageBox.ButtonRole.ActionRole)
+            cancel = dialog.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            dialog.setDefaultButton(cancel)
+            dialog.exec()
+            if dialog.clickedButton() == keep:
+                if not use_draft:
+                    self.show_case_result(row["case_code"])
+                    return None, {}
+                verdict = previous
+            elif dialog.clickedButton() != chosen:
+                return None, {}
+        return verdict, fields
+
     def confirm_motor_check(self, code, verdict):
         """Save the operator's final conclusion for this local motor check only."""
         summary = self.result_summary
@@ -776,10 +813,10 @@ class FactoryPanel(QScrollArea):
         if not sn or not row or not row.get("evidence"):
             self.notice.setText("请先打开对应SN，并读取电机固件 / 参数检查结果，再确认本项结论。")
             return
-        edit = deepcopy(summary._drafts.get(sn, {}).get(code, {
-            "row_key": code, "source_token": row["source_token"], "fields": {},
-        }))
-        edit.setdefault("edit_token", row.get("edit_token", 0))
+        verdict, fields = self._review_choice(row, verdict)
+        if not verdict or self.sn != sn:
+            return
+        edit = dict(row_key=code, source_token=row["source_token"], edit_token=row["edit_token"], fields=fields)
         if row.get("verdict") in {"通过", "不通过", "中断"} and row["verdict"] != verdict:
             from PySide6.QtWidgets import QInputDialog
 
@@ -820,8 +857,8 @@ class FactoryPanel(QScrollArea):
         if not row or row["sample_id"] != sn or row["model"] != f"{self.model.currentData()}轴":
             self.notice.setText("SN 或机型已变化，请重新打开样品核对。")
             return
-        if any(r["row_key"] in summary._drafts.get(sn, {}) for r in group):
-            self.notice.setText("本项有未保存的修改，请先在「测试结果与报告」保存或撤销草稿。")
+        verdict, fields = self._review_choice(row, verdict)
+        if not verdict or self.sn != sn or self.workbench.current_code != code:
             return
         if verdict == "不适用":
             if key != RUN or self.has_running_record():
@@ -844,13 +881,15 @@ class FactoryPanel(QScrollArea):
             self.notice.setText(f"{key} 结论未保存，{scrub(str(exc))}（诊断编号 {incident}）")
 
         def saved(_):
+            summary._drafts.get(sn, {}).pop(key, None)
             self.refresh_local()
             self.notice.setText(f"{sn} · {row['test_name']}已保存人工结论「{verdict}」，测试清单与报告已更新。")
 
         def save(review=None):
             if sn != self.sn or code != self.workbench.current_code or self.closing:
                 return
-            self._job(lambda: save_decision(self.store, sn, group, key, verdict, standing_review=review),
+            self._job(lambda: save_decision(self.store, sn, group, key, verdict, draft_fields=fields,
+                                            standing_review=review),
                       saved, on_error=failed, progress=f"正在保存 {key} 人工结论…")
 
         if key != "SYS-009":

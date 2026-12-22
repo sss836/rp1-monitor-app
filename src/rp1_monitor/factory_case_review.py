@@ -83,7 +83,7 @@ def _versions(group):
             for r in group}
 
 
-def save_decision(store, sn, group, key, verdict, *, standing_review=None):
+def save_decision(store, sn, group, key, verdict, *, draft_fields=None, standing_review=None):
     """Compare the entire visible case, including its children, inside the write lock."""
     code = key.split("/")[0]
     with store.lock, store.db:
@@ -92,16 +92,16 @@ def save_decision(store, sn, group, key, verdict, *, standing_review=None):
         latest = [r for r in current.values() if r["case_code"] == code]
         if _versions(group) != _versions(latest):
             raise ValueError("本项记录或子项已变化，请核对最新结果再选择")
-        if verdict == "不适用" and key == RUN and can_skip_run(latest):
-            fields = {"verdict": verdict}
-        else:
+        fields = {**(draft_fields or {}), "verdict": verdict}
+        if not (verdict == "不适用" and key == RUN and can_skip_run(latest)):
             options = available_decisions(latest)
             if key not in options or verdict not in {"通过", "不通过"}:
                 raise ValueError("本项当前不能直接确认，请核对测试记录")
             if verdict == "通过" and options[key]:
                 raise ValueError(options[key])
             note = f"本项人工确认：{verdict}。"
-            fields = {"verdict": verdict, "notes": "\n".join(filter(None, (current[key]["notes"], note)))}
+            notes = fields.get("notes", current[key]["notes"])
+            fields["notes"] = "\n".join(filter(None, (notes, note)))
         row = current[key]
         edit = dict(row_key=key, source_token=row["source_token"], edit_token=row["edit_token"], fields=fields)
         if standing_review:

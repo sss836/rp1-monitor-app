@@ -212,8 +212,29 @@ def test_workbench_answers_robot_questions_without_saving_legacy_stage(tmp_path,
         panel.show()
         app.processEvents()
         assert not panel.local_rows and all(rows()[k]["robot_summary"] for k in ("SYS-001", "SYS-005", "SYS-009", WALK))
+        summary = panel.result_summary
+        panel.show_case_result("SYS-009")
+        summary.fields["operator"].setText("张三")
+        summary.fields["notes"].setPlainText("现场备注")
+        panel.show_case_result("SYS-005")
+        summary.fields["verdict"].setCurrentText("通过")
+        summary.fields["notes"].setPlainText("标定备注")
+        panel.work_tabs.setCurrentIndex(0)
         choose("SYS-001", "通过")
+        assert wb.select_case("SYS-005")
+        choices = iter(["取消", "采用本次「不通过」"])
+
+        def resolve(dialog):
+            assert dialog.defaultButton().text() == "取消"
+            assert "采用草稿「通过」" in [b.text() for b in dialog.buttons()]
+            text = next(choices)
+            next(b for b in dialog.buttons() if b.text() == text).click()
+
+        monkeypatch.setattr(QMessageBox, "exec", resolve)
+        wb.review_buttons["SYS-005"]["不通过"].click()
+        assert rows()["SYS-005"]["verdict"] == "待复核" and summary.pending_count(robot.sn) == 2
         choose("SYS-005", "不通过")
+        assert "标定备注" in rows()["SYS-005"]["notes"] and summary.pending_count(robot.sn) == 1
         wb.select_case("SYS-010")
         assert not panel.motion_result_button.isVisible()
         choose(WALK, "通过")
@@ -229,6 +250,9 @@ def test_workbench_answers_robot_questions_without_saving_legacy_stage(tmp_path,
         assert not panel.local_rows
         monkeypatch.setattr(panel, "_motion_target", lambda **kw: (relay.url, robot.robot, "ros2", None))
         choose("SYS-009", "通过")
+        reviewed = rows()["SYS-009"]
+        assert reviewed["operator"] == "张三" and "现场备注" in reviewed["notes"]
+        assert "本项人工确认：通过" in reviewed["notes"] and summary.pending_count(robot.sn) == 0
         assert [r["segment_id"] for r in panel.local_rows] == [standing]
         assert [p for p in relay.calls if p.endswith("/data")] == [f"{SEGMENTS_PATH}/{standing}/data"]
         assert panel.store.db.execute("SELECT count(*) FROM report_edit_history").fetchone()[0] == 5

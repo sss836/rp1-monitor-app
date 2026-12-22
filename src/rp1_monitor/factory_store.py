@@ -573,6 +573,7 @@ class FactoryStore:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS ledger_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS segments (
                 segment_id TEXT PRIMARY KEY, sn TEXT NOT NULL, item INTEGER NOT NULL,
                 manifest TEXT NOT NULL, imported_at TEXT NOT NULL);
@@ -644,6 +645,12 @@ class FactoryStore:
                 BEGIN SELECT RAISE(ABORT, 'SOC observations are append-only'); END;
         """)
         with self.db:
+            # Resolve once before report transactions and evidence snapshots.
+            origin = self.db.execute("SELECT value FROM ledger_meta WHERE key='origin'").fetchone()
+            if not origin:
+                self.db.execute("INSERT OR IGNORE INTO ledger_meta VALUES('origin',?)", ("desktop-" + uuid4().hex[:12],))
+                origin = self.db.execute("SELECT value FROM ledger_meta WHERE key='origin'").fetchone()
+            self.desktop_origin = origin[0]
             pending = self.db.execute("""SELECT h.id,h.capture FROM dexhand_checks h
                 LEFT JOIN dexhand_capture_hashes d ON d.capture_id=h.id WHERE d.capture_id IS NULL""")
             for capture in pending:

@@ -1190,12 +1190,15 @@ def _csv_text(value):
 
 
 def _csv_rows(store, sn):
+    from .factory_bridge import SOURCE_PATTERN
     from .factory_test_catalog import MOTION_CASE_CODES
 
     store.report_identity(sn)
 
     rows = report_rows(store, sn)
     for row in rows:
+        if not SOURCE_PATTERN.fullmatch(row["station_id"]):
+            row["station_id"] = store.desktop_origin
         if row["case_code"] in MOTION_CASE_CODES.values() and len(row["actual_result"]) > 65536:
             # The wire cell is bounded. Keep manual text, including edits made
             # to automatic descriptions, and move repeated generated lines only.
