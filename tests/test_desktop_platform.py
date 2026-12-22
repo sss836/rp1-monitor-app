@@ -341,7 +341,12 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
         measured = [.1]*dof
         if end == "disable":
             measured[binding["joint_names"].index("left_elbow_joint")] = -29.15
+        trims = [0.]*dof
+        trims[14] = -1.25
+        trims[17] = 2.2
+        trims[binding["joint_names"].index("right_elbow_joint")] = -2.1
         event("software_zero", phase="approach" if end == "early" else "hold",
+              joint_trim_deg=[0.]*dof if end == "early" else trims, joint_status=["adjusting"]*dof,
               progress=.9 if end == "early" else 1., angles_deg=measured,
               elbow_trim_deg=[0., 0.] if end == "early" else [2.2, -2.1], elbow_status=["blocked", "adjusting"],
               targets_deg=[0.]*dof, tracking_peak=dict(joint_index=0, target_deg=12., actual_deg=18.5))
@@ -351,6 +356,7 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
             assert "命令 +2.20°" in dialog.status.text() and "响应不足" in dialog.status.text()
             j = binding["joint_names"].index("left_elbow_joint")
             assert [dialog.zero_table.item(j, k).text() for k in (1, 2, 3)] == ["+0.00", "+2.20", "-29.15"]
+            assert "1 轴超差" in dialog.status.text() and "超差" in dialog.zero_table.item(j, 5).text()
         assert not buttons["pass"].isEnabled()
         if end == "fault":
             event("error", message="目视保持时 left_knee_joint 实测 +5.00°，超出模型范围 -162.15° 至 +3.44°，已中止全身归零")
@@ -367,6 +373,7 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
             assert not dialog.disable_button.isEnabled() and not dialog.finish_zero_button.isEnabled()
             if end != "no_release":
                 event("software_zero", phase="lowering", progress=.5, angles_deg=[.8]*dof,
+                      joint_trim_deg=trims, joint_status=["frozen"]*dof,
                       elbow_trim_deg=[.5, -.5], elbow_status=["settling"]*2, targets_deg=[0.]*dof,
                       tracking_peak=dict(joint_index=0, target_deg=12., actual_deg=18.5))
                 assert "缓降 50%" in dialog.status.text() and "仍使能" in dialog.status.text()
@@ -385,7 +392,7 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
             event("state", state="disabled")
         else:
             event("state", state="disabled", zero_angles_deg=measured, elbow_release_complete=True, elbow_trim_deg=[2.2, -2.1],
-                  disable_sent=True, hardware_stop_verified=False)
+                  joint_trim_deg=trims, disable_sent=True, hardware_stop_verified=False)
         if end in ("stop", "disable"):
             assert worker.cancel_event.is_set() is (end == "stop")
             assert dialog.return_zero.isEnabled()
@@ -397,10 +404,12 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
         dialog.close()
         app.processEvents()
     assert factory.result_rows[2]["latest"]["status"] == "incomplete"
-    assert buttons["pass"].isEnabled() is (end in ("stop", "disable"))
+    assert buttons["pass"].isEnabled() is (end == "stop")
     if end == "disable":
-        assert "29.15°" in factory.workbench.zero_note.text()
+        assert "左肘" in factory.workbench.zero_note.text() and "-29.15°" in factory.workbench.zero_note.text()
+        assert "不能判通过" in factory.workbench.zero_note.text()
         assert factory.result_rows[2]["latest"]["software_zero"]["angles_deg"] == measured
+        assert factory.result_rows[2]["latest"]["software_zero"]["joint_trim_deg"] == trims
     assert buttons["fail"].isEnabled()
     verdict = "pass" if end == "stop" else "fail"
     buttons[verdict].click()

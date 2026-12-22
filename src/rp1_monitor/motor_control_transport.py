@@ -24,7 +24,8 @@ from .manual_calibration_check import validate_report as validate_manual_report
 from .postzero_reader import CONFIGURATIONS as CONFIGURATIONS
 from .postzero_reader import QUERY_TIMEOUT_NS, supported_observation
 from .software_zero import (
-    valid_elbow_trim,
+    TRIM_STATES,
+    valid_joint_trim,
     valid_reset_limits,
     valid_tracking_peak,
     valid_zero_angles,
@@ -252,13 +253,14 @@ def validate_event(raw, session_id, dof):
         if (event.get("phase") not in ("approach", "hold", "lowering")
                 or not valid_zero_angles(event.get("angles_deg"), dof)
                 or not _numbers(event.get("targets_deg"), dof)
-                or not valid_elbow_trim(event.get("elbow_trim_deg"))
+                or not valid_joint_trim(event.get("joint_trim_deg"), dof, event.get("elbow_trim_deg"))
+                or not isinstance(event.get("joint_status"), list) or len(event["joint_status"]) != dof
+                or any(s not in TRIM_STATES for s in event["joint_status"])
                 or not isinstance(event.get("elbow_status"), list) or len(event["elbow_status"]) != 2
-                or any(s not in ("settling", "near_zero", "backoff", "opposite", "outside", "blocked", "limit", "adjusting")
-                       for s in event["elbow_status"])
+                or any(s not in TRIM_STATES for s in event["elbow_status"])
                 or not valid_tracking_peak(event.get("tracking_peak"), dof)
                 or not _numbers([event.get("progress")], 1) or not 0 <= event["progress"] <= 1
-                or event["phase"] == "approach" and any(event["elbow_trim_deg"])
+                or event["phase"] == "approach" and any(event["joint_trim_deg"])
                 or event["phase"] == "hold" and event["progress"] != 1
                 or event["phase"] != "approach" and any(event["targets_deg"])):
             raise MotorControlError("一键零位回执无效")
@@ -270,7 +272,7 @@ def validate_event(raw, session_id, dof):
         if "zero_angles_deg" in event and (
                 event.get("state") != "disabled" or event.get("disable_sent") is not True
                 or event.get("elbow_release_complete") is not True
-                or not valid_elbow_trim(event.get("elbow_trim_deg"))
+                or not valid_joint_trim(event.get("joint_trim_deg"), dof, event.get("elbow_trim_deg"))
                 or event.get("hardware_stop_verified") is not False
                 or not valid_zero_angles(event["zero_angles_deg"], dof)):
             raise MotorControlError("软件归零结束回执或关节反馈无效")

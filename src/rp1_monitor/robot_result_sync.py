@@ -173,6 +173,47 @@ def _remember(store, sn, remote):
             (sn, key, stamp.isoformat(), record_id, trace.encoded(entry)))
 
 
+def board_model_entries(store, sn, robot_id, dof, mismatched):
+    """Resolve a schema-1 timestamp tie only with the actual same-cycle correction."""
+    from . import factory_ledger, ledger_sync
+
+    if not mismatched or not store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_events'").fetchone():
+        return {}
+    cycle = ledger_sync.current_cycle(store, sn)[0]
+    records = store.db.execute(
+        "SELECT event_id,payload,on_robot FROM ledger_events WHERE sample=? AND cycle_id=? AND row_key LIKE 'SYS-001/%'",
+        (sn, cycle)).fetchall()
+    confirmed = {r["event_id"] for r in records if r["on_robot"]}
+    events = factory_ledger.merge([json.loads(r["payload"]) for r in records])
+    states = factory_ledger.project(events.values(), cycle)
+    recovered = {}
+    for key, previous in mismatched.items():
+        state = states.get(key)
+        if not state or len(state["frontier"]) != 1 or state["head"] not in confirmed:
+            continue
+        head = events[state["head"]]
+        if head["kind"] != "measurement" or len(head["parents"]) != 1 or head["sn"] != sn:
+            continue
+        parent = events.get(head["parents"][0])
+        if (not parent or parent["row_key"] != key or parent["legacy_record_id"] != previous["record_id"]
+                or (parent["summary"] or {}).get("entry") != previous):
+            continue
+        # A change to any measurement, time, source or verdict is not a model correction.
+        # Keep the original entry and its ID, never relabel a 24-axis result as 28-axis.
+        entry = (head["summary"] or {}).get("entry")
+        row = previous["row"]
+        if (row.get("robot_id") != robot_id or row.get("sample_id") != sn or row.get("source_kind") != "ros2"
+                or row.get("model_dof") not in (24, 28) or row.get("level") != "子项"
+                or row.get("case_code") != "SYS-001" or row.get("row_key") != key
+                or head["verdict"] != row["verdict"] or not isinstance(entry, dict)
+                or head["legacy_record_id"] != entry.get("record_id")):
+            continue
+        if entry == _entry(sn, robot_id, dof, row, _utc(previous["observed_at"])):
+            recovered[key] = entry
+    return recovered
+
+
 def _entries(store, sn, robot_id):
     dof = store.model_dof(sn)
     entries = []

@@ -17,11 +17,22 @@ else:
 
 # Limit the additional spring command as well as the angle. Neither is a
 # measurement of available joint torque. No feedforward is added on top.
-ELBOW_TRIM_DEG = 12.0
-ELBOW_TRIM_NM = 2.5
+ELBOW_TRIM_DEG = 14.0
+TRIM_NM = 2.5
+ARM_TRIM_NM = 3.0
+TRIM_RATE_NM_S = .5
 ELBOW_TRIM_RATE_DEG_S = 2.0
 ELBOW_UNLOAD_S = 6.0
 ELBOW_DAMP_S = 1.0
+ELBOW_NAMES = ("left_elbow_joint", "right_elbow_joint")
+TRIM_STATES = ("settling", "near_zero", "backoff", "opposite", "outside", "blocked",
+               "limit", "adjusting", "waiting", "frozen", "unloading")
+
+
+def trim_degrees(name):
+    if name in ELBOW_NAMES:
+        return ELBOW_TRIM_DEG
+    return 6. if "_shoulder_" in name else 3.
 
 
 def valid_elbow_trim(values):
@@ -30,22 +41,50 @@ def valid_elbow_trim(values):
             and 0 <= values[0] <= ELBOW_TRIM_DEG and -ELBOW_TRIM_DEG <= values[1] <= 0)
 
 
-class ElbowSupport:
-    """Integrate measured sag into a bounded position trim, in logical radians."""
+def valid_joint_trim(values, dof, elbows):
+    if not valid_zero_angles(values, dof) or not valid_elbow_trim(elbows):
+        return False
+    names = builtin_manual_plan(dof)["joint_names"]
+    return (all(abs(v) <= trim_degrees(n) for v, n in zip(values, names, strict=True))
+            and [values[names.index(n)] for n in ELBOW_NAMES] == elbows)
 
-    def __init__(self, row, down, kp, limits):
+
+class JointSupport:
+    """Bounded feedback correction of the command only, in logical radians."""
+
+    def __init__(self, row, kp, limits, *, down=None):
         self.joint, self.motor = row["joint_index"], row["motor_index"]
-        self.down = down
-        if row["motor_indices"] != [self.motor] or row["sign"] not in (-1, 1):
-            raise ValueError("双肘映射无效")
-        travel = limits[1] if down < 0 else -limits[0]
-        self.limit = min(math.radians(ELBOW_TRIM_DEG), ELBOW_TRIM_NM / kp, travel)
-        self.rate = min(math.radians(ELBOW_TRIM_RATE_DEG_S), .5 / kp)
-        self.margin = min(math.radians(4.), 1. / kp)
+        self.motors = row["motor_indices"]
+        self.elbow = down is not None
+        self.arm = self.elbow or "_shoulder_" in row["name"]
+        self.down = down or 1
+        self.limits = limits
+        self.max_angle = math.radians(ELBOW_TRIM_DEG if self.elbow else trim_degrees(row["name"]))
+        # Reserve space for pitch and roll acting simultaneously. The final
+        # coupled motor commands are independently checked after inverse kinematics.
+        self.kp = kp * len(self.motors)
+        self.rate = min(math.radians(ELBOW_TRIM_RATE_DEG_S if self.elbow else 1.) / len(self.motors),
+                        TRIM_RATE_NM_S / self.kp)
+        self.margin = (min(math.radians(4.), 1. / kp) if self.elbow
+                       else min(math.radians(1.), .5 / self.kp))
         self.level = 0.0
         self.samples = []
         self.initial_sag = None
         self.status = "settling"
+        self.received = None
+
+    @property
+    def trim(self):
+        return -self.down * self.level
+
+    def observe(self, angle, times, since, dt):
+        stamps = tuple(times[i] for i in self.motors)
+        if (min(stamps) < since or max(stamps) - min(stamps) > .05
+                or self.received and any(a <= b for a, b in zip(stamps, self.received, strict=True))):
+            self.status = "waiting"
+            return
+        self.received = stamps
+        self.update(angle, min(stamps), dt)
 
     def update(self, angle, stamp, dt):
         # Wait for a quiet window after restoring full Kp. Never integrate
@@ -55,34 +94,50 @@ class ElbowSupport:
             return
         if window and stamp - window[-1][0] > .15:
             window.clear()
+            self.status = "settling"
         if window:
             dt = min(dt, stamp - window[-1][0])
-        sag = angle * self.down
-        window.append((stamp, sag))
+        window.append((stamp, angle))
         while len(window) > 1 and window[1][0] <= stamp - .2:
             window.pop(0)
         if stamp - window[0][0] < .2 - 1e-9:
             return
         values = [v for _, v in window]
         span = max(values) - min(values)
-        if abs(sag) <= math.radians(.15):
+        if abs(angle) <= math.radians(.15):
             self.status = "near_zero"
             return
+        if not self.elbow and self.level == 0.:
+            self.down = math.copysign(1., angle)
+        sag = angle * self.down
         if sag < 0:
             self.level = max(0., self.level - min(self.rate, -sag) * dt)
             self.status = "backoff" if self.level else "opposite"
+            if not self.level:
+                self.initial_sag = None
+                window.clear()
+            return
+        if sag > (math.radians(15) if self.elbow else self.max_angle):
+            self.status = "outside"
             return
         if self.initial_sag is None:
             if span > math.radians(.2):
                 self.status = "settling"
                 return
-            if sag > math.radians(15):
-                self.status = "outside"
-                return
             self.initial_sag = sag
+            travel = self.limits[1] if self.down < 0 else -self.limits[0]
+            nominal = math.radians(12.) if self.elbow else self.max_angle
+            self.limit = min(nominal, TRIM_NM / self.kp, travel)
+            # Only a load already observed at full gain can justify more
+            # correction. Never grant extra travel to a stationary joint.
+            self.follow_limit = self.limit
+            if self.arm:
+                self.follow_limit = min(self.max_angle, ARM_TRIM_NM / self.kp, travel, self.initial_sag)
         # Allow breakaway against static friction. Further travel must be
         # earned by actual motion toward zero, never by time or oscillations.
         improvement = self.initial_sag - sag
+        if self.level >= self.limit - 1e-9 and improvement >= .8 * self.limit:
+            self.limit = max(self.limit, self.follow_limit)
         remaining = self.margin + improvement - self.level
         if improvement < -math.radians(.5) or remaining <= 1e-9:
             self.status = "blocked"
@@ -93,6 +148,13 @@ class ElbowSupport:
         else:
             self.level = min(self.limit, self.level + min(remaining, min(self.rate, sag) * dt))
             self.status = "adjusting"
+
+
+class ElbowSupport(JointSupport):
+    def __init__(self, row, down, kp, limits):
+        if row["motor_indices"] != [row["motor_index"]] or row["sign"] not in (-1, 1):
+            raise ValueError("双肘映射无效")
+        super().__init__(row, kp, limits, down=down)
 
 
 def valid_zero_angles(angles, dof):
@@ -250,15 +312,22 @@ class SoftwareZero:
         self.began = None
         self.tracking_peak = None
         self.holding_since = None
-        self.elbows = []
-        for name, down in (("left_elbow_joint", -1), ("right_elbow_joint", 1)):
-            joint = binding["joint_names"].index(name)
-            row = binding["rows"][joint]
+        self.supports = []
+        for joint, row in enumerate(binding["rows"]):
             lo, hi = plan["original_ranges_rad"][joint]
             if self.deploy_limits:
                 lower, upper = self.deploy_limits[joint]
                 lo, hi = max(lo, lower), min(hi, upper)
-            self.elbows.append(ElbowSupport(row, down, self.hold_kp[row["motor_index"]], (lo, hi)))
+            kp = max(self.hold_kp[m] for m in row["motor_indices"])
+            if row["name"] in ELBOW_NAMES:
+                down = -1 if row["name"] == ELBOW_NAMES[0] else 1
+                support = ElbowSupport(row, down, kp, (lo, hi))
+            else:
+                support = JointSupport(row, kp, (lo, hi))
+            self.supports.append(support)
+        self.elbows = [self.supports[binding["joint_names"].index(n)] for n in ELBOW_NAMES]
+        self.joint_trim_deg = [0.] * self.dof
+        self.review_joint_trim_deg = None
         self.elbow_trim_deg = [0., 0.]
         self.review_trim_deg = None
         self.release_requested = False
@@ -292,12 +361,28 @@ class SoftwareZero:
             self.tracking_peak = dict(joint_index=i, target_deg=math.degrees(self.feedback_target[i]),
                                       actual_deg=math.degrees(self.actual[i]))
 
+    def _trim_target(self, command, dt):
+        self._check_limits(command, "全身补偿指令")
+        target = mapping.logical_to_motor(command, self.binding, previous=self.target, turns=self.turns)
+        for pair in self.binding["closed_chain_pairs"]:
+            for m in pair["motor_indices"]:
+                change = abs(target[m] - self.target[m])
+                offset = abs(target[m] - self.base_target[m])
+                if (offset > min(math.radians(3.), TRIM_NM / self.hold_kp[m]) + 1e-9
+                        or change > min(math.radians(1.), TRIM_RATE_NM_S / self.hold_kp[m]) * dt + 1e-9):
+                    raise ValueError("踝部联动补偿超出电机指令范围，已中止全身归零")
+        return target
+
     def _support(self, now, dt, feedback_times):
         kp = self.hold_kp[:]
+        if feedback_times is not None and (len(feedback_times) != self.dof
+                or any(type(t) not in (float, int) or not 0 <= now - t <= .25 for t in feedback_times)):
+            raise ValueError("全身关节反馈时间无效")
         if self.release_requested and self.phase == "hold":
             self.phase, self.release_start = "lowering", now
             self.review_angles = list(map(math.degrees, self.actual))
             self.review_trim_deg = self.elbow_trim_deg[:]
+            self.review_joint_trim_deg = self.joint_trim_deg[:]
         scale = 1.
         if self.phase == "lowering":
             elapsed = now - self.release_start
@@ -306,23 +391,20 @@ class SoftwareZero:
             # Fade both support terms together, then leave only Deploy damping.
             # Never push toward a guessed resting angle or a mechanical stop.
             scale = 1 - t*t*(3 - 2*t)
-        command = self.end[:]
-        for i, elbow in enumerate(self.elbows):
-            m = elbow.motor
-            if self.phase == "hold" and feedback_times is not None:
-                stamp = feedback_times[m]
-                if not 0 <= now - stamp <= .25:
-                    raise ValueError("双肘反馈时间无效")
-                if stamp >= self.holding_since:
-                    elbow.update(self.actual[elbow.joint], stamp, dt)
-            kp[m] *= scale**2
-            command[elbow.joint] = -elbow.down * elbow.level * scale
-            self.elbow_trim_deg[i] = round(math.degrees(command[elbow.joint]), 8)
-        if any(self.elbow_trim_deg):
-            self._check_limits(command, "双肘修正指令")
-            self.target = mapping.logical_to_motor(command, self.binding, previous=self.target, turns=self.turns)
-        else:
-            self.target = self.base_target
+        for support in self.supports:
+            if self.phase == "lowering":
+                support.status = "unloading" if support.elbow else "frozen"
+            elif feedback_times is not None:
+                support.observe(self.actual[support.joint], feedback_times, self.holding_since, dt)
+            else:
+                support.status = "waiting"
+        command = [s.trim for s in self.supports]
+        for elbow in self.elbows:
+            kp[elbow.motor] *= scale**2
+            command[elbow.joint] *= scale
+        self.target = self._trim_target(command, dt)
+        self.joint_trim_deg = [round(math.degrees(x), 8) if x else 0. for x in command]
+        self.elbow_trim_deg = [self.joint_trim_deg[e.joint] for e in self.elbows]
         return self.target, kp, self.kd
 
     def step(self, now, positions, torques, *, feedback_times=None):

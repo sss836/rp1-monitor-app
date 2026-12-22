@@ -802,6 +802,80 @@ class FactoryPanel(QScrollArea):
         self._job(lambda: self.store.save_report_edits(sn, [edit], station_id=station), saved,
                   progress=f"正在保存SN：{sn} · {code} 的人工结论：{verdict}…")
 
+    def has_running_record(self):
+        return any(r["sn"] == self.sn and r["test_type"] == "running"
+                   for r in (*self.local_rows, *self.remote_rows))
+
+    def confirm_case(self, key, verdict):
+        """One explicit answer for the visible question. Never save other drafts."""
+        from .factory_case_review import RUN, prepare_standing, save_decision
+
+        sn, summary = self.sn, self.result_summary
+        code = key.split("/")[0]
+        if (not sn or self.busy or self.closing or summary.busy or sn != summary.sn
+                or code != self.workbench.current_code):
+            return
+        group = [dict(r) for r in summary._rows if r["case_code"] == code]
+        row = next((r for r in group if r["row_key"] == key), None)
+        if not row or row["sample_id"] != sn or row["model"] != f"{self.model.currentData()}轴":
+            self.notice.setText("SN 或机型已变化，请重新打开样品核对。")
+            return
+        if any(r["row_key"] in summary._drafts.get(sn, {}) for r in group):
+            self.notice.setText("本项有未保存的修改，请先在「测试结果与报告」保存或撤销草稿。")
+            return
+        if verdict == "不适用":
+            if key != RUN or self.has_running_record():
+                return
+            answer = QMessageBox.question(
+                self, "确认跑步不适用", f"{sn} 当前没有跑步策略，确认将跑步登记为不适用？\n"
+                "有跑步策略但尚未测试时请取消。整项结论将沿用行走结果。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Yes or self.has_running_record():
+                return
+
+        def failed(exc):
+            import logging
+
+            from .logging_setup import new_incident, scrub
+
+            incident = new_incident()
+            logging.getLogger(__name__).error("factory.case_review", exc_info=exc, extra={"incident": incident})
+            self.refresh_local()
+            self.notice.setText(f"{key} 结论未保存，{scrub(str(exc))}（诊断编号 {incident}）")
+
+        def saved(_):
+            self.refresh_local()
+            self.notice.setText(f"{sn} · {row['test_name']}已保存人工结论「{verdict}」，测试清单与报告已更新。")
+
+        def save(review=None):
+            if sn != self.sn or code != self.workbench.current_code or self.closing:
+                return
+            self._job(lambda: save_decision(self.store, sn, group, key, verdict, standing_review=review),
+                      saved, on_error=failed, progress=f"正在保存 {key} 人工结论…")
+
+        if key != "SYS-009":
+            save()
+            return
+        target = self._motion_target() if verdict == "通过" else None
+        context = {}
+
+        def check_duration():
+            if sn != self.sn or self.closing:
+                return
+            self.refresh_local()
+            duration = context["duration_seconds"]
+            if context["state"] == "sealed" and duration is not None and not context["duration_satisfied"]:
+                review = summary._review_short_standing(duration, verdict)
+                if not review:
+                    self.notice.setText("已取消站立复核，未保存结论。")
+                    return
+                save(review)
+            else:
+                save()
+
+        self._job(lambda: prepare_standing(self.store, sn, row, target, recover=verdict == "通过"), context.update,
+                  on_error=failed, after_success=check_duration, progress="正在核对站立时长，必要时补读同一条原始记录…")
+
     def show_item_result(self, number):
         self.item.setCurrentIndex(self.item.findData(number))
         self.work_tabs.setCurrentIndex(2)
@@ -1736,6 +1810,7 @@ class FactoryPanel(QScrollArea):
             self.store.save_software_zero(attempt)
         except (ValueError, OSError, sqlite3.Error) as exc:
             import logging
+
             from .logging_setup import new_incident, scrub
 
             incident = new_incident()
@@ -2329,6 +2404,7 @@ class FactoryPanel(QScrollArea):
         self._motion_problem = ""
         self.motion_connection_label.setToolTip(result.get("fault", ""))
         self.update_motion_controls()
+        self.workbench._update_confirmation_controls()
 
     def _motion_history(self):
         selection = self._motion_selection()
@@ -2477,6 +2553,8 @@ class FactoryPanel(QScrollArea):
         self.motion_refresh_button.setEnabled(idle and self._motion_target() is not None)
         self._render_remote_rows()
         self.motion_history_button.setEnabled(idle and ready and bool(self._motion_history()))
+        self.motion_result_button.setVisible(any(
+            r["sn"] == self.sn and r["test_type"] == selection[1] for r in self.local_rows))
         for button in self.motion_export_buttons:
             button.setEnabled(idle and bool(self.sn))
 
@@ -2773,7 +2851,10 @@ class FactoryPanel(QScrollArea):
             self.render_remote(listing)
         summary = self.store.segment_summary(imported["segment_id"])
         self.render_key_data(summary)
-        self.work_tabs.setCurrentIndex(1)
+        # Keep the new question in view. Curves are still available on the data tab.
+        self.work_tabs.setCurrentIndex(0)
+        self.test_type.setCurrentIndex(self.test_type.findData(imported["test_type"]))
+        self.workbench.select_case(MOTION_CASE_CODES[imported["test_type"]])
         for index, row in enumerate(self.local_rows):
             if row["segment_id"] == imported["segment_id"]:
                 self.local_table.selectRow(index)

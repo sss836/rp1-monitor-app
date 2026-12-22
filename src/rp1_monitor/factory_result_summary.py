@@ -795,6 +795,7 @@ def report_rows(store, sn, *, include_robot_inputs=False):
             row = by_key["SYS-005"]
             head = conclusions.get(2)
             confirmation = confirmations[-1] if confirmations else None
+            row["calibration_completed"] = bool(confirmation and confirmation["completed"])
             process = ("已完成（人员确认）" if confirmation["completed"] else "未完成（人员确认）") if confirmation else "未记录流程确认"
             row.update(source_kind=_human_source(binding), verdict=_STATUS.get((head or {}).get("status"), "待复核"),
                        actual_result="标定流程：" + process + "；确认时间：" + _display((confirmation or {}).get("observed_at")) + "。\n"
@@ -839,17 +840,25 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 row["evidence"] = "\n".join(evidence)
                 row["_inputs"].append(angle_check)
             if zero:
+                from .zero_review import TOLERANCE_DEG, review_detail, within_tolerance
+
                 # The optional limit inspection retains its original evidence.
                 # It must not decide the new visual inspection on the operator's behalf.
                 angles = zero["angles_deg"]
                 measured = (f"软件 0° 目标保持结束，刻线核对时实测最大绝对偏差 {max(map(abs, angles)):.2f}°。"
                             if angles is not None else "软件归零中断。" + zero["reason"])
+                rule = "保持全身软件 0° 目标时目视核对刻线，失能后由人员选择通过或不通过。归零中断不能判通过。"
+                if zero.get("review_tolerance_deg") == TOLERANCE_DEG:
+                    rule = f"缓降前所有关节实测软件角均在 ±{TOLERANCE_DEG:g}° 内且刻线对齐，失能后人工确认。中断或缺反馈不能判通过。"
+                    if angles is not None:
+                        measured = "缓降前实测 · " + review_detail(angles, zero["dof"])
+                row["zero_within_tolerance"] = within_tolerance(angles, zero["dof"])
                 verdict = _STATUS[head["status"]]
                 review = ("待人工核对" if head["status"] == "incomplete" else
                           f"人工核对：{verdict}，记录时间 {head['created_at']}")
                 row.update(test_name="软件归零与刻线核对", verdict=verdict, zero_interrupted=angles is None,
                            actual_result=f"{review}。{measured}\n{zero['robot_id']} · {zero['dof']} 轴 · {zero['observed_at']}",
-                           criterion="保持全身软件 0° 目标时目视核对刻线，失能后由人员选择通过或不通过。归零中断不能判通过。",
+                           criterion=rule,
                            criterion_source="SYS-006 人工核对 · Deploy " + zero["reset_sha256"][:12],
                            notes="对侧行程和编码器复查单独保留。归零动作不会写入硬件零位。",
                            evidence=_reference(store, "results", head["result_id"]), _inputs=[head])
@@ -897,14 +906,19 @@ def report_rows(store, sn, *, include_robot_inputs=False):
         if dof == 28:
             by_key["SYS-011"].update(verdict="不适用", actual_result="本SN本地机型为28轴，UFO特技不适用。")
         edits = {entry["row_key"]: entry for entry in store.db.execute("SELECT row_key,source_token,fields FROM report_edits WHERE sn=?", (sn,))}
-        from .robot_result_sync import project_row, source_clocks
+        from .robot_result_sync import board_model_entries, project_row, source_clocks
 
         cached = {}
+        mismatched = {}
         for entry in store.db.execute("SELECT row_key,payload FROM robot_result_cache WHERE sn=?", (sn,)):
             remote = json.loads(entry["payload"])
             if remote["row"].get("model_dof") != dof or (dof == 28 and entry["row_key"].split("/")[0] == "SYS-011"):
+                if entry["row_key"].startswith("SYS-001/") and entry["row_key"] in by_key:
+                    mismatched[entry["row_key"]] = remote
                 continue
             cached[entry["row_key"]] = remote
+        if binding and "SYS-001" in cached:
+            cached.update(board_model_entries(store, sn, binding["robot_id"], dof, mismatched))
         clocks = source_clocks(store, sn) if cached or include_robot_inputs else None
         pending_transaction = store.db.in_transaction
         for row in rows:
@@ -957,8 +971,16 @@ def report_rows(store, sn, *, include_robot_inputs=False):
             if dof == 28 and row["row_key"] == "SYS-011":
                 row["verdict"] = "不适用"
             if clocks is not None and binding:
+                remote = cached.pop(row["row_key"], None)
                 project_row(store, sn, dof, binding["robot_id"], row, inputs, clocks, edit,
-                            cached.pop(row["row_key"], None), syncing=include_robot_inputs)
+                            remote, syncing=include_robot_inputs)
+                if row.get("robot_summary") and row["row_key"] == "SYS-005":
+                    # The original robot summary predates a structured completion flag.
+                    row["calibration_completed"] = remote["row"].get("actual_result", "").startswith(
+                        "标定流程：已完成（人员确认）；")
+                if row.get("robot_summary") and row["row_key"] == "SYS-006":
+                    row["zero_summary_only"] = (remote["row"].get("test_name") == "软件归零与刻线核对"
+                                                or remote["row"].get("criterion_source", "").startswith("SYS-006 人工核对"))
         _resolve_motion_applicability(rows)
         for code in ("SYS-001", "SYS-010"):
             if summary := child_summary(rows, code):
@@ -1034,11 +1056,12 @@ def save_report_edits(store, sn, edits, station_id=""):
         return report_rows(store, sn)
 
 
-def _apply_report_edits(store, sn, edits):
+def _apply_report_edits(store, sn, edits, *, current=None):
     """Apply validated edits inside the caller's write transaction."""
     from .factory_bridge import RUNNING_NOT_APPLICABLE_NOTE, running_not_applicable
 
-    current = {row["row_key"]: row for row in report_rows(store, sn)}
+    if current is None:
+        current = {row["row_key"]: row for row in report_rows(store, sn)}
     validated, seen, issues = [], set(), {}
     for edit in edits:
         if not isinstance(edit, dict) or not {"row_key", "source_token", "fields"} <= set(edit) or set(edit) - {"row_key", "source_token", "fields", "reason", "edit_token", "standing_review"}:
@@ -1069,9 +1092,13 @@ def _apply_report_edits(store, sn, edits):
         if not isinstance(reason, str) or len(reason) > 2000:
             raise ValueError("改判原因必须为不超过2000字的文字")
         changed_verdict = "verdict" in fields and fields["verdict"] != current[key]["verdict"]
+        if key == "SYS-006" and changed_verdict and fields["verdict"] == "通过" and current[key].get("zero_summary_only"):
+            raise ValueError("机器人摘要没有逐轴反馈，请在保存归零原件的工位核对 SYS-006")
         if key == "SYS-006" and "zero_interrupted" in current[key] and changed_verdict:
             if current[key]["zero_interrupted"] and fields.get("verdict") == "通过":
                 raise ValueError("本轮软件归零中断，不能判通过")
+            if fields.get("verdict") == "通过" and not current[key]["zero_within_tolerance"]:
+                raise ValueError("本轮软件归零实测角超出 ±0.5°，不能判通过")
             if current[key]["original_verdict"] == "待复核":
                 raise ValueError("请先在 SYS-006 核对本轮软件归零记录并选择结论")
         audit = None

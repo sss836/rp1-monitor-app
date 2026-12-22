@@ -148,6 +148,120 @@ def test_elbow_trim_respects_deploy_limit_and_is_independent():
 
 
 @pytest.mark.parametrize("dof", [24, 28])
+def test_all_axes_close_loop_on_simulated_motor_positions(dof):
+    """Synthetic steady loads and lag on the physical motors, including both ankle pairs."""
+    b, _ = simulated(dof)
+    base = mapping.logical_to_motor([0.]*dof, b)
+    offsets, gains = [], [0.]*dof
+    for row in b["rows"]:
+        name = row["name"]
+        gain, bias = 120., .8
+        if "ankle" in name:
+            gain, bias = 25., .95
+        elif "elbow" in name:
+            gain, bias = 12.5, 13.4 if name.startswith("right") else -13.
+        elif "shoulder_pitch" in name:
+            gain, bias = 35., -4.3 if name.startswith("right") else 4.6
+        elif "wrist" in name or "shoulder" in name:
+            gain, bias = 12.5, 1.6
+        if "elbow" not in name and "shoulder_pitch" not in name and row["joint_index"] % 2:
+            bias = -bias
+        gains[row["motor_index"]] = gain
+        offsets.append(math.radians(bias))
+    pos = mapping.logical_to_motor(offsets, b)
+    load = [p-z for p, z in zip(pos, base, strict=True)]
+    zero = SoftwareZero(b, reader.HIP_ZERO[dof], pos, [0.]*dof, 0.,
+                        profile=dict(kp=gains, kd=[.75]*dof))
+    for i in range(951):
+        now = i / 50
+        previous = zero.target[:]
+        target, kp, _ = zero.step(now, pos, [0.]*dof, feedback_times=[now]*dof)
+        if i <= 200:
+            assert not any(zero.joint_trim_deg)
+        if i >= 200:
+            assert kp == gains and zero.logical_target == [0.]*dof
+            if i > 200:
+                for m in range(dof):
+                    assert abs((target[m]-previous[m])*kp[m]) <= .5/50 + 1e-8
+                    assert abs((target[m]-base[m])*kp[m]) <= 3.000001
+            if i == 200:
+                assert min(map(abs, zero.actual)) > math.radians(.5)
+        if i >= 850:
+            # Inspect the actual simulated encoders, independently of the controller's UI fields.
+            q, _ = mapping.motor_to_logical(pos, [0.]*dof, b)
+            assert max(map(abs, q)) < math.radians(.5)
+            assert zero.actual == pytest.approx(q, abs=1e-7)
+        if i >= 200:
+            pos = [p + .25*(t+bias-p) for p, t, bias in zip(pos, target, load, strict=True)]
+    assert all(x*t < 0 for x, t in zip(offsets, zero.joint_trim_deg, strict=True))
+    prior = zero.joint_trim_deg[:]
+    zero.release_requested = True
+    for i in range(951, 1210):
+        zero.step(i/50, pos, [0.]*dof, feedback_times=[i/50]*dof)
+    assert zero.review_joint_trim_deg == prior
+    assert max(map(abs, zero.review_angles)) <= .5
+    for j, support in enumerate(zero.supports):
+        if support.elbow:
+            assert abs(zero.joint_trim_deg[j]) < abs(prior[j])
+        else:
+            assert zero.joint_trim_deg[j] == prior[j]
+
+
+def test_shoulder_uses_physical_gain_and_stays_within_deploy_limit():
+    b, _ = simulated(28)
+    pose = [0.]*28
+    pose[14] = math.radians(4.5)
+    pose[0] = math.radians(-1.)
+    pos = mapping.logical_to_motor(pose, b)
+    profile = simulated_profile(28)
+    profile["kp"][b["rows"][0]["motor_index"]] = 120.
+    profile["limits"] = [[-3.14, 3.14] for _ in range(28)]
+    profile["limits"][14][0] = math.radians(-.6)
+    zero = SoftwareZero(b, reader.HIP_ZERO[28], pos, [0.]*28, 0., profile=profile)
+    for i in range(400):
+        zero.step(i/50, pos, [0.]*28, feedback_times=[i/50]*28)
+    assert zero.supports[14].status == "limit" and zero.joint_trim_deg[14] == -.6
+    assert zero.supports[0].status == "blocked"
+    assert zero.joint_trim_deg[0] == pytest.approx(math.degrees(.5/120.))
+
+
+def test_non_elbow_stall_feedback_age_pair_sync_and_backoff():
+    b, _ = simulated(28)
+    pose = [0.]*28
+    pose[14], pose[4], pose[5] = map(math.radians, [4., .8, -.8])
+    pos = mapping.logical_to_motor(pose, b)
+    zero = SoftwareZero(b, reader.HIP_ZERO[28], pos, [0.]*28, 0., profile=simulated_profile(28))
+    a, c = b["rows"][4]["motor_indices"]
+    for i in range(501):
+        now = i/50
+        stamps = [now]*28
+        stamps[a] -= .08
+        zero.step(now, pos, [0.]*28, feedback_times=stamps)
+    assert zero.joint_trim_deg[4:6] == [0., 0.]
+    assert zero.joint_trim_deg[14] == -1. and zero.supports[14].status == "blocked"
+    for i in range(501, 550):
+        zero.step(i/50, pos, [0.]*28, feedback_times=[i/50]*28)
+    assert zero.joint_trim_deg[4] < 0 < zero.joint_trim_deg[5]
+    pair = zero.joint_trim_deg[4:6]
+    stamps = [11.]*28
+    stamps[c] = 549/50
+    zero.step(11., pos, [0.]*28, feedback_times=stamps)
+    assert zero.joint_trim_deg[4:6] == pair
+    pose[14] = math.radians(-1.)
+    pos = mapping.logical_to_motor(pose, b)
+    for i in range(551, 631):
+        zero.step(i/50, pos, [0.]*28, feedback_times=[i/50]*28)
+        if i == 575:
+            assert -1. < zero.joint_trim_deg[14] < 0.
+    assert zero.joint_trim_deg[14] > 0.
+    for bad in [12., 14., math.nan]:
+        stamps = [12.62]*28
+        stamps[a] = bad
+        with pytest.raises(ValueError, match="反馈时间"):
+            zero.step(12.62, pos, [0.]*28, feedback_times=stamps)
+
+
+@pytest.mark.parametrize("dof", [24, 28])
 def test_reset_uses_measured_pose_and_deploy_gains_from_first_frame(dof):
     b, pos = simulated(dof)
     profile = simulated_profile(dof)
@@ -500,6 +614,7 @@ def test_session_requires_confirmation_and_disables(monkeypatch, end):
         receipt = dict(events[-1], session_id=session_id, source_kind="hardware")
         assert transport.validate_event(json.dumps(receipt), session_id, 28) == receipt
         for change in (dict(zero_angles_deg=[]), dict(zero_angles_deg=[361.]*28), dict(disable_sent=False),
+                       dict(joint_trim_deg=[0.]*27), dict(joint_trim_deg=[.1]*28),
                        dict(elbow_release_complete=False), dict(elbow_trim_deg=[0., 1.])):
             with pytest.raises(transport.MotorControlError):
                 transport.validate_event(json.dumps(dict(receipt, **change)), session_id, 28)
@@ -513,6 +628,8 @@ def test_session_requires_confirmation_and_disables(monkeypatch, end):
         packet = dict(data[-1], session_id=session_id, source_kind="hardware")
         assert transport.validate_event(json.dumps(packet), session_id, 28) == packet
         for change in [dict(angles_deg=[]), dict(angles_deg=[float('nan')]*28), dict(progress=.9),
+                       dict(joint_trim_deg=[0.]*27), dict(joint_trim_deg=[3.1]+[0.]*27),
+                       dict(joint_status=["unknown"]*28), dict(joint_status=[]),
                        dict(targets_deg=[]), dict(targets_deg=[1.]*28),
                        dict(elbow_trim_deg=[12.1, 0]), dict(elbow_trim_deg=[0, 1.]), dict(elbow_trim_deg=[0]),
                        dict(tracking_peak=None), dict(tracking_peak=dict(packet["tracking_peak"], joint_index=28))]:
@@ -532,6 +649,7 @@ def test_simulated_ssh_hour_limit_and_manual_disable_wire_format(monkeypatch, tm
         frame(type="metadata", dof=24, position_basis="motor_output_sdk_rad",
               configuration_sha256=reader.HIP_ZERO[24], motors=binding["motors"]),
         frame(type="software_zero", phase=phase, progress=1. if phase == "hold" else .5, elbow_trim_deg=[0., 0.], elbow_status=["settling"]*2,
+              joint_trim_deg=[0.]*24, joint_status=["settling"]*24,
               angles_deg=[.2]*24, targets_deg=[0.]*24, tracking_peak=dict(joint_index=0, target_deg=0., actual_deg=.2)),
         frame(type="complete", disable_sent=True, hardware_stop_verified=False),
     ])
@@ -580,7 +698,7 @@ def test_sys006_receipt_and_review_are_separate_and_bound(tmp_path, dof):
                    configuration_sha256=reader.HIP_ZERO[dof], reset_sha256="a"*64,
                    session_id=str(uuid4()), stream_id=str(uuid4()), run_id=str(uuid4()),
                    hold_seen=True, manual_disable_requested=True, release_seen=True, elbow_release_complete=True,
-                   angles_deg=[.1]*dof, elbow_trim_deg=[9., -8.], reason="")
+                   angles_deg=[-.5, .5] + [.1]*(dof-2), elbow_trim_deg=[9., -8.], reason="")
     for change in (dict(angles_deg=[.1]), dict(angles_deg=[float("inf")]*dof), dict(hold_seen=False), dict(source_kind="simulated"),
                    dict(manual_disable_requested=False), dict(cancelled=True), dict(release_seen=False),
                    dict(elbow_release_complete=False), dict(elbow_trim_deg=[0., 1.])):
@@ -615,6 +733,19 @@ def test_sys006_receipt_and_review_are_separate_and_bound(tmp_path, dof):
     store.confirm_software_zero("S", interrupted["result_id"], "fail")
     assert row()["verdict"] == "不通过"
     assert len(store.results("S")[2]["history"]) == 4
+    # A rounded display, an elbow trim or a good reading on the other axes cannot mask a miss.
+    for axis, value in ((0, .50001), (dof-1, -.50001)):
+        angles = [0.] * dof
+        angles[axis] = value
+        saved = store.save_software_zero(dict(attempt, run_id=str(uuid4()), angles_deg=angles))
+        assert row()["verdict"] == "待复核" and str(value) in row()["actual_result"]
+        with pytest.raises(ValueError, match="超出 ±0.5°"):
+            store.confirm_software_zero("S", saved["result_id"], "pass")
+        store.confirm_software_zero("S", saved["result_id"], "fail")
+        with pytest.raises(ValueError, match="超出 ±0.5°"):
+            store.save_report_edits("S", [dict(row_key="SYS-006", source_token=row()["source_token"],
+                                               fields={"verdict": "通过"}, reason="测试改判")])
+        assert row()["verdict"] == "不通过"
     store.close()
 
 
@@ -673,12 +804,15 @@ def test_native_confirmation_and_stop(monkeypatch, tmp_path):
     assert not dialog.zero_button.isEnabled()
     event("state", state="zeroing")
     event("software_zero", phase="approach", angles_deg=[19.8]*24, targets_deg=[20.]*24, elbow_trim_deg=[0., 0.], elbow_status=["settling"]*2,
+          joint_trim_deg=[0.]*24, joint_status=["settling"]*24,
           tracking_peak=dict(joint_index=0, target_deg=20., actual_deg=19.8), progress=.1)
     assert [dialog.zero_table.item(0, i).text() for i in range(1, 6)] == ["+20.00", "+20.00", "+19.80", "0.20", "19.80"]
     assert "跟踪偏差 0.20°" in dialog.status.text()
     event("software_zero", phase="hold", angles_deg=[.2]*24, progress=1., elbow_trim_deg=[.1, -.1], elbow_status=["adjusting"]*2,
+          joint_trim_deg=[-.75]+[0.]*16+[.1]+[0.]*4+[-.1, 0.], joint_status=["adjusting"]*24,
           targets_deg=[0.]*24, tracking_peak=dict(joint_index=0, target_deg=20., actual_deg=19.8))
     assert dialog.zero_table.rowCount() == 24 and '目视' in dialog.status.text()
+    assert [dialog.zero_table.item(0, i).text() for i in (1, 2, 3, 6)] == ["+0.00", "-0.75", "+0.20", "修正中"]
     assert '持续保持' in dialog.status.text() and '秒后' not in dialog.status.text()
     assert dialog.report is None and not dialog.start_button.isEnabled()
     dialog.stop_button.click()

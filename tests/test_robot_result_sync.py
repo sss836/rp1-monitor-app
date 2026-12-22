@@ -56,7 +56,7 @@ class HistoryRelay:
         transport = httpx.MockTransport(self.respond)
         monkeypatch.setattr(FactoryClient, "_client", lambda _: httpx.Client(transport=transport))
 
-    def add(self, kind, *, state="sealed", sn=None):
+    def add(self, kind, *, state="sealed", sn=None, duration=None):
         identifier = str(uuid4())
         info = FactorySegmentInfo(
             segment_id=identifier, sn=sn or self.robot.sn, robot_id=self.robot.robot,
@@ -74,6 +74,8 @@ class HistoryRelay:
             db.executemany("INSERT INTO metadata VALUES (?,?)", [
                 ("schema_version", json.dumps(info["schema_version"])), ("segment", json.dumps(info)),
             ])
+            if duration is not None:
+                db.execute("INSERT INTO metadata VALUES ('recording_duration_seconds',?)", (json.dumps(duration),))
         raw = path.read_bytes()
         self.manifests[identifier] = dict(info, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
         self.databases[identifier] = raw
@@ -150,6 +152,215 @@ def test_manual_completion_accepts_synced_functional_observations(tmp_path):
         assert "时长证据待复核" in build_result_csv(second, robot.sn).decode("utf-8-sig")
         second.save_functional_check(robot.sn, "battery_hot_swap", "incomplete")
         assert not second.results(robot.sn)[3]["completed"]
+
+
+def test_workbench_answers_robot_questions_without_saving_legacy_stage(tmp_path, monkeypatch):
+    import time
+    from datetime import datetime, timezone
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    pytest.importorskip("pyqtgraph")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from rp1_monitor.desktop_factory import FactoryPanel
+    from rp1_monitor.factory_case_review import RUN, WALK
+    from rp1_monitor.robot_result_sync import _entry
+
+    robot = Robot()
+    relay = HistoryRelay(robot, tmp_path, monkeypatch)
+    standing = relay.add("standing", duration=7200)
+    relay.add("walking", duration=600)
+    with closing(FactoryStore(tmp_path / "first")) as first:
+        robot.sync(first)
+        first.set_model_dof(robot.sn, 28)
+        first.save_calibration_confirmation(robot.sn, True)
+        recover_motion_segments(first, robot.sn, relay.url, robot.robot)
+        robot.sync(first)
+        for r in first.report_rows(robot.sn):
+            if r["case_code"] == "SYS-001":
+                row = dict(r, source_kind="ros2", verdict="待复核" if r["level"] == "项目" else "通过",
+                           actual_result="isolated board result")
+                robot.records[r["row_key"]] = _entry(robot.sn, robot.robot, 28, row, datetime.now(timezone.utc))
+    relay.calls.clear()
+    app = QApplication.instance() or QApplication([])
+    panel = FactoryPanel(lambda: relay.url, tmp_path / "second")
+    wb = panel.workbench
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and not predicate():
+            app.processEvents()
+            time.sleep(.01)
+        assert predicate(), panel.notice.text()
+
+    def rows():
+        return {r["row_key"]: r for r in panel.store.report_rows(robot.sn)}
+
+    def choose(key, answer):
+        assert wb.select_case(key.split("/")[0])
+        button = wb.review_buttons[key][answer]
+        assert button.isVisible() and button.isEnabled(), wb.review_prompts[key].text()
+        button.click()
+        wait_for(lambda: not panel.busy)
+        assert rows()[key]["verdict"] == answer, panel.notice.text()
+        assert not button.isVisible() and panel.work_tabs.currentIndex() == 0
+
+    try:
+        robot.sync(panel.store)
+        panel.activate_sn(robot.sn)
+        panel.show()
+        app.processEvents()
+        assert not panel.local_rows and all(rows()[k]["robot_summary"] for k in ("SYS-001", "SYS-005", "SYS-009", WALK))
+        choose("SYS-001", "通过")
+        choose("SYS-005", "不通过")
+        wb.select_case("SYS-010")
+        assert not panel.motion_result_button.isVisible()
+        choose(WALK, "通过")
+        assert rows()[RUN]["verdict"] == "未测试" and rows()["SYS-010"]["verdict"] == "待复核"
+        assert wb.skip_run.isVisible() and not wb.review_buttons[RUN]["通过"].isVisible()
+        monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Cancel)
+        wb.skip_run.click()
+        assert rows()[RUN]["verdict"] == "未测试"
+        monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Yes)
+        wb.skip_run.click()
+        wait_for(lambda: not panel.busy)
+        assert rows()[RUN]["verdict"] == "不适用" and rows()["SYS-010"]["verdict"] == "通过"
+        assert not panel.local_rows
+        monkeypatch.setattr(panel, "_motion_target", lambda **kw: (relay.url, robot.robot, "ros2", None))
+        choose("SYS-009", "通过")
+        assert [r["segment_id"] for r in panel.local_rows] == [standing]
+        assert [p for p in relay.calls if p.endswith("/data")] == [f"{SEGMENTS_PATH}/{standing}/data"]
+        assert panel.store.db.execute("SELECT count(*) FROM report_edit_history").fetchone()[0] == 5
+        assert not panel.store.results(robot.sn)[3]["history"]
+        robot.sync(panel.store)
+        assert robot.records["SYS-009"]["row"]["verdict"] == "通过"
+        assert robot.records[WALK]["row"]["verdict"] == "通过"
+        assert robot.records["SYS-005"]["row"]["verdict"] == "不通过"
+    finally:
+        wait_for(panel.shutdown)
+        panel.close()
+        app.processEvents()
+
+
+def test_review_rechecks_evidence_and_records_only_the_chosen_result(tmp_path, monkeypatch):
+    from rp1_monitor.factory_case_review import (
+        RUN,
+        WALK,
+        available_decisions,
+        prepare_standing,
+        save_decision,
+    )
+
+    robot = Robot()
+    relay = HistoryRelay(robot, tmp_path, monkeypatch)
+    for kind in ("standing", "walking", "running"):
+        relay.add(kind, duration=600)
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        sn = robot.sn
+        robot.sync(store)
+        recover_motion_segments(store, sn, relay.url, robot.robot)
+
+        def group(code):
+            return [r for r in store.report_rows(sn) if r["case_code"] == code]
+
+        store.save_calibration_confirmation(sn, True)
+        stale = group("SYS-005")
+        store.save_calibration_confirmation(sn, False)
+        with pytest.raises(ValueError, match="变化"):
+            save_decision(store, sn, stale, "SYS-005", "通过")
+        with pytest.raises(ValueError, match="尚未完成"):
+            save_decision(store, sn, group("SYS-005"), "SYS-005", "通过")
+        report = dict(id="RP002", robot_id=robot.robot, source_kind="ros2", report_id=str(uuid4()),
+                      created_at="2026-10-01T02:03:04+00:00", result="pass", message="test",
+                      details={}, tui_version="fixture")
+        store.save_board_snapshot(sn, robot.robot, "ros2", {"RP002": report})
+        with pytest.raises(ValueError, match="子项"):
+            save_decision(store, sn, group("SYS-001"), "SYS-001", "通过")
+        both = group("SYS-010")
+        assert set(available_decisions(both)) == {WALK, RUN}
+        save_decision(store, sn, both, WALK, "通过")
+        with pytest.raises(ValueError, match="变化"):
+            save_decision(store, sn, both, RUN, "通过")
+        save_decision(store, sn, group("SYS-010"), RUN, "通过")
+        assert available_decisions(group("SYS-010")) == {"SYS-010": ""}
+        save_decision(store, sn, group("SYS-010"), "SYS-010", "通过")
+        standing = group("SYS-009")
+        assert not prepare_standing(store, sn, standing[0], None)["duration_satisfied"]
+        with pytest.raises(ValueError, match="复核人"):
+            save_decision(store, sn, standing, "SYS-009", "通过")
+        assert group("SYS-009")[0]["verdict"] == "待复核"
+
+
+def test_board_review_resolves_only_the_exact_archived_model_correction(tmp_path):
+    from datetime import datetime, timezone
+
+    from rp1_monitor import factory_ledger, ledger_sync
+    from rp1_monitor.robot_result_sync import _entry
+
+    robot = Robot()
+    sn, key = robot.sn, "SYS-001/RP002"
+    stamp = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        store.set_model_dof(sn, 28)
+        rows = {r["row_key"]: r for r in store.report_rows(sn)}
+        parent = dict(rows["SYS-001"], source_kind="ros2", verdict="待复核")
+        child = dict(rows[key], source_kind="ros2", verdict="通过", actual_result="isolated test")
+        robot.records["SYS-001"] = _entry(sn, robot.robot, 28, parent, stamp)
+        previous = robot.records[key] = _entry(sn, robot.robot, 24, child, stamp)
+        correct = _entry(sn, robot.robot, 28, child, stamp)
+        robot.sync(store)
+
+        def read():
+            return next(r for r in store.report_rows(sn) if r["row_key"] == key)
+
+        assert read()["verdict"] == "未测试"
+        ledger_sync.ensure(store)
+        cycle = ledger_sync.current_cycle(store, sn)[0]
+        old = ledger_sync.from_v1(previous, cycle)
+
+        def correction(entry, parent_event):
+            return factory_ledger.make_event(
+                sn=sn, cycle_id=parent_event["cycle_id"], row_key=key, kind="measurement", origin="QA",
+                hlc=[2, 0, "QA"], parents=[parent_event["event_id"]], verdict="通过",
+                legacy_record_id=entry["record_id"], summary={"entry": entry})
+
+        other = ledger_sync.from_v1(previous, factory_ledger.cycle_id_for(sn, 2))
+        ledger_sync.save_events(store, [other, correction(correct, other)], on_robot=True)
+        assert read()["verdict"] == "未测试"
+        updated = correction(correct, old)
+        ledger_sync.save_events(store, [old, updated], on_robot=True)
+        linked = read()
+        assert linked["verdict"] == "通过" and correct["record_id"] in linked["robot_summary"]
+        cached = store.db.execute("SELECT payload FROM robot_result_cache WHERE sn=? AND row_key=?", (sn, key)).fetchone()
+        assert json.loads(cached[0]) == previous
+        different = _entry(sn, robot.robot, 28, dict(child, actual_result="different observation"), stamp)
+        ledger_sync.save_events(store, [correction(different, old)], on_robot=True)
+        assert read()["verdict"] == "未测试"
+
+
+def test_pending_standing_never_uses_ambiguous_or_wrong_robot_data(tmp_path, monkeypatch):
+    from rp1_monitor.factory_case_review import prepare_standing
+
+    robot = Robot()
+    relay = HistoryRelay(robot, tmp_path, monkeypatch)
+    relay.add("standing", duration=7200)
+    with closing(FactoryStore(tmp_path / "origin")) as origin, closing(FactoryStore(tmp_path / "review")) as review:
+        robot.sync(origin)
+        recover_motion_segments(origin, robot.sn, relay.url, robot.robot)
+        robot.sync(origin)
+        robot.sync(review)
+        row = next(r for r in review.report_rows(robot.sn) if r["row_key"] == "SYS-009")
+        with pytest.raises(ValueError, match="连接"):
+            prepare_standing(review, robot.sn, row, None)
+        with pytest.raises(ValueError, match="连接"):
+            prepare_standing(review, robot.sn, row, (relay.url, "WRONG", "ros2"))
+        relay.add("standing", duration=7200)
+        relay.calls.clear()
+        with pytest.raises(ValueError, match="唯一匹配"):
+            prepare_standing(review, robot.sn, row, (relay.url, robot.robot, "ros2"))
+        assert not review.list_segments(robot.sn) and not any(p.endswith("/data") for p in relay.calls)
+        assert not review.db.execute("SELECT 1 FROM report_edit_history").fetchone()
 
 
 def test_switch_pc_preserves_manual_and_automatic_results_and_reports(tmp_path):

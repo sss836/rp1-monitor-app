@@ -20,12 +20,14 @@ from PySide6.QtWidgets import (
 )
 
 from .dexhand_test import RULE as DEXHAND_RULE
+from .factory_case_review import QUESTIONS, RUN, available_decisions, can_skip_run
 from .factory_result_summary import current_measurement
 from .factory_test_catalog import CATEGORY_NAMES, MOTION_CASE_CODES, WIFI_CASES, test_catalog
 from .wifi_results import history_text
 from .wifi_results import verdict as wifi_verdict
 from .wifi_session import can_open as can_open_wifi
 from .wifi_session import eligibility
+from .zero_review import review_detail, within_tolerance
 
 
 def _label(text="", name=""):
@@ -70,7 +72,7 @@ _DESCRIPTIONS = {
     "SYS-013": "先固定手臂，清空手指全行程范围。点击后，所选手会使能、回零并自动完成一轮空载动作。",
     "SYS-012": "现场完成远程急停开关对频后，直接记录是否通过。",
     "SYS-005": "保留现有标零工具，完成操作后返回当前SN确认流程状态。",
-    "SYS-006": "点击“连接并只读预检”核对关节。4 秒复位后保持软件 0° 目标，双肘逐步补偿下垂。目视核对刻线后点“核对完成，双肘缓降并失能”，现场确认失能后选择结论。",
+    "SYS-006": "点击“连接并只读预检”核对关节。4 秒复位后按全身实测角逐轴补偿。全部进入 ±0.5° 后目视核对刻线，点“核对完成，双肘缓降并失能”，现场确认失能后选择结论。",
     "SYS-007": "由人员操作独立急停遥控器，完成后确认现场测试结果。",
     "SYS-008": "开始监听SOC，分别标记换电前后的两块电池，再确认主控与通信状态。",
     "SYS-009": "站立记录达到2小时；策略由人员在机器人端手动启动。",
@@ -87,7 +89,7 @@ _HELP = {
     "SYS-013": "固定手臂并退出策略和其他手部程序。清空手指全行程空间，确认可以独立切断手部供电。左右手分别记录，均通过后整项通过。\n" + DEXHAND_RULE,
     "SYS-012": "本页只保存人员点击的通过／不通过结论，不发送对频、急停或电源命令。",
     "SYS-005": "前往“角度与标定”中的现有标零流程。工具使用设备设置中的主界面连接，跳转只定位入口，不自动执行。返回后确认完成或中断；逐电机写零结果仍需后续标定检查。",
-    "SYS-006": "只回到软件 0°，不写入硬件零位。刻线对齐选通过，未对齐选不通过。归零中断时请查看关节和范围，核对现场后重测或记录不通过。编码器复查和对侧行程检查单独保留。",
+    "SYS-006": "缓降前全身实测软件角均在 ±0.5° 内且刻线对齐，才可选通过。超差仍可缓降并失能。中断或缺反馈不能判通过。不写硬件零位。编码器复查和对侧行程检查单独保留。",
     "SYS-007": "独立急停按钮切断电机电源，主控应保持供电；电机反馈中断不能混同主控掉电。本页只记录人工结论，不发送急停或电源命令；本项不单独要求两小时。",
     "SYS-008": "要求主控全程不断电、无重启，换电后供电、BMS通信及运行正常。允许全程连接网线；SOC变化不能自动证明已换电或通过。缺失、过期不补零，断流标未知；缺少SOC仍可记录人工结论。",
     "SYS-009": "站立记录达到2小时（7200秒）满足时长要求；结论由人员依据实际测试填写。",
@@ -138,6 +140,8 @@ class FactoryWorkbench(QWidget):
         self.wifi_buttons = {}
         self.motor_confirmation_buttons = {}
         self.motor_confirmation_labels = {}
+        self.review_buttons = {}
+        self.review_prompts = {}
         self.motion_slots = {}
         self.motion_actions = {}
         self.catalog = {row["code"]: row for row in test_catalog(host.model.currentData(), wifi=True)}
@@ -286,6 +290,31 @@ class FactoryWorkbench(QWidget):
             export_button.setEnabled(False)
             host.motion_export_buttons.append(export_button)
         body.addLayout(top)
+        for key, question in QUESTIONS.items():
+            if key.split("/")[0] != code:
+                continue
+            bar = QFrame()
+            bar.setObjectName("caseQuestion")
+            line = QHBoxLayout(bar)
+            line.setContentsMargins(12, 8, 12, 8)
+            prompt = _label(question, "workbenchSection")
+            line.addWidget(prompt, 1)
+            self.review_prompts[key] = prompt
+            self.review_buttons[key] = {}
+            for answer in ("通过", "不通过"):
+                button = self._button(line, answer, lambda _checked=False, k=key, v=answer:
+                                      host.confirm_case(k, v), primary=answer == "通过")
+                button.setAccessibleName(f"{key} 人工确认 {answer}")
+                self.review_buttons[key][answer] = button
+            body.addWidget(bar)
+            bar.hide()
+        if code == "SYS-010":
+            children = QHBoxLayout()
+            self.walk_status = _label("", "workbenchMuted")
+            children.addWidget(self.walk_status, 1)
+            self.skip_run = self._button(children, "无跑步策略，标记不适用",
+                                         lambda: host.confirm_case(RUN, "不适用"))
+            body.addLayout(children)
         self.environment_labels[code] = _label("", "workbenchMuted")
         body.addWidget(self.environment_labels[code])
         if row["category"] != "MOTION":
@@ -476,10 +505,9 @@ class FactoryWorkbench(QWidget):
                 host.test_type.setCurrentIndex(host.test_type.findData(desired))
             self.motion_slots[code].addWidget(host.motion_record_box)
             self.motion_actions[code].insertWidget(0, host.motion_result_button)
-            host.motion_result_button.show()
             host.motion_type_options.setVisible(code == "SYS-010")
             host.motion_record_heading.setText(f"本轮{row['name']}记录")
-            host.motion_result_button.setText(f"保存{row['name']}测试结果")
+            host.motion_result_button.setText("另存本机运控数据附件")
             host.motion_record_box.show()
         self._notice_changed(host.notice.text())
         self.update_model_controls()
@@ -536,7 +564,8 @@ class FactoryWorkbench(QWidget):
         pending = bool(current and latest["status"] == "incomplete")
         error = host.zero_save_errors.get(host.sn)
         ready = pending and not (self._busy or host.busy or host.closing or error)
-        self.zero_buttons["pass"].setEnabled(bool(ready and receipt["angles_deg"] is not None))
+        in_range = bool(current and within_tolerance(receipt["angles_deg"], receipt["dof"]))
+        self.zero_buttons["pass"].setEnabled(ready and in_range)
         self.zero_buttons["fail"].setEnabled(bool(ready))
         if error:
             message = error
@@ -547,8 +576,11 @@ class FactoryWorkbench(QWidget):
         elif receipt["angles_deg"] is None:
             message = f"本轮已中断，可记录不通过或重新归零。{receipt['reason']}"
         else:
-            delta = max(map(abs, receipt["angles_deg"]))
-            message = f"刻线核对时实测最大偏差 {delta:.2f}°。请现场确认电机已失能，再按刻线核对结果选择通过或不通过。"
+            message = "缓降前实测 · " + review_detail(receipt["angles_deg"], receipt["dof"])
+            if in_range:
+                message += "请现场确认电机已失能，再按刻线核对结果选择通过或不通过。"
+            else:
+                message += "请现场确认电机已失能，可选择不通过或重测。"
             if receipt.get("elbow_trim_deg"):
                 left, right = receipt["elbow_trim_deg"]
                 message += f" 核对时左肘命令 {left:+.2f}°，右肘命令 {right:+.2f}°。"
@@ -557,6 +589,38 @@ class FactoryWorkbench(QWidget):
     def _update_confirmation_controls(self):
         idle = not self._busy and not self.host.busy and not self.host.closing
         rows = {row.get("row_key"): row for row in self._rows} if self._rows_sn == self.host.sn else {}
+        for code in ("SYS-001", "SYS-005", "SYS-009", "SYS-010", "SYS-011"):
+            group = [row for row in rows.values() if row.get("case_code") == code]
+            choices = available_decisions(group)
+            motion = code in MOTION_CASE_CODES.values()
+            active = motion and self.host._active_motion_row()
+            recording = bool(active and active["sn"] == self.host.sn and MOTION_CASE_CODES.get(active["test_type"]) == code)
+            if code == "SYS-010":
+                self.walk_status.setText(rows.get(code, {}).get("child_summary", ""))
+                self.walk_status.setVisible(bool(self.walk_status.text()))
+                self.skip_run.setVisible(can_skip_run(group) and not self.host.has_running_record())
+                self.skip_run.setEnabled(idle and not recording)
+            for key, buttons in self.review_buttons.items():
+                if key.split("/")[0] != code:
+                    continue
+                prompt = self.review_prompts[key]
+                prompt.parentWidget().setVisible(key in choices)
+                if key not in choices:
+                    continue
+                reason = choices[key]
+                text = QUESTIONS[key]
+                if rows[key].get("source_kind") == "simulated":
+                    text = "模拟数据 · " + text
+                if recording:
+                    reason = "本项正在记录，请结束记录后再确认。"
+                if motion and rows[key].get("robot_summary") and key != "SYS-010":
+                    text += "（机器人摘要）"
+                    if key == "SYS-009" and not reason:
+                        text += "\n选择通过时会核实时长，缺原片段时自动补读。"
+                prompt.setText(text + ("\n" + reason if reason else ""))
+                buttons["通过"].setEnabled(idle and not reason)
+                buttons["不通过"].setEnabled(idle and not recording)
+                buttons["通过"].setToolTip(reason or "保存本项人工结论")
         for code, buttons in self.motor_confirmation_buttons.items():
             available = idle and bool(self.host.sn) and bool(rows.get(code, {}).get("evidence"))
             for button in buttons.values():
@@ -681,6 +745,12 @@ class FactoryWorkbench(QWidget):
                 self.motor_confirmation_labels[code].setText(f"已保存人工结论：{verdict}。" if confirmed else "人工复核：尚未确认。")
             if code in self.evidence_labels:
                 summary = actual or "尚未记录结果。"
+                if code in ("SYS-005", "SYS-001") and verdict in {"通过", "不通过"} and row.get("edited"):
+                    summary = f"本次人工结论 · {verdict}\n原始记录 · {summary}"
+                if code == "SYS-005" and row.get("robot_summary"):
+                    self.host.calibration_confirmation_note.setText(
+                        "机器人已记录标定流程完成，请按现场验收结果选择结论。" if row.get("calibration_completed") and verdict == "待复核"
+                        else "机器人标定记录 · " + verdict)
                 if row.get("soc_summary"):
                     summary = row["soc_summary"] + "\n" + summary
                 if code == "SYS-013" and not self.host.sn:
@@ -709,6 +779,7 @@ class FactoryWorkbench(QWidget):
 _STYLE = """
 QWidget#factoryWorkbench { background:transparent; }
 QWidget#factoryWorkbench QFrame#workbenchPane { background:white;border:1px solid #dfe6f0;border-radius:11px; }
+QWidget#factoryWorkbench QFrame#caseQuestion {background:#f1f6ff;border:1px solid #c8dcff;border-radius:8px;}
 QWidget#factoryWorkbench QTreeWidget#workbenchTree { background:white;border:none;outline:0;font-size:13px; }
 QTreeWidget#workbenchTree::item { border-bottom:1px solid #edf1f7;padding:4px 6px; }
 QTreeWidget#workbenchTree::item:hover { background:#f3f6fc; }

@@ -1348,7 +1348,13 @@ class FactoryStore:
     def save_software_zero(self, attempt):
         """Store the native receipt for review, never infer the operator's verdict."""
         from .postzero_reader import supported_observation
-        from .software_zero import valid_elbow_trim, valid_tracking_peak, valid_zero_angles
+        from .software_zero import (
+            valid_elbow_trim,
+            valid_joint_trim,
+            valid_tracking_peak,
+            valid_zero_angles,
+        )
+        from .zero_review import TOLERANCE_DEG
 
         sn = _sn(attempt["sn"])
         robot = _robot_id.validate_python(attempt["robot_id"])
@@ -1366,11 +1372,16 @@ class FactoryStore:
             raise ValueError("归零结束反馈无效，请复核实际记录")
         receipt = {k: str(UUID(str(attempt[k]))) for k in ("session_id", "stream_id", "run_id")}
         receipt.update(robot_id=robot, dof=dof, observed_at=_now(), angles_deg=angles,
+                       review_tolerance_deg=TOLERANCE_DEG,
                        manual_disable_requested=attempt.get("manual_disable_requested") is True,
                        elbow_release_complete=angles is not None,
                        elbow_trim_deg=attempt["elbow_trim_deg"] if angles is not None else None,
                        configuration_sha256=attempt["configuration_sha256"], reset_sha256=attempt["reset_sha256"],
                        reason=attempt["reason"][:500] if angles is None else "")
+        if angles is not None and "joint_trim_deg" in attempt:
+            if not valid_joint_trim(attempt["joint_trim_deg"], dof, receipt["elbow_trim_deg"]):
+                raise ValueError("软件归零补偿命令记录无效")
+            receipt["joint_trim_deg"] = attempt["joint_trim_deg"][:]
         if "tracking_peak" in attempt:
             if not valid_tracking_peak(attempt["tracking_peak"], dof):
                 raise ValueError("软件归零跟踪峰值记录无效")
@@ -1385,6 +1396,8 @@ class FactoryStore:
                                     _software_zero=receipt)
 
     def confirm_software_zero(self, sn, result_id, status):
+        from .zero_review import review_detail, within_tolerance
+
         if status not in ("pass", "fail"):
             raise ValueError("请人工选择通过或不通过")
         with self.lock, self.db:
@@ -1398,6 +1411,8 @@ class FactoryStore:
             self._check_identity(sn, receipt["robot_id"], "ros2")
             if receipt["angles_deg"] is None and status == "pass":
                 raise ValueError("本轮软件归零中断，不能判通过")
+            if status == "pass" and not within_tolerance(receipt["angles_deg"], receipt["dof"]):
+                raise ValueError(review_detail(receipt["angles_deg"], receipt["dof"]))
             note = "现场人工核对刻线" if receipt["angles_deg"] is not None else "软件归零中断，现场人员确认不通过"
             return self.save_result(sn, 3, status, note, attachment_ids=latest["attachment_ids"],
                                     _software_zero=receipt)

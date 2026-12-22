@@ -613,7 +613,7 @@ class ControlSession:
         while not self.control.commands.empty():
             self.control.commands.get_nowait()
 
-    def disable(self, *, zero_angles_deg=None, elbow_trim_deg=None):
+    def disable(self, *, zero_angles_deg=None, elbow_trim_deg=None, joint_trim_deg=None):
         self.zero = None
         self.state("stopping", "正在结束目标发送并发送失能指令")
         if self.manual_engine is not None:
@@ -642,7 +642,7 @@ class ControlSession:
                 and not self.control.stop.is_set()):
             self.control.check()
             self.emit(dict(type="state", state="disabled", message=message, zero_angles_deg=zero_angles_deg,
-                           elbow_trim_deg=elbow_trim_deg, elbow_release_complete=True,
+                           elbow_trim_deg=elbow_trim_deg, joint_trim_deg=joint_trim_deg, elbow_release_complete=True,
                            disable_sent=True, hardware_stop_verified=False))
         else:
             self.state("disabled", message)
@@ -904,7 +904,8 @@ class ControlSession:
             if self.control.disable_requested.is_set():
                 self._requested_disable()
             else:
-                self.disable(zero_angles_deg=zero.review_angles, elbow_trim_deg=zero.review_trim_deg)
+                self.disable(zero_angles_deg=zero.review_angles, elbow_trim_deg=zero.review_trim_deg,
+                             joint_trim_deg=zero.review_joint_trim_deg)
             return
         self._send_target(target, kp=kp, kd=kd)
         if self.zero is not None and now - self.last_emit >= 0.2:
@@ -912,6 +913,7 @@ class ControlSession:
             self.emit(dict(type="software_zero", phase=zero.phase, progress=zero.progress,
                            angles_deg=list(map(math.degrees, zero.actual)), elbow_trim_deg=zero.elbow_trim_deg[:],
                            elbow_status=[e.status for e in zero.elbows],
+                           joint_trim_deg=zero.joint_trim_deg[:], joint_status=[s.status for s in zero.supports],
                            targets_deg=list(map(math.degrees, zero.feedback_target)), tracking_peak=zero.tracking_peak))
 
     def _start_manual(self, command):
