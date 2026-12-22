@@ -6,6 +6,45 @@ from rp1_monitor.desktop_local_records import BatchVerification, LocalRecordsPag
 from rp1_monitor.local_records import RecordSummary
 
 
+def test_missing_station_explains_preview_failure_and_disables_evidence_retry(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from PySide6.QtWidgets import QDialog
+
+    from rp1_monitor.factory_store import FactoryStore
+
+    app = QApplication.instance() or QApplication([])
+    with closing(FactoryStore(tmp_path / "private")) as store:
+        sn = "MOCK-SN"
+        store.set_model_dof(sn, 24)
+        panel = Mock(store=store, sn=sn)
+        panel.result_summary.busy = False
+        panel.result_summary.pending_count.return_value = 0
+        panel.result_summary.export_directory = tmp_path / "reports"
+        panel.robot_results._connection.return_value = (None, None)
+        panel._job.side_effect = lambda prepare, confirm: confirm(prepare())
+        page = LocalRecordsPage(panel)
+        page.session = {"can_submit_factory": True}
+        page.request = Mock()
+        selected = RecordSummary(sn, "24轴", "MFG", False, "RP-1", "ros2", "", "", {}, [], False, "")
+        page.loaded([selected])
+        page.grid.selectRow(0)
+        assert not page.retry_button.isEnabled()
+        page.retry_button.click()
+        page.submit_one()
+        assert "上位机编号" in page.status.text() and "保存编号" in page.status.text()
+        assert "诊断编号" in page.status.text() and "无法冻结" not in page.status.text()
+        assert list((tmp_path / "reports").glob("*.csv"))
+        store.save_report_edits("", [], "PC-01")
+        monkeypatch.setattr(BatchVerification, "exec", lambda dialog: QDialog.DialogCode.Rejected)
+        page.submit_one()
+        assert page.status.text() == "已取消"
+        page.request.assert_not_called()
+        page.close()
+        page.deleteLater()
+        app.processEvents()
+
+
 def test_upload_with_review_draft_requires_choice(monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 

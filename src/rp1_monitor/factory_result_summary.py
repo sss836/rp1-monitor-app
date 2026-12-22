@@ -840,7 +840,12 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 row["evidence"] = "\n".join(evidence)
                 row["_inputs"].append(angle_check)
             if zero:
-                from .zero_review import TOLERANCE_DEG, review_detail, within_tolerance
+                from .zero_review import (
+                    TOLERANCE_DEG,
+                    complete_feedback,
+                    review_detail,
+                    within_tolerance,
+                )
 
                 # The optional limit inspection retains its original evidence.
                 # It must not decide the new visual inspection on the operator's behalf.
@@ -849,10 +854,16 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                             if angles is not None else "软件归零中断。" + zero["reason"])
                 rule = "保持全身软件 0° 目标时目视核对刻线，失能后由人员选择通过或不通过。归零中断不能判通过。"
                 if zero.get("review_tolerance_deg") == TOLERANCE_DEG:
-                    rule = f"缓降前所有关节实测软件角均在 ±{TOLERANCE_DEG:g}° 内且刻线对齐，失能后人工确认。中断或缺反馈不能判通过。"
+                    # Keep previously finalized source snapshots and their record IDs intact.
+                    historical = head["status"] != "incomplete" and head.get("zero_angle_policy") != "reference"
+                    rule = (f"缓降前所有关节实测软件角均在 ±{TOLERANCE_DEG:g}° 内且刻线对齐，失能后人工确认。中断或缺反馈不能判通过。"
+                            if historical else
+                            f"缓降前实测软件角与 ±{TOLERANCE_DEG:g}° 的比较仅供参考。现场确认失能后，按刻线对齐情况人工判定。中断或缺反馈不能判通过。")
                     if angles is not None:
-                        measured = "缓降前实测 · " + review_detail(angles, zero["dof"])
+                        measured = "缓降前实测 · " + review_detail(angles, zero["dof"], historical=historical)
                 row["zero_within_tolerance"] = within_tolerance(angles, zero["dof"])
+                row["zero_feedback_complete"] = complete_feedback(zero)
+                row["zero_result_id"] = head["result_id"]
                 verdict = _STATUS[head["status"]]
                 review = ("待人工核对" if head["status"] == "incomplete" else
                           f"人工核对：{verdict}，记录时间 {head['created_at']}")
@@ -1063,6 +1074,7 @@ def _apply_report_edits(store, sn, edits, *, current=None):
     if current is None:
         current = {row["row_key"]: row for row in report_rows(store, sn)}
     validated, seen, issues = [], set(), {}
+    confirmed_ids = {}
     for edit in edits:
         if not isinstance(edit, dict) or not {"row_key", "source_token", "fields"} <= set(edit) or set(edit) - {"row_key", "source_token", "fields", "reason", "edit_token", "standing_review"}:
             raise ValueError("结果修改字段无效")
@@ -1092,15 +1104,28 @@ def _apply_report_edits(store, sn, edits, *, current=None):
         if not isinstance(reason, str) or len(reason) > 2000:
             raise ValueError("改判原因必须为不超过2000字的文字")
         changed_verdict = "verdict" in fields and fields["verdict"] != current[key]["verdict"]
+        source_token = edit["source_token"]
         if key == "SYS-006" and changed_verdict and fields["verdict"] == "通过" and current[key].get("zero_summary_only"):
             raise ValueError("机器人摘要没有逐轴反馈，请在保存归零原件的工位核对 SYS-006")
         if key == "SYS-006" and "zero_interrupted" in current[key] and changed_verdict:
             if current[key]["zero_interrupted"] and fields.get("verdict") == "通过":
                 raise ValueError("本轮软件归零中断，不能判通过")
-            if fields.get("verdict") == "通过" and not current[key]["zero_within_tolerance"]:
-                raise ValueError("本轮软件归零实测角超出 ±0.5°，不能判通过")
+            if fields["verdict"] == "通过" and not current[key]["zero_feedback_complete"]:
+                raise ValueError("本轮软件归零反馈或失能请求记录不完整，不能判通过")
             if current[key]["original_verdict"] == "待复核":
-                raise ValueError("请先在 SYS-006 核对本轮软件归零记录并选择结论")
+                if current[key].get("robot_summary") or fields["verdict"] not in {"通过", "不通过"}:
+                    raise ValueError("请在保存归零原件的工位核对 SYS-006 并选择通过或不通过")
+                # A manual decision in the summary must also finish the same pending
+                # inspection. Any later error in the batch rolls both writes back.
+                status = "pass" if fields["verdict"] == "通过" else "fail"
+                saved = store._confirm_software_zero(sn, current[key]["zero_result_id"], status)
+                reviewed = next(r for r in report_rows(store, sn) if r["row_key"] == key)
+                if (reviewed.get("robot_summary") or reviewed.get("zero_result_id") != saved["result_id"]
+                        or reviewed["verdict"] != fields["verdict"]):
+                    raise UploadReviewConflict("SYS-006 归零记录已变化，请重新核对。")
+                confirmed_ids[current[key]["record_id"]] = reviewed["record_id"]
+                source_token = reviewed["source_token"]
+                fields = {"actual_result": reviewed["actual_result"], "evidence": reviewed["evidence"], **fields}
         audit = None
         if key == "SYS-009" and changed_verdict and fields["verdict"] in {"通过", "不通过"}:
             context = standing_review_context(store, sn, row=current[key])
@@ -1146,7 +1171,7 @@ def _apply_report_edits(store, sn, edits, *, current=None):
                 merged["notes"] = "\n".join(filter(None, (cleaned.rstrip(), audit)))
         before = {field: current[key][field] for field in EDITABLE_FIELDS}
         if merged != before:
-            validated.append((sn, key, edit["source_token"], _json(merged), before, merged, reason.strip()))
+            validated.append((sn, key, source_token, _json(merged), before, merged, reason.strip()))
     if issues:
         raise ReportReviewRequired(issues)
     if validated:
@@ -1154,6 +1179,7 @@ def _apply_report_edits(store, sn, edits, *, current=None):
     for entry in validated:
         trace.append_edit(store.db, entry[0], entry[1], entry[2], entry[4], entry[5], entry[6])
     store.db.executemany("INSERT INTO report_edits VALUES(?,?,?,?) ON CONFLICT(sn,row_key) DO UPDATE SET source_token=excluded.source_token,fields=excluded.fields", [entry[:4] for entry in validated])
+    return confirmed_ids
 
 
 def _csv_text(value):
@@ -1335,7 +1361,7 @@ def _apply_upload_reviews(store, sn, reviews, reviewer, standing_review):
         edits.append(edit)
     if len(edits) != len(reviews):
         raise UploadReviewConflict("复核行已变化，请重新打开上传窗口。")
-    _apply_report_edits(store, sn, edits)
+    return _apply_report_edits(store, sn, edits)
 
 
 def export_result_summary(store, sn, output_dir, *, reviews=None, reviewer="", expected_sha256=None,
@@ -1354,10 +1380,10 @@ def export_result_summary(store, sn, output_dir, *, reviews=None, reviewer="", e
         if reviews:
             if not reviewer.strip() or hashlib.sha256(raw).hexdigest() != expected_sha256:
                 raise UploadReviewConflict("复核时的结果已变化或缺少复核人，请重新打开上传窗口核对。")
-            _apply_upload_reviews(store, sn, reviews, reviewer, standing_review)
+            confirmed_ids = _apply_upload_reviews(store, sn, reviews, reviewer, standing_review)
             rows = _csv_rows(store, sn)
             final = {row["record_id"]: row["verdict"] for row in rows}
-            if any(final.get(identifier) != verdict for identifier, verdict in reviews.items()):
+            if any(final.get(confirmed_ids.get(identifier, identifier)) != verdict for identifier, verdict in reviews.items()):
                 raise UploadReviewConflict("当前结果与复核结论不一致，请重新打开上传窗口核对。")
             raw = build_result_csv(store, sn, rows=rows)
         audit = trace.manifest(store.db, sn, rows, "", _rules()["_source_sha256"])

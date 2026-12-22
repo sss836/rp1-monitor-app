@@ -42,6 +42,7 @@ class NativePlatformError(BridgeError):
             "ledger_cycle_open": "该 SN 已有进行中的测试轮次。",
             "ledger_cycle_unknown": "平台没有该测试轮次，请先同步。",
             "ledger_identity_stale": "机器人档案身份已被其他上位机更新，请重新读取机器人后再试。",
+            "task_owner_or_destination_mismatch": "当前账号和平台下找不到对应任务。请核对原提交账号及平台。未上传的记录请先点「上传结果」。",
             "ledger_hw_bound_elsewhere": "该硬件此前登记为其他 SN，请核对铭牌，确属更换后填写原因再登记。",
             "ledger_reason_required": "更换主板或机器人编号需要填写原因。",
             "ledger_integrity": "测试事件内容与编号不符，已拒绝；请保留本机记录并联系管理员。",

@@ -1,12 +1,14 @@
 """Portable, immutable per-SN evidence. Never transfer a workstation DB or its settings."""
 
 import base64
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 from collections import Counter
 from pathlib import Path
@@ -342,7 +344,10 @@ def guard_cycle(store, sn, cid):
 
 def fetch(client, route, f, cache):
     sha = f["sha256"]
-    if not HEX.fullmatch(sha) or not 0 <= f["size"] <= 8 * 1024**3:
+    size = f["size"]
+    if (not HEX.fullmatch(sha) or type(size) is not int or not 0 <= size <= 8 * 1024**3
+            or len(f["parts"]) != (size + BLOCK - 1) // BLOCK
+            or any(not HEX.fullmatch(key) for key in f["parts"])):
         raise ValueError("下载清单无效")
     target = cache / sha
     if target.is_symlink():
@@ -351,21 +356,38 @@ def fetch(client, route, f, cache):
         if file_info(target, "", "", "", 0, {})["sha256"] == sha:
             return target
         raise ValueError("已下载的原件校验失败，未覆盖原文件")
-    with tempfile.NamedTemporaryFile(dir=cache) as out:
+    # Keep the private staging file across cancellations. Only a complete, verified
+    # object is ever linked into the evidence cache under its content hash.
+    partial = cache / (sha + ".partial")
+    fd = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b") as out:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o077):
+            raise ValueError("下载临时文件异常")
         h = hashlib.sha256()
         for i, key in enumerate(f["parts"]):
-            data = client.call("GET", route + f"/files/{sha}/{i}")
-            buf = base64.b64decode(data["data"], validate=True)
-            if digest(buf) != key or len(buf) != min(BLOCK, f["size"] - out.tell()):
-                raise ValueError("下载分块校验失败")
-            out.write(buf)
+            offset = i * BLOCK
+            length = min(BLOCK, size - offset)
+            out.seek(offset)
+            buf = out.read(length)
+            if len(buf) != length or digest(buf) != key:
+                data = client.call("GET", route + f"/files/{sha}/{i}")
+                buf = base64.b64decode(data["data"], validate=True)
+                if len(buf) != length or digest(buf) != key:
+                    raise ValueError("下载分块校验失败")
+                out.seek(offset)
+                out.write(buf)
             h.update(buf)
-        if h.hexdigest() != sha or out.tell() != f["size"]:
+        if h.hexdigest() != sha or out.tell() != size:
             raise ValueError("下载原件校验失败")
+        out.truncate(size)
         out.flush()
         os.fsync(out.fileno())
-        os.fchmod(out.fileno(), 0o400)
-        os.link(out.name, target)
+        os.link(partial, target, follow_symlinks=False)
+        os.fchmod(fd, 0o400)
+        partial.unlink()
     return target
 
 
@@ -574,6 +596,16 @@ def restore_pending(dest, sn, pending):
     return [f"{uid} 仅取回未封存的采样缓存，缺少完整原件" for uid in sorted(active)]
 
 
+def _sync_restore_cycle(store, client, sn, cid, sources, owner):
+    identity = store.report_identity(sn)
+    if identity and sources and (identity["robot_id"], identity["source_kind"]) not in sources:
+        raise ValueError("当前电脑上的机器人身份与备份不一致")
+    guard_cycle(store, sn, cid)
+    current = ledger.sync_backend(store, client, sn, owner=owner, upload=False)
+    if current["cycle_id"] != cid or current["cycle_state"] == "CLOSED":
+        raise ValueError("平台轮次已变化，请重新选择")
+
+
 def restore(store, client, sn, n, owner):
     from .factory_store import FactoryStore
 
@@ -611,6 +643,12 @@ def restore(store, client, sn, n, owner):
             sources.add((m["robot_id"], m["source_kind"]))
         if len(sources) > 1 or (remote.get("model") and remote["model"] != m["model"]):
             raise ValueError("平台记录存在来源或机型冲突，未合并")
+    closed = remote["cycle"]["state"] == "CLOSED"
+    if not closed:
+        # A cancelled multi-file download must not lose the platform's event inventory.
+        _sync_restore_cycle(store, client, sn, cid, sources, owner)
+    for snapshot in inventory:
+        m = snapshot["manifest"]
         for f in m["files"]:
             path = files.get(f["sha256"]) or fetch(client, route, f, archive)
             if f["kind"] == "partial":
@@ -627,22 +665,11 @@ def restore(store, client, sn, n, owner):
                 fp.write(encode(m))
     if not groups:
         raise ValueError("未找到实测索引")
-    closed = remote["cycle"]["state"] == "CLOSED"
     dest = FactoryStore(archive / "history") if closed else store
     try:
         ledger.ensure(dest)
         if not closed:
-            identity = dest.report_identity(sn)
-            if (
-                identity
-                and sources
-                and (identity["robot_id"], identity["source_kind"]) not in sources
-            ):
-                raise ValueError("当前电脑上的机器人身份与备份不一致")
-            guard_cycle(dest, sn, cid)
-            current = ledger.sync_backend(dest, client, sn, owner=owner, upload=False)
-            if current["cycle_id"] != cid or current["cycle_state"] == "CLOSED":
-                raise ValueError("平台轮次已变化，请重新选择")
+            _sync_restore_cycle(dest, client, sn, cid, sources, owner)
         notes.extend(merge(dest, sn, groups, files))
         notes.extend(restore_pending(dest, sn, pending))
         pin(dest, sn, cid)

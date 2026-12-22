@@ -194,6 +194,36 @@ def test_reopened_cycle_only_takes_results_after_it_opened(tmp_path, monkeypatch
     assert behind["state"] == "cycle_behind" and behind["robot_cycle"] == f"{SN}#2"
 
 
+@pytest.mark.parametrize(("reply", "reason"), [
+    ({"header": {"sn": "OTHER"}, "installed_sn": SN}, "identity_conflict"),
+    ({"header": {"sn": SN}, "installed_sn": "OTHER"}, "identity_conflict"),
+    ({"header": {"sn": SN, "hw_fingerprint": "a"}, "hw_fingerprint": "b"}, "identity_conflict"),
+    ({"header": {"sn": SN}, "cycles": [SN + "#2"]}, "cycle_behind"),
+    ({"header": None, "installed_sn": None}, "needs_identity"),
+])
+def test_robot_sync_does_not_write_legacy_results_when_archive_paused(desks, monkeypatch, reply, reason):
+    a, _ = desks
+    calls = []
+    monkeypatch.setattr("rp1_monitor.robot_result_sync._entries",
+                        lambda *args: [entry("SYS-003", "local", "通过", kind="ros2")])
+
+    def latest(context, **request):
+        calls.append(request)
+        return {"sn": SN, "robot_id": "RP-1", "entries": []}
+
+    def archive(context, request):
+        assert request["op"] == "read"
+        return reply
+
+    result, _ = synchronize(a, CONTEXT, exchange=latest, ledger_exchange=archive)
+    assert result["ledger"]["state"] == reason
+    assert calls == [{}]
+    assert a.db.execute("SELECT synced_generation FROM robot_sample_binding WHERE sample_id=?", (SN,)).fetchone()[0] is None
+    if reason == "identity_conflict":
+        assert "诊断编号" in result["ledger"]["message"]
+        assert not ledger_sync.local_events(a, SN)
+
+
 def test_robot_sync_keeps_schema_1_working_when_the_ledger_is_unavailable(tmp_path, monkeypatch, desks):
     a, _ = desks
     records = {}
@@ -340,6 +370,78 @@ def test_only_bound_robot_can_push_events(tmp_path, monkeypatch, desks):
     with pytest.raises(ledger_sync.LedgerSyncError, match="身份"):
         ledger_sync.sync_backend(a, platform, SN)
     assert not platform.events and not any(method == "POST" for method, _ in platform.calls)
+
+
+def test_conflict_fetch_is_selective_read_only_and_keeps_both_heads(desks):
+    a, b = desks
+    platform = Platform()
+    pending = entry("SYS-004", "pending", "待复核", kind="ros2")
+    pending["row"]["notes"] = "核对参数"
+    ledger_sync.record_entries(a, SN, [pending, entry("SYS-002", "other", "通过")], origin="A", operator="")
+    ledger_sync.sync_backend(a, platform, SN)
+    ledger_sync.record_entries(b, SN, [entry("SYS-004", "pass", "通过", kind="ros2")], origin="B", operator="")
+    state = ledger_sync.sync_backend(b, platform, SN)
+    assert state["missing_summaries"] == 2
+    platform.calls.clear()
+    assert ledger_sync.restore_conflict_summaries(b, platform, state) == state
+    assert not platform.calls
+    state["review_contract"] = 1
+    restored = ledger_sync.restore_conflict_summaries(b, platform, state)
+    assert restored["missing_summaries"] == 1
+    assert ledger_sync.review_basis(restored) == ledger_sync.review_basis(state)
+    assert restored["readiness"]["hard_blockers"] == state["readiness"]["hard_blockers"]
+    heads = restored["conflicts"][0]["heads"]
+    assert {head["verdict"] for head in heads} == {"待复核", "通过"}
+    assert {head["notes"] for head in heads} == {"核对参数", ""}
+    assert all(head["observed_at"] == pending["observed_at"] and not head["needs_summary"] for head in heads)
+    assert ledger_sync.restore_conflict_summaries(b, platform, restored) == restored
+    assert len(platform.calls) == 1 and platform.calls[0][0] == "GET"
+    assert platform.calls[0][1].count("summary_ids=") == 1
+
+
+@pytest.mark.parametrize("reason", ["timeout", "unsupported"])
+def test_native_sync_keeps_conflicts_visible_after_summary_failure_and_retry(tmp_path, desks, monkeypatch, reason):
+    from rp1_monitor.platform_client import NativePlatformError
+    from rp1_monitor.platform_workspace import NativePlatformService
+
+    a, b = desks
+    platform = Platform()
+    platform.base_url = "https://factory.invalid"
+    for store, choice in ((a, "待复核"), (b, "通过")):
+        ledger_sync.record_entries(store, SN, [entry("SYS-004", choice, choice, kind="ros2")],
+                                   origin=choice, operator="")
+    ledger_sync.sync_backend(a, platform, SN)
+    original = platform.call
+    downloads = []
+
+    def intermittent(method, path, **kwargs):
+        if "summary_ids=" in path:
+            downloads.append(path)
+            if len(downloads) == 1:
+                if reason == "unsupported":
+                    return {"events": []}
+                raise NativePlatformError("request_deadline_exceeded")
+        return original(method, path, **kwargs) | {"review_contract": 1}
+
+    service = NativePlatformService(tmp_path / "private", factory_directory=b.directory)
+    monkeypatch.setattr(platform, "call", intermittent)
+    monkeypatch.setattr(service, "session", lambda: dict(system="MFG", generation=1))
+    monkeypatch.setattr(service, "_require", lambda permission: "user")
+    service.client = platform
+    try:
+        first = service._ledger("ledger_sync", {"sn": SN})["ledger"]
+        assert first["unsent"] == 0 and first["missing_summaries"] == 1
+        assert "诊断编号" in first["summary_issue"]
+        second = service._ledger("ledger_sync", {"sn": SN})["ledger"]
+        assert second["missing_summaries"] == 0 and "summary_issue" not in second
+        assert first["basis_digest"] == second["basis_digest"]
+        assert len(downloads) == 2 and len(second["conflicts"]) == 1
+        with pytest.raises(NativePlatformError, match="ledger_conflict"):
+            service._ledger("ledger_final_submit", {"sn": SN, "review_token": second["review_token"]})
+        assert len(platform.events) == 2 and not platform.submissions
+    finally:
+        service.client = None
+        service.close()
 
 
 def test_restore_summaries_and_fresh_model_on_replacement_station(tmp_path, desks, monkeypatch):

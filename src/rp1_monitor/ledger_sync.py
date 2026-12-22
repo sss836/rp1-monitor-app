@@ -271,8 +271,15 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
     cycle_id, _, opened_at = current_cycle(store, sn)
     result = exchange(context, {"op": "read", "cycle_id": cycle_id})
     header = result.get("header")
+    installed = result.get("installed_sn")
+    if installed and installed != sn:
+        raise LedgerSyncError("ledger_identity_stale", f"读取期间采集端 SN 已变为 {installed}，当前样品为 {sn}，请重新连接核对。")
     if header and header.get("sn") != sn:
-        raise LedgerSyncError("ledger_identity_stale", f"机器人测试档案登记的 SN 为 {header.get('sn')}，与当前样品 {sn} 不同，请按铭牌核对")
+        raise LedgerSyncError("ledger_identity_stale", f"机器人档案 SN 为 {header.get('sn')}，当前样品为 {sn}。"
+                              "请按铭牌核对。可在本机测试记录中按原 SN 查看历史。")
+    if (header and header.get("hw_fingerprint") and result.get("hw_fingerprint")
+            and header["hw_fingerprint"] != result["hw_fingerprint"]):
+        raise LedgerSyncError("ledger_identity_stale", "机器人档案与当前主控硬件不一致，请核对铭牌及主控更换记录。")
     newer = max((core.parse_cycle(c)[1] for c in result.get("cycles", ()) if c.startswith(sn + "#")), default=0)
     if newer > core.parse_cycle(cycle_id)[1]:
         # Another desktop already tests a reopened cycle; learn its opening time from the platform first.
@@ -379,7 +386,7 @@ def origin_of(store):
 
 
 def robot_step(store, context, sn, entries, *, exchange=station_ledger):
-    """Runs after every schema 1 robot sync. Never breaks it: older robot runtimes lack the ledger."""
+    """Check the archive before any legacy write. Older runtimes may lack the ledger."""
     try:
         ensure(store)
         state = sync_robot(store, context, sn, entries, origin=origin_of(store), exchange=exchange)
@@ -392,17 +399,32 @@ def robot_step(store, context, sn, entries, *, exchange=station_ledger):
     except Exception as error:  # noqa: BLE001 - reported to the executor, schema 1 sync stays usable
         state = {"state": "error", "message": str(error)[:300]}
         if getattr(error, "code", None) == "ledger_identity_stale":
-            state["state"] = "identity_conflict"
+            from .ledger_evidence import incident
+
+            state = {"state": "identity_conflict", "message": incident(error.message)}
     try:
         if state["state"] == "error":
             # A missing link does not resolve a previously observed identity conflict.
-            previous = last_status(store, sn).get("robot", {}).get("state")
-            if previous in {"identity_conflict", "needs_identity"}:
-                state["state"] = previous
+            previous = last_status(store, sn).get("robot", {})
+            if previous.get("state") in {"identity_conflict", "needs_identity", "cycle_behind"}:
+                state = {key: value for key, value in previous.items() if key != "at"}
         remember_status(store, sn, "robot", state)
     except Exception:  # noqa: BLE001
         pass
     return state
+
+
+def _conflict_head(event):
+    summary = event.get("summary") or {}
+    entry = summary["entry"] if isinstance(summary.get("entry"), dict) else {}
+    row = entry.get("row") or summary.get("row")
+    row = row if isinstance(row, dict) else {}
+    return {key: event[key] for key in ("event_id", "origin", "operator", "verdict", "hlc")} | {
+        "observed_at": entry.get("observed_at") or "",
+        "actual_result": str(row.get("actual_result") or "")[:4000],
+        "notes": str(row.get("notes") or "")[:4000],
+        "needs_summary": event.get("summary") is None and bool(event.get("summary_sha256")),
+    }
 
 
 def status(store, sn):
@@ -421,8 +443,7 @@ def status(store, sn):
     conflicts = []
     for block in core.readiness(items, states)["hard_blockers"]:
         heads = [by_id[key] for key in states[block["row_key"]]["frontier"]]
-        conflicts.append({**block, "heads": [
-            {key: e[key] for key in ("event_id", "origin", "operator", "verdict", "hlc")} for e in heads]})
+        conflicts.append({**block, "heads": [_conflict_head(e) for e in heads]})
     for line in lines:
         head = by_id.get(line.get("head")) or {}
         summary = head.get("summary") or {}
@@ -518,12 +539,13 @@ def _pull(store, client, sn):
     return remote
 
 
-def restore_summaries(store, client, sn, cycle_id):
+def restore_summaries(store, client, sn, cycle_id, *, event_ids=None):
     """Explicitly restore verified summaries, never manufacture CSV, attachments or measured values."""
     if current_cycle(store, sn)[0] != cycle_id:
         raise LedgerSyncError("ledger_basis_stale", "测试轮次已变，请先同步台账。")
     wanted = [e["event_id"] for e in local_events(store, sn, cycle_id)
-              if e["summary"] is None and e["summary_sha256"]]
+              if e["summary"] is None and e["summary_sha256"]
+              and (event_ids is None or e["event_id"] in event_ids)]
     n = core.parse_cycle(cycle_id)[1]
     restored = 0
     for offset in range(0, len(wanted), 16):
@@ -538,6 +560,22 @@ def restore_summaries(store, client, sn, cycle_id):
         save_events(store, items, on_backend=True)
         restored += sum(e["summary"] is not None for e in items)
     return restored
+
+
+def restore_conflict_summaries(store, client, state):
+    """Fetch only the missing evidence behind hard blockers, without making a decision."""
+    if state.get("review_contract") != 1 or state["problems"] or state["cycle_state"] == "CLOSED":
+        return state
+    wanted = {head["event_id"] for item in state["conflicts"] for head in item["heads"]
+              if head["needs_summary"]}
+    if not wanted:
+        return state
+    sn = state["sn"]
+    restore_summaries(store, client, sn, state["cycle_id"], event_ids=wanted)
+    refreshed = status(store, sn)
+    if any(refreshed[key] != state[key] for key in ("cycle_id", "basis_digest", "model")):
+        raise LedgerSyncError("ledger_basis_stale", "取回冲突摘要期间台账已变化，请重新同步。")
+    return state | refreshed
 
 
 def _bind_before_upload(store, client, sn, known, station_id):

@@ -450,6 +450,16 @@ class NativePlatformService:
                     status = {"state": "synced" if allowed and not state["problems"] else "read_only",
                               "problems": state["problems"]}
                     ledger_sync.remember_status(store, sn, "platform", status)
+                    try:
+                        state = ledger_sync.restore_conflict_summaries(store, self.client, state)
+                    except BridgeError as exc:
+                        if exc.code not in {"network_error", "request_deadline_exceeded"}:
+                            raise
+                        state["summary_issue"] = ledger_evidence.incident("结论已保留，冲突摘要下载中断，可重新同步台账。")
+                    except ledger_sync.LedgerSyncError as exc:
+                        if exc.code != "ledger_summary_unavailable":
+                            raise
+                        state["summary_issue"] = ledger_evidence.incident(exc.message)
                     if allowed:
                         try:
                             backup = ledger_evidence.sync(store, self.client, sn, state, owner, observer_issues)

@@ -102,7 +102,8 @@ def test_review_token_filter_and_delivery_are_explicit():
                last_receipt={"revision": 1, "report_state": "RENDERED", "notification": {"state": "FAILED"},
                              "archive_id": None, "basis_digest": "b" * 64},
                conflicts=[{"row_key": "SYS-001/RP003", "reason": "核对", "heads": [
-                   {"origin": "PC-01", "event_id": "test", "operator": "", "verdict": "不通过"}]}])
+                   {"origin": "PC-01", "event_id": "test", "operator": "", "verdict": "不通过",
+                    "actual_result": "读数 1", "notes": "核对来源", "observed_at": "2026-01-01"}]}])
 
     def request(action, payload, callback):
         calls.append((action, payload))
@@ -117,9 +118,36 @@ def test_review_token_filter_and_delivery_are_explicit():
     panel.needs_attention.setChecked(True)
     assert panel.table.isRowHidden(0) and not panel.table.isRowHidden(1)
     panel.table.setCurrentCell(3, 0)
-    assert "PC-01" in panel.details.toPlainText()
+    assert all(word in panel.details.toPlainText() for word in ("PC-01", "读数 1", "核对来源", "2026-01-01"))
+    assert "适用项目通过 1/2" in panel.status.text()
+    assert "待裁决 1 项" in panel.status.text()
+    assert "1 条已有结论，实测摘要未取回" in panel.status.text()
     panel.clear_review()
     assert panel.table.rowCount() == 0 and not panel.details.toPlainText() and not panel.delivery.text()
+
+
+def test_review_selects_conflicting_child_without_hiding_the_remaining_tests():
+    app()
+    calls = []
+    blocker = {"row_key": "SYS-001/RP003", "reason": "核对"}
+    value = ledger(blockers=[blocker])
+    value["ledger"]["conflicts"] = [dict(blocker, heads=[
+        dict(origin="PC-01", event_id="a", operator="", verdict="待复核", needs_summary=True),
+        dict(origin="PC-02", event_id="b", operator="", verdict="通过", actual_result="记录"),
+    ])]
+
+    def request(action, payload, callback):
+        calls.append(action)
+        callback(value)
+
+    panel = LedgerPanel(request, lambda: "RP1-0001")
+    panel.finish()
+    assert calls == ["ledger_sync"]
+    assert not panel.table.isRowHidden(0)
+    assert panel.table.currentRow() == 3
+    assert "待裁决 1 项" in panel.status.text()
+    assert "联系原工位" in panel.details.toPlainText()
+    assert "PC-02" in panel.details.toPlainText()
 
 
 def test_originals_select_round_and_restore_to_active_sample(monkeypatch):

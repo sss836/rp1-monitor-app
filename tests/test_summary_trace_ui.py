@@ -24,6 +24,54 @@ from rp1_monitor.desktop_result_summary import ResultSummaryPanel
 from rp1_monitor.factory_store import FactoryStore
 
 
+def test_save_final_version_includes_a_pending_legacy_zero_review(tmp_path):
+    from uuid import uuid4
+
+    from rp1_monitor import postzero_reader
+
+    app = QApplication.instance() or QApplication([])
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        sn = "QA-ZERO"
+        store.set_model_dof(sn, 28)
+        original = store.save_software_zero(dict(
+            sn=sn, robot_id="QA-28", dof=28, source_kind="ros2",
+            configuration_sha256=postzero_reader.HIP_ZERO[28], reset_sha256="a" * 64,
+            session_id=str(uuid4()), stream_id=str(uuid4()), run_id=str(uuid4()),
+            hold_seen=True, manual_disable_requested=True, release_seen=True,
+            elbow_release_complete=True, elbow_trim_deg=[0., 0.], reason="",
+            angles_deg=[1., 2., 3., 4.] + [0.] * 24))
+        # Earlier workstations recorded the readings without the new review-policy field.
+        with store.db:
+            store.db.execute("UPDATE results SET payload=json_remove(payload,'$.zero_angle_policy') WHERE sn=?", (sn,))
+        panel = ResultSummaryPanel(store)
+        panel.set_sn(sn)
+        for code in ("SYS-005", "SYS-006"):
+            index = next(i for i in range(panel.table.rowCount()) if panel.table.item(i, 0).text() == code)
+            panel.table.setCurrentCell(index, 0)
+            if code == "SYS-005":
+                panel.fields["notes"].setPlainText("核对备注")
+            else:
+                assert panel.fields["verdict"].currentText() == "待复核"
+                assert "4/28" in panel.fields["actual_result"].toPlainText()
+                panel.fields["verdict"].setCurrentText("通过")
+        assert panel.pending_count(sn) == 2 and not store.results(sn)[2]["completed"]
+        panel.save_button.click()
+        deadline = time.monotonic() + 8
+        while panel.busy and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(.01)
+        assert not panel.busy and not panel.pending_count(sn), panel.notice.text()
+        assert store.results(sn)[2]["latest"]["software_zero"] == original["software_zero"]
+        assert store.results(sn)[2]["completed"]
+        final = {r["row_key"]: r for r in store.report_rows(sn)}
+        assert final["SYS-005"]["notes"] == "核对备注"
+        assert final["SYS-006"]["verdict"] == "通过"
+        assert "4/28" in final["SYS-006"]["actual_result"]
+        panel.close()
+        panel.deleteLater()
+        app.processEvents()
+
+
 def test_cancel_rejudgment_keeps_draft_and_original(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     with closing(FactoryStore(tmp_path / "factory")) as store:

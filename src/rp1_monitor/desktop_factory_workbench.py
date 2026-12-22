@@ -27,7 +27,7 @@ from .wifi_results import history_text
 from .wifi_results import verdict as wifi_verdict
 from .wifi_session import can_open as can_open_wifi
 from .wifi_session import eligibility
-from .zero_review import review_detail, within_tolerance
+from .zero_review import complete_feedback, review_detail
 
 
 def _label(text="", name=""):
@@ -72,7 +72,7 @@ _DESCRIPTIONS = {
     "SYS-013": "先固定手臂，清空手指全行程范围。点击后，所选手会使能、回零并自动完成一轮空载动作。",
     "SYS-012": "现场完成远程急停开关对频后，直接记录是否通过。",
     "SYS-005": "保留现有标零工具，完成操作后返回当前SN确认流程状态。",
-    "SYS-006": "点击“连接并只读预检”核对关节。4 秒复位后按全身实测角逐轴补偿。全部进入 ±0.5° 后目视核对刻线，点“核对完成，双肘缓降并失能”，现场确认失能后选择结论。",
+    "SYS-006": "点击“连接并只读预检”核对关节。4 秒复位后按全身实测角逐轴补偿。保持期间目视核对刻线，点“核对完成，双肘缓降并失能”，现场确认失能后选择结论。",
     "SYS-007": "由人员操作独立急停遥控器，完成后确认现场测试结果。",
     "SYS-008": "开始监听SOC，分别标记换电前后的两块电池，再确认主控与通信状态。",
     "SYS-009": "站立记录达到2小时；策略由人员在机器人端手动启动。",
@@ -89,7 +89,7 @@ _HELP = {
     "SYS-013": "固定手臂并退出策略和其他手部程序。清空手指全行程空间，确认可以独立切断手部供电。左右手分别记录，均通过后整项通过。\n" + DEXHAND_RULE,
     "SYS-012": "本页只保存人员点击的通过／不通过结论，不发送对频、急停或电源命令。",
     "SYS-005": "前往“角度与标定”中的现有标零流程。工具使用设备设置中的主界面连接，跳转只定位入口，不自动执行。返回后确认完成或中断；逐电机写零结果仍需后续标定检查。",
-    "SYS-006": "缓降前全身实测软件角均在 ±0.5° 内且刻线对齐，才可选通过。超差仍可缓降并失能。中断或缺反馈不能判通过。不写硬件零位。编码器复查和对侧行程检查单独保留。",
+    "SYS-006": "缓降前实测软件角与 ±0.5° 的比较仅供参考。人员按现场刻线对齐情况判定。中断或缺反馈不能判通过。不写硬件零位。编码器复查和对侧行程检查单独保留。",
     "SYS-007": "独立急停按钮切断电机电源，主控应保持供电；电机反馈中断不能混同主控掉电。本页只记录人工结论，不发送急停或电源命令；本项不单独要求两小时。",
     "SYS-008": "要求主控全程不断电、无重启，换电后供电、BMS通信及运行正常。允许全程连接网线；SOC变化不能自动证明已换电或通过。缺失、过期不补零，断流标未知；缺少SOC仍可记录人工结论。",
     "SYS-009": "站立记录达到2小时（7200秒）满足时长要求；结论由人员依据实际测试填写。",
@@ -564,8 +564,7 @@ class FactoryWorkbench(QWidget):
         pending = bool(current and latest["status"] == "incomplete")
         error = host.zero_save_errors.get(host.sn)
         ready = pending and not (self._busy or host.busy or host.closing or error)
-        in_range = bool(current and within_tolerance(receipt["angles_deg"], receipt["dof"]))
-        self.zero_buttons["pass"].setEnabled(ready and in_range)
+        self.zero_buttons["pass"].setEnabled(bool(ready and complete_feedback(receipt)))
         self.zero_buttons["fail"].setEnabled(bool(ready))
         if error:
             message = error
@@ -577,10 +576,10 @@ class FactoryWorkbench(QWidget):
             message = f"本轮已中断，可记录不通过或重新归零。{receipt['reason']}"
         else:
             message = "缓降前实测 · " + review_detail(receipt["angles_deg"], receipt["dof"])
-            if in_range:
+            if complete_feedback(receipt):
                 message += "请现场确认电机已失能，再按刻线核对结果选择通过或不通过。"
             else:
-                message += "请现场确认电机已失能，可选择不通过或重测。"
+                message += "反馈或失能请求记录不完整，不能判通过。"
             if receipt.get("elbow_trim_deg"):
                 left, right = receipt["elbow_trim_deg"]
                 message += f" 核对时左肘命令 {left:+.2f}°，右肘命令 {right:+.2f}°。"

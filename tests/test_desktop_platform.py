@@ -404,10 +404,11 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
         dialog.close()
         app.processEvents()
     assert factory.result_rows[2]["latest"]["status"] == "incomplete"
-    assert buttons["pass"].isEnabled() is (end == "stop")
+    assert buttons["pass"].isEnabled() is (end in ("stop", "disable"))
     if end == "disable":
         assert "左肘" in factory.workbench.zero_note.text() and "-29.15°" in factory.workbench.zero_note.text()
-        assert "不能判通过" in factory.workbench.zero_note.text()
+        assert "仅供参考" in factory.workbench.zero_note.text()
+        assert "不能判通过" not in factory.workbench.zero_note.text()
         assert factory.result_rows[2]["latest"]["software_zero"]["angles_deg"] == measured
         assert factory.result_rows[2]["latest"]["software_zero"]["joint_trim_deg"] == trims
     assert buttons["fail"].isEnabled()

@@ -184,6 +184,11 @@ class RobotResultsPanel(QWidget):
             else:
                 self.next_read = 0
             self._render(entries)
+            if ledger.get("state") in {"identity_conflict", "needs_identity", "cycle_behind"}:
+                reason = ledger.get("message") or "请按铭牌核对并确认机器人档案 SN。"
+                self.status.setText(f"{key[0]} · SN {sn} · 同步已暂停。{reason}")
+                host.refresh_case_status()
+                return
             info = f"已读取机器人 {key[0]} · 样品 SN {sn} · {len(self.entries)} 条最新项目及子项结果"
             if ledger.get("wireless_issue"):
                 info += " · " + ledger["wireless_issue"]

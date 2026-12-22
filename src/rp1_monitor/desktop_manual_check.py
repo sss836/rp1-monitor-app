@@ -248,7 +248,7 @@ class ManualCalibrationDialog(QDialog):
             form.addRow('稳定窗口最大位置跨度', self.position_span)
         params.addLayout(form)
         params.addWidget(_label(
-            f'按 Deploy 配置用 {DEPLOY_RESET_DURATION_S:g} 秒移至软件 0°，完整 Kp 保持，按全身实测偏差逐轴补偿。请在全部关节进入 ±{TOLERANCE_DEG:g}° 后核对刻线。不写硬件零位。'
+            f'按 Deploy 配置用 {DEPLOY_RESET_DURATION_S:g} 秒移至软件 0°，完整 Kp 保持，按全身实测偏差逐轴补偿。请目视核对刻线，±{TOLERANCE_DEG:g}° 仅作参考。不写硬件零位。'
             if zero_only else '人工摆动时 Kp=0、前馈=0。一键零位单独确认后使用位置控制。\n改变Kd需先失能后明确重新使能。\n腰部和髋 pitch 零位±2°、5秒；其他关节固定容差±3°。'), 1)
         setup_layout.addLayout(params)
         self.site_ready = QCheckBox('现场已支撑固定、急停可用、其他运控已退出；已核对关节映射与表中参考')
@@ -1205,7 +1205,7 @@ class ManualCalibrationDialog(QDialog):
             f'{turn_note}'
             f'当前偏差最大为 {joint_title(binding["joint_names"][joint])}，{math.degrees(actual[joint]):+.2f}°。\n'
             f'从实测姿态开始，使用 Deploy 的 Kp/2.5、Kd 原值，全身目标在 {DEPLOY_RESET_DURATION_S:g} 秒内同步移至软件 0°。\n'
-            f'轨迹结束恢复完整 Kp。缓降前全身实测软件角均须在 ±{TOLERANCE_DEG:g}° 内，超差时仍可缓降和失能。\n'
+            f'轨迹结束恢复完整 Kp。缓降前实测软件角与 ±{TOLERANCE_DEG:g}° 的比较仅供参考，超差时仍可缓降和失能。\n'
             f'保持时按实测反馈逐轴调整命令角，进入 ±{TOLERANCE_DEG:g}° 后保持。'
             '命令可超过原补偿上限。无跟随或达到关节限位时暂停增加补偿，电机仍使能。发现异常请立即停止并失能。\n'
             f'正常结束时双肘用 {ELBOW_UNLOAD_S:g} 秒逐渐卸力，再保留 {ELBOW_DAMP_S:g} 秒阻尼后请求失能。红色停止跳过缓降。\n'
@@ -1240,7 +1240,7 @@ class ManualCalibrationDialog(QDialog):
         if angles is None:
             self._zero_outcome = '软件归零中断，请现场核对失能状态。本轮不能判通过。'
         elif not within_tolerance(angles, attempt['dof']):
-            self._zero_outcome = '已提交失能指令。请现场确认电机已失能。缓降前实测角超差，返回 SYS-006 查看明细，可判不通过或重测。'
+            self._zero_outcome = '已提交失能指令。请现场确认电机已失能。缓降前部分实测角超出参考范围，请返回 SYS-006 查看明细，按现场刻线核对结果人工判定。'
         else:
             self._zero_outcome = '缓降指令执行完毕，已提交失能指令。请现场确认电机已失能，返回 SYS-006 按刻线核对结果选择通过或不通过。'
         self.zero_finished.emit(dict(attempt, angles_deg=angles, reason=reason if angles is None else ''))

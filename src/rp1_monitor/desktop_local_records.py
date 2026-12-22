@@ -35,6 +35,7 @@ from .factory_bridge import (
     REPORT_UPLOADER_LABEL,
     RUNNING_NOT_APPLICABLE_NOTE,
     UPLOADER_HINT,
+    BridgeError,
     running_not_applicable,
     unmeasured_motion_child,
     valid_report_uploader,
@@ -587,6 +588,8 @@ class LocalRecordsPage(QTabWidget):
         self.only.toggled.connect(self.refresh_local)
         actions.addWidget(self.only)
         self.status = QLabel("登录后可刷新审核状态")
+        self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         for caption, slot in (
             ("刷新", self.refresh),
             ("打开结果页", self.open_result),
@@ -602,6 +605,8 @@ class LocalRecordsPage(QTabWidget):
             actions.addWidget(b)
             if slot == self.set_domain:
                 self.domain_button = b
+            elif slot == self.retry_evidence:
+                self.retry_button = b
         layout.addLayout(actions)
         self.grid = table(
             [
@@ -649,6 +654,9 @@ class LocalRecordsPage(QTabWidget):
     def selection(self):
         chosen = self.selected()
         self.domain_button.setEnabled(len(chosen) == 1 and not chosen[0].locked)
+        ready = len(chosen) == 1 and chosen[0].upload_system == "MFG" and bool(chosen[0].platform_link)
+        self.retry_button.setEnabled(ready)
+        self.retry_button.setToolTip("补传所选归档的证据" if ready else "请先上传结果并取得量产平台归档回执。")
 
     def session_changed(self):
         win = self.window()
@@ -848,6 +856,7 @@ class LocalRecordsPage(QTabWidget):
             store = self.panel.store
             entries, errors = [], []
             for r in rows:
+                stage = "核对机器人与运动记录"
                 try:
                     recovery_notice = ""
                     if connection and store.sn_identity(r.sn) == {
@@ -862,9 +871,13 @@ class LocalRecordsPage(QTabWidget):
                             )
                             recovery_notice = f"未能取回全部运动片段，以下显示本机已归档的证据（诊断编号 {incident}）。"
                     with store.lock:
+                        stage = "生成本地结果 CSV"
                         path = store.export_result_summary(r.sn, dest)
+                        stage = "校验上传 CSV"
                         preview = preview_result_csv(path)
+                        stage = "核对运动力矩记录"
                         preview["motion_torque_coverage"] = motion_torque_coverage(store, r.sn)
+                    stage = "核对样品与项目"
                     preview["motion_recovery_notice"] = recovery_notice
                     if preview["serial_number"] != r.sn:
                         raise ValueError("结果文件中的整机 SN 与所选记录不一致")
@@ -887,12 +900,23 @@ class LocalRecordsPage(QTabWidget):
                         ],
                     )
                     entries.append((frozen, preview))
-                except Exception:
-                    incident = new_incident()
+                except Exception as exc:
+                    incident = getattr(exc, "incident", None) or new_incident()
+                    code = exc.code if isinstance(exc, BridgeError) else ""
                     logging.getLogger("rp1.desktop").exception(
-                        "records.batch_preview_failed", extra={"sn": r.sn, "incident": incident}
+                        "records.batch_preview_failed", extra={"sn": r.sn, "incident": incident, "code": code, "detail": stage}
                     )
-                    errors.append(f"{r.sn}：无法冻结结果（诊断编号 {incident}）")
+                    if code == "invalid_source_id":
+                        hint = "上位机编号为空或格式无效。请在「测试结果与报告」核对本工位编号，点「保存编号」后重新上传。"
+                    elif isinstance(exc, BridgeError):
+                        from .platform_client import NativePlatformError
+
+                        hint = getattr(exc, "message", None) or NativePlatformError(code).message
+                    elif isinstance(exc, OSError):
+                        hint = "请检查本机目录权限和磁盘空间。"
+                    else:
+                        hint = "本机记录已保留，请核对诊断日志。"
+                    errors.append(f"{r.sn} · 未上传 · {stage}失败。{hint}（诊断编号 {incident}）")
             return entries, errors
 
         def confirm(result):

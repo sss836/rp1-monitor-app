@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (
 STATES = {"NEW": "尚未上传", "OPEN": "测试中", "SUBMITTED": "已最终提交", "CLOSED": "已关闭"}
 ROBOT_STATES = {
     "synced": "已与机器人档案合并", "created": "已在机器人建立测试档案", "needs_identity": "机器人档案缺失，需确认 SN",
-    "identity_conflict": "机器人档案 SN 冲突，请核对铭牌", "bound": "已核对机器人档案",
+    "identity_conflict": "机器人档案身份冲突，请核对铭牌", "bound": "已核对机器人档案",
     "cycle_behind": "机器人上有更新的测试轮次", "unsupported_sn": "SN 不支持测试台账", "error": "机器人档案暂不可用",
 }
 
@@ -159,7 +159,7 @@ class LedgerPanel(QWidget):
         self._available = True
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(_label("只同步所选 SN 的当前轮次。最终确认后生成报告。其他工位未上传的记录不会出现在这里。"))
+        layout.addWidget(_label("同步台账合并当前轮次的结论。取回原件用于恢复日志和附件。最终确认后才生成报告并发送飞书。"))
         row = QHBoxLayout()
         self.sn = QLineEdit()
         self.sn.setAccessibleName("台账整机SN")
@@ -168,10 +168,12 @@ class LedgerPanel(QWidget):
         self.view_history = QPushButton("打开历史报告")
         self.view_history.clicked.connect(self.open_history)
         self.view_history.hide()
-        self.recover = QPushButton("按编号 / SN 取回")
+        self.recover = QPushButton("取回原件")
+        self.recover.setToolTip("按机器人编号或整机 SN 查找已备份的原始日志、曲线、附件和历史记录。")
         self.recover.clicked.connect(self.find_backup)
         self.on_recovered = None
         self.sync_button = QPushButton("同步台账")
+        self.sync_button.setToolTip("拉取其他工位已上传的结论，补传当前 SN 待上传的记录，不发送飞书。")
         self.sync_button.clicked.connect(self.sync)
         self.final_button = QPushButton("全部测试完成并上传")
         self.final_button.setObjectName("primary")
@@ -221,7 +223,7 @@ class LedgerPanel(QWidget):
         self.details = QPlainTextEdit()
         self.details.setAccessibleName("选中项目的测量依据")
         self.details.setReadOnly(True)
-        self.details.setMaximumHeight(96)
+        self.details.setMaximumHeight(150)
         self.details.setPlaceholderText("选择项目查看测量摘要、来源工位及冲突依据。")
         layout.addWidget(self.details)
 
@@ -307,7 +309,11 @@ class LedgerPanel(QWidget):
             return
         if ledger["readiness"]["hard_blockers"]:
             names = "、".join(item["row_key"] for item in ledger["readiness"]["hard_blockers"])
-            self.status.setText(f"{names} 存在并发结论冲突。请选择该行核对来源，再复测或重新确认。")
+            self.status.setText(self.status.text() + f"\n{names} 存在结论冲突。请查看各工位的实测和备注，再复测或重新确认。")
+            for index, row in enumerate(self._rows):
+                if row.get("conflict"):
+                    self.table.setCurrentCell(index, 0)
+                    break
             return
         self._archive = None
         decision = self._ask(ledger)
@@ -437,8 +443,17 @@ class LedgerPanel(QWidget):
         line = self._rows[index]
         detail = [f"{line['row_key']}  ·  {line['name']}"]
         if line.get("conflict"):
-            detail.extend(f"{e['origin']}  ·  {e['operator'] or '自动测量'}  ·  {e['verdict']}  ·  {e['event_id'][:16]}"
-                          for e in line["conflict"]["heads"])
+            for e in line["conflict"]["heads"]:
+                detail.append(f"{e['origin']}  ·  {e['operator'] or '自动测量'}  ·  {e['verdict']}  ·  {e['event_id'][:16]}")
+                if e.get("observed_at"):
+                    detail.append(f"原记录时间 {e['observed_at']}")
+                if e.get("needs_summary"):
+                    detail.append("实测摘要未取回，请联系原工位核对。" if self.restore.isHidden()
+                                  else "缺少实测摘要，可点「取回摘要」重试。")
+                if e.get("notes"):
+                    detail.append(f"备注　{e['notes']}")
+                if e.get("actual_result"):
+                    detail.append(e["actual_result"])
         elif line.get("head"):
             detail.append(f"来源 {line.get('source_station') or '—'}  ·  事件 {line['head'][:16]}")
             if line.get("actual_result"):
@@ -478,15 +493,23 @@ class LedgerPanel(QWidget):
         parts = [ledger["cycle_id"], ledger.get("model") or "机型待核对",
                  STATES.get(ledger["cycle_state"], ledger["cycle_state"]),
                  f"{ledger['event_count']} 条记录", f"未上传 {ledger['unsent']} 条"]
+        applicable = [r for r in ledger["rows"] if r["applicable"]]
+        passed = sum(r["original"] == "通过" for r in applicable)
+        parts.append(f"适用项目通过 {passed}/{len(applicable)}")
+        if ledger.get("conflicts"):
+            parts.append(f"待裁决 {len(ledger['conflicts'])} 项（含子项）")
         if ledger.get("missing_summaries"):
-            parts.append(f"缺 {ledger['missing_summaries']} 条摘要")
+            parts.append(f"{ledger['missing_summaries']} 条已有结论，实测摘要未取回")
         if robot:
             parts.append(ROBOT_STATES.get(robot.get("state"), robot.get("state", "")))
         problems = list(ledger.get("problems") or ())
+        if ledger.get("summary_issue"):
+            problems.append(ledger["summary_issue"])
         backup = ledger.get("backup")
         if backup:
             counts = backup.get("counts", {})
-            problems.append("测试结果" + ("已同步" if not ledger["unsent"] else "有待传") +
+            result_state = "有待传" if ledger["unsent"] else "已上传，仍需裁决" if ledger.get("conflicts") else "已同步"
+            problems.append("测试结果" + result_state +
                 f" · 原始日志 {counts.get('segment',0)} 份 · 曲线 {counts.get('chart',0)} 份 · 附件 {counts.get('attachment',0)} 份" +
                 (" · 本机本轮已有数据已备份" if backup["complete"] else " · 未完整备份，请重试同步"))
             if not backup.get("observer"):

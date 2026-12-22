@@ -1396,26 +1396,30 @@ class FactoryStore:
                                     _software_zero=receipt)
 
     def confirm_software_zero(self, sn, result_id, status):
-        from .zero_review import review_detail, within_tolerance
+        with self.lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            return self._confirm_software_zero(sn, result_id, status)
+
+    def _confirm_software_zero(self, sn, result_id, status):
+        """Append the reviewed receipt inside the caller's current write transaction."""
+        from .zero_review import complete_feedback
 
         if status not in ("pass", "fail"):
             raise ValueError("请人工选择通过或不通过")
-        with self.lock, self.db:
-            self.db.execute("BEGIN IMMEDIATE")
-            latest = self.results(sn)[2]["latest"] or {}
-            receipt = latest.get("software_zero")
-            if not receipt or latest["result_id"] != result_id or latest["status"] != "incomplete":
-                raise ValueError("本轮归零记录已变化，请重新核对")
-            if self.model_dof(sn) != receipt["dof"]:
-                raise ValueError("样品轴数已变化，不能关联旧归零结果")
-            self._check_identity(sn, receipt["robot_id"], "ros2")
-            if receipt["angles_deg"] is None and status == "pass":
-                raise ValueError("本轮软件归零中断，不能判通过")
-            if status == "pass" and not within_tolerance(receipt["angles_deg"], receipt["dof"]):
-                raise ValueError(review_detail(receipt["angles_deg"], receipt["dof"]))
-            note = "现场人工核对刻线" if receipt["angles_deg"] is not None else "软件归零中断，现场人员确认不通过"
-            return self.save_result(sn, 3, status, note, attachment_ids=latest["attachment_ids"],
-                                    _software_zero=receipt)
+        latest = self.results(sn)[2]["latest"] or {}
+        receipt = latest.get("software_zero")
+        if not receipt or latest["result_id"] != result_id or latest["status"] != "incomplete":
+            raise ValueError("本轮归零记录已变化，请重新核对")
+        if self.model_dof(sn) != receipt["dof"]:
+            raise ValueError("样品轴数已变化，不能关联旧归零结果")
+        self._check_identity(sn, receipt["robot_id"], "ros2")
+        if receipt["angles_deg"] is None and status == "pass":
+            raise ValueError("本轮软件归零中断，不能判通过")
+        if status == "pass" and not complete_feedback(receipt):
+            raise ValueError("本轮软件归零反馈或失能请求记录不完整，不能判通过")
+        note = "现场人工核对刻线" if receipt["angles_deg"] is not None else "软件归零中断，现场人员确认不通过"
+        return self.save_result(sn, 3, status, note, attachment_ids=latest["attachment_ids"],
+                                _software_zero=receipt)
 
     def save_result(self, sn, item, status, notes="", segment_ids=None, attachment_ids=None, completed=None, *,
                     _receipt_note=None, _software_zero=None):
@@ -1461,6 +1465,7 @@ class FactoryStore:
                 payload["maintenance_note"] = _receipt_note
             if _software_zero:
                 payload["software_zero"] = _software_zero
+                payload["zero_angle_policy"] = "reference"
                 if status == "incomplete":
                     payload["conclusion_source"] = "pending_review"
             with self.db if _receipt_note is None and _software_zero is None else nullcontext():

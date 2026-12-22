@@ -588,6 +588,10 @@ def _factory_latest(home, root, request):
     result = {"robot_id": robot_id, "sn": sn, "entries": []}
     if sn is None:
         return result
+    if incoming:
+        header = _ledger_header(_results_directory(home), robot_id)
+        if header and header["sn"] != sn:
+            raise ValueError("采集端与机器人档案的 SN 不一致，已暂停写入测试摘要")
     result["entries"] = _merge_latest(home, robot_id, sn, incoming)
     return result
 
@@ -866,6 +870,12 @@ def _factory_ledger(home, root, request):
     current_archive = header["archive_id"] if header else None
     if op != "read" and request.get("expected_archive_id") != current_archive:
         raise ValueError("机器人测试档案已被其他上位机更新，请重新读取后再操作")
+    # The collector registration can change without changing the archive id. Check
+    # it again under the same lock as the write, including a delayed first bind.
+    if installed_sn and op != "read":
+        target_sn = request.get("sn") if op == "bind" else (header or {}).get("sn")
+        if target_sn and target_sn != installed_sn:
+            raise ValueError("采集端登记的 SN 与待写入档案不一致，请重新读取并核对")
     if op == "bind":
         sn = _validate_sample_sn(request.get("sn"))
         reset = request.get("reset") is True or header is None

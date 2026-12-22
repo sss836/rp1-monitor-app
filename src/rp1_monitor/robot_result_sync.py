@@ -373,6 +373,10 @@ def synchronize(store, context, *, exchange=station_exchange, ledger_exchange=No
 
     ledger = ledger_sync.robot_step(store, context, sn, local,
                                     **({"exchange": ledger_exchange} if ledger_exchange else {}))
+    # A schema-2 registration conflict also forbids the legacy write path. Keep local
+    # changes pending until the robot and collector agree on the same sample again.
+    if ledger["state"] in {"identity_conflict", "needs_identity", "cycle_behind"}:
+        return dict(result, ledger=ledger), version
     changes = [e for e in local if e["row_key"] not in remote or _rank(e) > _rank(remote[e["row_key"]])]
     if changes:
         result = exchange(context, sn=sn, entries=changes)

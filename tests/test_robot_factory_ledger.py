@@ -84,6 +84,31 @@ def test_bind_append_compare_and_set_and_survive_collector_removal(tmp_path, mac
     assert reset["event_ids"] == []
 
 
+def test_registration_changed_between_read_and_write_blocks_both_formats(tmp_path, machine):
+    install(tmp_path)
+    old = event("SYS-002", "通过", 1, summary="entry")
+    header = ledger(tmp_path, op="bind", sn=SN, expected_archive_id=None)["header"]
+    archive = header["archive_id"]
+    ledger(tmp_path, op="append", sn=SN, expected_archive_id=archive, events=[old])
+    new_sn = "RP1-0002"
+    remote.main(dict(action="set_sample_sn", robot_id="RP-1", expected_sample_sn=SN, sample_sn=new_sn),
+                _home=tmp_path)
+    with pytest.raises(ValueError, match="采集端登记"):
+        ledger(tmp_path, op="append", sn=SN, expected_archive_id=archive, events=[event("SYS-003", "通过", 2)])
+    with pytest.raises(ValueError, match="采集端登记"):
+        ledger(tmp_path, op="bind", sn=SN, expected_archive_id=archive)
+    latest = dict(action="factory-latest", robot_id="RP-1", sn=new_sn)
+    entry = old["summary"]["entry"]
+    changed = dict(entry, row=dict(entry["row"], sample_id=new_sn))
+    with pytest.raises(ValueError, match="机器人档案"):
+        remote.main(dict(latest, entries=[changed]), _home=tmp_path)
+    assert remote.main(latest, _home=tmp_path)["entries"] == []
+    after = ledger(tmp_path, op="read")
+    assert after["installed_sn"] == new_sn and after["header"] == header
+    assert after["event_ids"] == [old["event_id"]]
+    assert after["legacy_entries"] == [entry]
+
+
 def test_capacity_drops_other_cycle_summaries_before_refusing(tmp_path, machine, monkeypatch):
     install(tmp_path)
     header = ledger(tmp_path, op="bind", sn=SN, expected_archive_id=None)["header"]

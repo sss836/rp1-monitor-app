@@ -829,20 +829,62 @@ def test_sys006_receipt_and_review_are_separate_and_bound(tmp_path, dof):
     store.confirm_software_zero("S", interrupted["result_id"], "fail")
     assert row()["verdict"] == "不通过"
     assert len(store.results("S")[2]["history"]) == 4
-    # A rounded display, an elbow trim or a good reading on the other axes cannot mask a miss.
+    # Preserve unrounded readings even when the operator accepts the visual check.
     for axis, value in ((0, .50001), (dof-1, -.50001)):
         angles = [0.] * dof
         angles[axis] = value
         saved = store.save_software_zero(dict(attempt, run_id=str(uuid4()), angles_deg=angles))
         assert row()["verdict"] == "待复核" and str(value) in row()["actual_result"]
-        with pytest.raises(ValueError, match="超出 ±0.5°"):
-            store.confirm_software_zero("S", saved["result_id"], "pass")
-        store.confirm_software_zero("S", saved["result_id"], "fail")
-        with pytest.raises(ValueError, match="超出 ±0.5°"):
-            store.save_report_edits("S", [dict(row_key="SYS-006", source_token=row()["source_token"],
-                                               fields={"verdict": "通过"}, reason="测试改判")])
+        assert "仅供参考" in row()["criterion"]
+        reviewed = store.confirm_software_zero("S", saved["result_id"], "pass")
+        assert reviewed["software_zero"] == saved["software_zero"]
+        assert row()["verdict"] == "通过" and str(value) in row()["actual_result"]
+        assert "不能判通过" not in row()["actual_result"]
+        store.save_report_edits("S", [dict(row_key="SYS-006", source_token=row()["source_token"],
+                                           fields={"verdict": "不通过"}, reason="测试改判")])
         assert row()["verdict"] == "不通过"
     store.close()
+
+
+@pytest.mark.parametrize("via_upload", [False, True])
+def test_software_zero_summary_confirms_only_the_reviewed_attempt_atomically(tmp_path, via_upload):
+    from contextlib import closing
+
+    from rp1_monitor.factory_preview import preview_result_csv
+    from rp1_monitor.factory_store import FactoryStore
+
+    with closing(FactoryStore(tmp_path / "records")) as store:
+        store.set_model_dof("S", 28)
+        store.save_report_edits("", [], "PC-01")
+        pending = store.save_software_zero(dict(
+            sn="S", dof=28, robot_id="QA-robot", source_kind="ros2",
+            configuration_sha256=reader.HIP_ZERO[28], reset_sha256="a"*64,
+            session_id=str(uuid4()), stream_id=str(uuid4()), run_id=str(uuid4()),
+            hold_seen=True, manual_disable_requested=True, release_seen=True, elbow_release_complete=True,
+            angles_deg=[1.2, -.83, -3.23, 3.41] + [0.]*24, elbow_trim_deg=[0., 0.], reason=""))
+        row = next(r for r in store.report_rows("S") if r["row_key"] == "SYS-006")
+        assert row["verdict"] == "待复核" and "4/28" in row["actual_result"]
+        draft = dict(row_key="SYS-006", source_token=row["source_token"], edit_token=row["edit_token"],
+                     fields={"verdict": "通过"})
+        with pytest.raises(ValueError, match="未知或重复"):
+            store.save_report_edits("S", [draft, draft], "PC-01")
+        assert store.results("S")[2]["latest"] == pending
+        if via_upload:
+            preview = preview_result_csv(store.export_result_summary("S", tmp_path))
+            path = store.export_result_summary("S", tmp_path, expected_sha256=preview["sha256"],
+                                               reviews={row["record_id"]: "通过"}, reviewer="周敏")
+        else:
+            store.save_report_edits("S", [draft], "PC-01")
+            path = store.export_result_summary("S", tmp_path)
+        final = next(r for r in preview_result_csv(path)["rows"] if r["case_code"] == "SYS-006")
+        assert final["verdict"] == "通过" and "4/28" in final["actual_result"]
+        assert "待人工核对" not in final["actual_result"] and "+3.41°" in final["actual_result"]
+        history = store.results("S")[2]["history"]
+        assert [r["status"] for r in history] == ["incomplete", "pass"]
+        assert history[1]["software_zero"] == pending["software_zero"]
+        with pytest.raises(ValueError, match="变化"):
+            store.save_report_edits("S", [draft], "PC-01")
+        assert len(store.results("S")[2]["history"]) == 2
 
 
 def test_ssh_bootstrap_is_self_contained():
