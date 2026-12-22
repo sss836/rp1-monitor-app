@@ -39,7 +39,11 @@ from .desktop_motor_control import MotorControlDialog, MotorControlWorker, _bind
 from .desktop_urdf_guide import UrdfJointGuide
 from .logging_setup import new_incident, scrub
 from .manual_calibration_check import MAX_ENCODER_FRAME_GAP_S, validate_report
-from .software_zero import ELBOW_DAMP_S, ELBOW_FF_MAX_NM, ELBOW_UNLOAD_S, zero_limit_issue
+from .software_zero import ELBOW_DAMP_S, ELBOW_TRIM_DEG, ELBOW_UNLOAD_S, zero_limit_issue
+
+_TRIM_STATUS = {'settling': '等待稳定', 'near_zero': '保持', 'backoff': '回退', 'opposite': '方向待核对',
+                'outside': '偏差过大，未修正', 'blocked': '响应不足，暂停修正', 'limit': '已达修正上限',
+                'adjusting': '修正中'}
 
 _LABELS = {'hip': '髋', 'knee': '膝', 'ankle': '踝', 'waist': '腰',
            'shoulder': '肩', 'elbow': '肘', 'wrist': '腕'}
@@ -246,7 +250,7 @@ class ManualCalibrationDialog(QDialog):
             form.addRow('稳定窗口最大位置跨度', self.position_span)
         params.addLayout(form)
         params.addWidget(_label(
-            f'按 Deploy 配置用 {DEPLOY_RESET_DURATION_S:g} 秒移至软件 0° 目标，完整 Kp 保持，双肘逐步补偿下垂。请目视核对，不写硬件零位。'
+            f'按 Deploy 配置用 {DEPLOY_RESET_DURATION_S:g} 秒移至软件 0° 目标，完整 Kp 保持，双肘按实测偏差修正命令角。请目视核对，不写硬件零位。'
             if zero_only else '人工摆动时 Kp=0、前馈=0。一键零位单独确认后使用位置控制。\n改变Kd需先失能后明确重新使能。\n腰部和髋 pitch 零位±2°、5秒；其他关节固定容差±3°。'), 1)
         setup_layout.addLayout(params)
         self.site_ready = QCheckBox('现场已支撑固定、急停可用、其他运控已退出；已核对关节映射与表中参考')
@@ -291,8 +295,8 @@ class ManualCalibrationDialog(QDialog):
             self.scan_table.setMinimumHeight(235)
             self.scan_table.hide()
             layout.addWidget(self.scan_table)
-        self.zero_table = QTableWidget(0, 5)
-        self.zero_table.setHorizontalHeaderLabels(['逻辑关节', '跟踪目标 / °', '实时角度 / °', '跟踪偏差 / °', '距零位 / °'])
+        self.zero_table = QTableWidget(0, 6)
+        self.zero_table.setHorizontalHeaderLabels(['逻辑关节', '软件目标 / °', '命令角 / °', '实时角度 / °', '距目标 / °', '距零位 / °'])
         self.zero_table.setAccessibleName('一键零位全身实测反馈')
         self.zero_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.zero_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -1204,7 +1208,7 @@ class ManualCalibrationDialog(QDialog):
             f'当前偏差最大为 {joint_title(binding["joint_names"][joint])}，{math.degrees(actual[joint]):+.2f}°。\n'
             f'从实测姿态开始，使用 Deploy 的 Kp/2.5、Kd 原值，全身目标在 {DEPLOY_RESET_DURATION_S:g} 秒内同步移至软件 0°。\n'
             '轨迹结束立即恢复完整 Kp，即使实测角仍有偏差也会保持目标。偏差仅记录，不自动判定到位。\n'
-            f'保持时根据双肘实测下垂逐步增加补偿，每侧上限 {ELBOW_FF_MAX_NM:g} N·m。请目视核对刻线。\n'
+            f'保持时按双肘下垂逐步修正命令角，每侧最多 {ELBOW_TRIM_DEG:g}°，还受 Deploy 增益和关节限位约束。请目视核对刻线。\n'
             f'正常结束时双肘用 {ELBOW_UNLOAD_S:g} 秒逐渐卸力，再保留 {ELBOW_DAMP_S:g} 秒阻尼后请求失能。红色停止跳过缓降。\n'
             '请确认关节映射正确、整机直立固定、定位销已移除、双手空载、前臂下落无干涉、人员远离且急停可用。\n'
             '可随时停止并失能。不写硬件零位，不自动判定刻线对齐。确认开始？',
@@ -1254,9 +1258,12 @@ class ManualCalibrationDialog(QDialog):
         targets = event['targets_deg']
         errors = [abs(t - a) for t, a in zip(targets, angles, strict=True)]
         elbows = ('left_elbow_joint', 'right_elbow_joint')
+        trims = dict(zip(elbows, event['elbow_trim_deg'], strict=True))
         for row, name in enumerate(self.plan['joint_names']):
             releasing = self._zero_phase == 'lowering' and name in elbows
-            values = (joint_title(name), '卸力中' if releasing else f'{targets[row]:+.2f}', f'{angles[row]:+.2f}',
+            command = targets[row] + trims.get(name, 0.)
+            values = (joint_title(name), '卸力中' if releasing else f'{targets[row]:+.2f}',
+                      f'{command:+.2f}', f'{angles[row]:+.2f}',
                       '—' if releasing else f'{errors[row]:.2f}', f'{abs(angles[row]):.2f}')
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
@@ -1264,12 +1271,14 @@ class ManualCalibrationDialog(QDialog):
                 self.zero_table.setItem(row, column, item)
         self.zero_table.show()
         left, right = (angles[self.plan['joint_names'].index(name)] for name in elbows)
-        left_ff, right_ff = event['elbow_ff_nm']
-        detail = (f'左肘 {left:+.2f}° · 右肘 {right:+.2f}° · 补偿指令（左 / 右）'
-                  f'{left_ff:+.2f} / {right_ff:+.2f} N·m')
+        detail = f'左肘 {left:+.2f}° · 右肘 {right:+.2f}°'
         if self._zero_phase == 'lowering':
             self.status.setText(f"双肘缓降 {event['progress']:.0%} · 仍使能，请保持距离 · {detail}")
             return
+        if self._zero_phase == 'hold':
+            detail = ' · '.join(f'{label}实测 {angle:+.2f}° / 命令 {trim:+.2f}°（{_TRIM_STATUS[status]}）'
+                                for label, angle, trim, status in zip(('左肘', '右肘'), (left, right),
+                                                                    event['elbow_trim_deg'], event['elbow_status'], strict=True))
         phase = {'approach': f"复位轨迹 {event['progress']:.0%}",
                  'hold': '完整 Kp 持续保持软件 0° 目标，请目视核对刻线'}[event['phase']]
         if self._pending:
@@ -1279,7 +1288,7 @@ class ManualCalibrationDialog(QDialog):
         delta = abs(peak['target_deg'] - peak['actual_deg'])
         farthest = max(range(len(angles)), key=lambda i: abs(angles[i]))
         name = joint_title(self.plan['joint_names'][farthest])
-        self.status.setText(f'软件归零 · {phase} · {detail}\n距零位最远 {name} 实测 {angles[farthest]:+.2f}°'
+        self.status.setText(f'软件归零 · {phase}\n{detail}\n距零位最远 {name} 实测 {angles[farthest]:+.2f}°'
                             f' · 当前最大跟踪偏差 {max(errors):.2f}° · 本次峰值 {delta:.2f}°（{joint}）')
 
     def start_check(self):
@@ -1506,6 +1515,8 @@ class ManualCalibrationDialog(QDialog):
                 if attempt.pop('disconnect_after_disable', False) and self.active():
                     self.worker.stop()
                 attempt['elbow_release_complete'] = bool(finished)
+                if finished:
+                    attempt['elbow_trim_deg'] = event.get('elbow_trim_deg')
                 self._finish_zero(event.get('zero_angles_deg') if finished else None)
             self._zero_feedback = None
             self._zero_pending = False

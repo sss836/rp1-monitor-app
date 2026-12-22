@@ -549,6 +549,9 @@ class FactoryWorkbench(QWidget):
         else:
             delta = max(map(abs, receipt["angles_deg"]))
             message = f"刻线核对时实测最大偏差 {delta:.2f}°。请现场确认电机已失能，再按刻线核对结果选择通过或不通过。"
+            if receipt.get("elbow_trim_deg"):
+                left, right = receipt["elbow_trim_deg"]
+                message += f" 核对时左肘命令 {left:+.2f}°，右肘命令 {right:+.2f}°。"
         self.zero_note.setText(message)
 
     def _update_confirmation_controls(self):

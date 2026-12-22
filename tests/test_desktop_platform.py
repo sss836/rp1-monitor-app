@@ -343,12 +343,14 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
             measured[binding["joint_names"].index("left_elbow_joint")] = -29.15
         event("software_zero", phase="approach" if end == "early" else "hold",
               progress=.9 if end == "early" else 1., angles_deg=measured,
-              elbow_ff_nm=[0., 0.] if end == "early" else [2.2, -2.1],
+              elbow_trim_deg=[0., 0.] if end == "early" else [2.2, -2.1], elbow_status=["blocked", "adjusting"],
               targets_deg=[0.]*dof, tracking_peak=dict(joint_index=0, target_deg=12., actual_deg=18.5))
         assert dialog.finish_zero_button.isEnabled() is (end != "early")
         if end == "disable":
             assert "左肘" in dialog.status.text() and "-29.15°" in dialog.status.text()
-            assert "+2.20 / -2.10 N·m" in dialog.status.text()
+            assert "命令 +2.20°" in dialog.status.text() and "响应不足" in dialog.status.text()
+            j = binding["joint_names"].index("left_elbow_joint")
+            assert [dialog.zero_table.item(j, k).text() for k in (1, 2, 3)] == ["+0.00", "+2.20", "-29.15"]
         assert not buttons["pass"].isEnabled()
         if end == "fault":
             event("error", message="目视保持时 left_knee_joint 实测 +5.00°，超出模型范围 -162.15° 至 +3.44°，已中止全身归零")
@@ -365,7 +367,7 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
             assert not dialog.disable_button.isEnabled() and not dialog.finish_zero_button.isEnabled()
             if end != "no_release":
                 event("software_zero", phase="lowering", progress=.5, angles_deg=[.8]*dof,
-                      elbow_ff_nm=[.5, -.5], targets_deg=[0.]*dof,
+                      elbow_trim_deg=[.5, -.5], elbow_status=["settling"]*2, targets_deg=[0.]*dof,
                       tracking_peak=dict(joint_index=0, target_deg=12., actual_deg=18.5))
                 assert "缓降 50%" in dialog.status.text() and "仍使能" in dialog.status.text()
                 assert dialog.stop_button.isEnabled() and not dialog.return_zero.isEnabled()
@@ -382,7 +384,7 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end)
         if end == "missing":
             event("state", state="disabled")
         else:
-            event("state", state="disabled", zero_angles_deg=measured, elbow_release_complete=True,
+            event("state", state="disabled", zero_angles_deg=measured, elbow_release_complete=True, elbow_trim_deg=[2.2, -2.1],
                   disable_sent=True, hardware_stop_verified=False)
         if end in ("stop", "disable"):
             assert worker.cancel_event.is_set() is (end == "stop")

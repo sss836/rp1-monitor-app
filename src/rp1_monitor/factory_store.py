@@ -1348,7 +1348,7 @@ class FactoryStore:
     def save_software_zero(self, attempt):
         """Store the native receipt for review, never infer the operator's verdict."""
         from .postzero_reader import supported_observation
-        from .software_zero import valid_tracking_peak, valid_zero_angles
+        from .software_zero import valid_elbow_trim, valid_tracking_peak, valid_zero_angles
 
         sn = _sn(attempt["sn"])
         robot = _robot_id.validate_python(attempt["robot_id"])
@@ -1361,12 +1361,14 @@ class FactoryStore:
         if angles is not None and (not valid_zero_angles(angles, dof)
                 or attempt.get("hold_seen") is not True or attempt.get("manual_disable_requested") is not True
                 or attempt.get("release_seen") is not True or attempt.get("elbow_release_complete") is not True
+                or not valid_elbow_trim(attempt.get("elbow_trim_deg"))
                 or attempt.get("cancelled") or attempt["reason"]):
             raise ValueError("归零结束反馈无效，请复核实际记录")
         receipt = {k: str(UUID(str(attempt[k]))) for k in ("session_id", "stream_id", "run_id")}
         receipt.update(robot_id=robot, dof=dof, observed_at=_now(), angles_deg=angles,
                        manual_disable_requested=attempt.get("manual_disable_requested") is True,
                        elbow_release_complete=angles is not None,
+                       elbow_trim_deg=attempt["elbow_trim_deg"] if angles is not None else None,
                        configuration_sha256=attempt["configuration_sha256"], reset_sha256=attempt["reset_sha256"],
                        reason=attempt["reason"][:500] if angles is None else "")
         if "tracking_peak" in attempt:
