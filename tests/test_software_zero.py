@@ -1,5 +1,6 @@
 """Simulated native zero inspection. No SDK, SSH or CAN."""
 import hashlib
+import io
 import json
 import math
 import queue
@@ -13,7 +14,7 @@ from rp1_monitor import calibration_mapping as mapping
 from rp1_monitor import motor_control_runtime as runtime
 from rp1_monitor import motor_control_transport as transport
 from rp1_monitor import postzero_reader as reader
-from rp1_monitor.software_zero import HOLD_S, RAMP_S, SPEED_DEG_S, SoftwareZero, load_reset_profile
+from rp1_monitor.software_zero import ElbowSupport, SoftwareZero, load_reset_profile
 
 
 def simulated_profile(dof):
@@ -30,31 +31,168 @@ def simulated(dof, digest=None):
     return binding, positions
 
 
+@pytest.mark.parametrize("dof,right", [(24, 22), (28, 24)])
+def test_simulated_gravity_hold_and_gravity_driven_release(dof, right):
+    # Two independent idealized forearms, not a hardware accuracy guarantee.
+    b, _ = simulated(dof)
+    profile = dict(kp=[12.5]*dof, kd=[.75]*dof)
+    arms = [(17, -1), (right, 1)]
+    pos, torque = mapping.logical_to_motor([0.]*dof, b), [0.]*dof
+    pos[17], pos[right] = -math.pi/2, math.pi/2
+    zero = SoftwareZero(b, reader.HIP_ZERO[dof], pos, torque, 0., profile=profile)
+    load = [12.5*a/math.cos(a) for a in map(math.radians, (10.82, 10.79))]
+    angle, velocity = [math.pi/2]*2, [0.]*2
+    peak_speed = 0.
+    last_kp = profile["kp"]
+    for i in range(1301):
+        if i == 950:
+            zero.release_requested = True
+            peak = zero.tracking_peak.copy()
+            before = list(map(math.degrees, mapping.motor_to_logical(pos, torque, b)[0]))
+        now = i/50
+        previous = zero.feedforward[:]
+        target, kp, kd = zero.step(now, pos, torque, feedback_times=[now]*dof)
+        assert kd == profile["kd"]
+        if i <= 200:
+            assert not any(zero.feedforward)
+        if i >= 200:
+            assert target[17] == target[right] == 0.
+            for k in set(range(dof)) - {17, right}:
+                assert zero.feedforward[k] == 0. and kp[k] == 12.5
+        if 200 <= i < 950:
+            assert kp == profile["kp"] and zero.phase == "hold"
+            assert zero.review_angles is None
+        if i >= 950:
+            assert zero.phase == "lowering" and zero.tracking_peak == peak
+            assert zero.review_angles == pytest.approx(before, abs=1e-6)
+            assert abs(before[17]) < .2 and abs(before[right]) < .2
+        for j, (m, down) in enumerate(arms):
+            ff = zero.feedforward[m]
+            assert 0 <= -down * ff <= 2.5
+            if i <= 950:
+                assert abs(ff - previous[m]) <= .010001
+            else:
+                assert abs(ff) <= abs(previous[m]) and kp[m] <= last_kp[m]
+            if i >= 1250:
+                assert ff == kp[m] == 0.
+            for _ in range(20):
+                effort = load[j]*math.cos(angle[j]) - kp[m]*(angle[j]-down*target[m]) - kd[m]*velocity[j] + down*ff
+                velocity[j] += .001 * effort / .06
+                angle[j] += .001 * velocity[j]
+                if i >= 950:
+                    peak_speed = max(peak_speed, abs(velocity[j]))
+            pos[m] = down * angle[j]
+        last_kp = kp
+    assert zero.progress == 1. and peak_speed < math.radians(40)
+    assert all(abs(x - math.pi/2) < .01 for x in angle) and max(map(abs, velocity)) < .01
+
+
+def test_elbow_compensation_rejects_cached_samples_and_limits_effort_without_motion():
+    row = dict(joint_index=17, motor_index=17, motor_indices=[17], sign=1)
+    e = ElbowSupport(row, -1)
+    for i in range(200):
+        e.update(math.radians(-29.15), 12.5, i/50, .02)
+    assert e.level == 0.
+    for i in range(200):
+        e.update(math.radians(-10.), 12.5, 4., .02)
+    assert e.level == 0.
+    for i in range(200):
+        e.update(math.radians(-10.), 12.5, 5. + i/50, .02)
+    assert e.level == pytest.approx(.25)
+    for i in range(100):
+        e.update(math.radians(2.), 12.5, 9. + i/50, .02)
+    assert e.level == 0.
+
+
+@pytest.mark.parametrize("dof", [24, 28])
+def test_reset_uses_measured_pose_and_deploy_gains_from_first_frame(dof):
+    b, pos = simulated(dof)
+    profile = simulated_profile(dof)
+    zero = SoftwareZero(b, reader.HIP_ZERO[dof], pos, [0.]*dof, 0., profile=profile)
+    target, kp, kd = zero.step(.02, pos, [0.]*dof)
+    assert target == pytest.approx(pos, abs=1e-7)
+    assert kp == [10.] * dof and kd == [1.] * dof
+    assert zero.progress == 0.
+
+
+@pytest.mark.parametrize("dof", [24, 28])
+def test_deploy_reset_tracks_without_five_degree_stop_or_pause(dof):
+    b, _ = simulated(dof)
+    row = next(r for r in b["rows"] if r["name"] == "left_shoulder_pitch_joint")
+    j, m = row["joint_index"], row["motor_index"]
+    initial = [0.]*dof
+    initial[j] = math.radians(20.)
+    torque = [0.]*dof
+    pos = mapping.logical_to_motor(initial, b)
+    zero = SoftwareZero(b, reader.HIP_ZERO[dof], pos, torque, 0., profile=simulated_profile(dof))
+    # A simulated temporary lag over 5 degrees must not freeze or restart the
+    # whole-body phase. Feedback subsequently recovers before the endpoint.
+    for i in range(201):
+        previous = pos
+        measured = pos.copy()
+        lag = max(0, 1 - abs(i - 100)/80) * 6.5
+        measured[m] += math.radians(lag)
+        pos, _, _ = zero.step(i*.02, measured, torque)
+        t = i / 200
+        assert zero.progress == pytest.approx(t)
+        assert zero.feedback_target[j] == pytest.approx(previous[m])
+        assert math.degrees(pos[m]) == pytest.approx(20.*(1-t*t*(3-2*t)), abs=1e-6)
+    assert zero.phase == "hold" and zero.holding_since == 4
+    assert zero.tracking_peak["joint_index"] == j
+    assert zero.tracking_peak["actual_deg"] - zero.tracking_peak["target_deg"] == pytest.approx(6.5)
+
+
+@pytest.mark.parametrize("dof", [24, 28])
+def test_large_elbow_offset_is_recorded_and_does_not_gate_hold(dof):
+    b, _ = simulated(dof)
+    initial = [0.]*dof
+    j = b["joint_names"].index("left_elbow_joint")
+    m = b["rows"][j]["motor_index"]
+    initial[j] = math.radians(-90)
+    torque = [0.]*dof
+    pos = mapping.logical_to_motor(initial, b)
+    profile = simulated_profile(dof)
+    profile["kp"][m], profile["kd"][m] = 12.5, .75
+    zero = SoftwareZero(b, reader.HIP_ZERO[dof], pos, torque, 0., profile=profile)
+    for i in range(701):
+        target, kp, kd = zero.step(i/50, pos, torque)
+        assert kp[m] == (5. if i < 200 else 12.5) and kd[m] == .75
+        assert zero.phase == ("approach" if i < 200 else "hold")
+        if i == 100:
+            assert math.degrees(target[m]) == pytest.approx(-45.)
+        if i >= 200:
+            assert target[m] == 0.
+        pos = list(target)
+        pos[m] = min(pos[m], math.radians(-29.15))
+    assert zero.progress == 1 and zero.holding_since == 4
+    assert math.degrees(zero.actual[j]) == pytest.approx(-29.15)
+    assert zero.tracking_peak == pytest.approx(dict(joint_index=j, actual_deg=-29.15, target_deg=0.))
+
+
 @pytest.mark.parametrize("dof", [24, 28])
 @pytest.mark.parametrize("digests", [reader.HIP_ZERO, reader.RP134_ZERO, reader.LEGACY_ZERO])
-def test_bounded_software_zero(dof, digests):
+def test_software_zero_retains_model_limits_during_hold(dof, digests):
     digest = digests[dof]
     b, pos = simulated(dof, digest)
     torque = [0.] * dof
-    zero = SoftwareZero(b, digest, pos, torque, 0, .2, profile=simulated_profile(dof))
+    zero = SoftwareZero(b, digest, pos, torque, 0, profile=simulated_profile(dof))
     first, kp, kd = zero.step(0, pos, torque)
-    assert first == pytest.approx(pos, abs=1e-6) and kp == [0.] * dof and kd == [.2] * dof
+    assert first == pytest.approx(pos, abs=1e-6) and kp == [10.] * dof and kd == [1.] * dof
     phases = set()
-    old = zero.start
     for i in range(1, 161):
         pos, kp, kd = zero.step(i * .1, pos, torque)
         angles, _ = mapping.motor_to_logical(pos, torque, b)
-        assert max(abs(x-y) for x, y in zip(angles, old)) <= math.radians(.1*SPEED_DEG_S) + 1e-6
-        old = angles
+        assert kp == [10. if i < 40 else 25.] * dof and kd == [1.] * dof
         phases.add(zero.phase)
-    assert phases == {"approach", "settle", "hold"}
-    assert max(map(abs, old)) < 1e-6
+    assert phases == {"approach", "hold"}
+    assert max(map(abs, angles)) < 1e-6
     assert abs(pos[4]) > .001 and abs(pos[5]) > .001
     assert pos[2] == pos[9] == 0 and b["motors"][2]["software_offset_rad"] != 0
     assert len(kp) == len(kd) == dof and min(kp) > 0 and min(kd) > 0
-    assert zero.holding_since >= zero.duration + 3
-    with pytest.raises(ValueError, match="目视"):
-        zero.step(16.1, [pos[0]+.04, *pos[1:]], torque)
+    assert zero.holding_since == zero.duration == 4
+    angles[b["joint_names"].index("left_knee_joint")] = math.radians(5)
+    with pytest.raises(ValueError, match="目视保持时.*left_knee_joint.*超出模型范围"):
+        zero.step(16.1, mapping.logical_to_motor(angles, b), torque)
 
 
 @pytest.mark.parametrize("dof", [24, 28])
@@ -68,20 +206,21 @@ def test_deploy_turns_stay_fixed_through_reset_and_hold(dof):
     pos[6] = math.radians(359.)
     pos[4] += math.tau
     original = pos[:]
-    zero = SoftwareZero(b, reader.HIP_ZERO[dof], pos, torque, 0, 0, profile=simulated_profile(dof))
+    zero = SoftwareZero(b, reader.HIP_ZERO[dof], pos, torque, 0, profile=simulated_profile(dof))
     assert zero.start[b["joint_names"].index("left_hip_yaw_joint")] == pytest.approx(math.radians(21.87))
     assert zero.start[b["joint_names"].index("right_hip_yaw_joint")] == pytest.approx(math.radians(-21.87))
     assert zero.start[b["joint_names"].index("waist_yaw_joint")] == pytest.approx(math.radians(1.))
-    assert zero.duration == pytest.approx(10.935)
+    assert zero.duration == 4
     for step in range(500):
         prev = pos
         pos, _, _ = zero.step(step/10, prev, torque)
         if not step:
             assert pos == pytest.approx(original, abs=1e-6)
-        assert max(abs(a-b) for a, b in zip(pos, prev)) <= math.radians(.30001)
-        if not zero.remaining:
-            break
-    assert zero.remaining == 0 and zero.phase == "hold"
+        if step == 20:
+            assert math.degrees(pos[2]) == pytest.approx(-360 + 21.87/2)
+        if step >= 40:
+            assert zero.phase == "hold"
+    assert zero.phase == "hold" and zero.last - zero.holding_since > 30
     assert zero.actual == pytest.approx([0.]*dof, abs=1e-6)
     assert pos[2] == pytest.approx(-math.tau) and pos[9] == pytest.approx(math.tau)
     assert pos[6] == pytest.approx(math.tau) and pos[4] == pytest.approx(original[4])
@@ -91,7 +230,7 @@ def test_deploy_turns_never_mask_limits_or_feedback_discontinuity():
     b, pos = simulated(28)
     torque = [0.]*28
     def start():
-        return SoftwareZero(b, reader.HIP_ZERO[28], pos, torque, 0, 0, profile=simulated_profile(28))
+        return SoftwareZero(b, reader.HIP_ZERO[28], pos, torque, 0, profile=simulated_profile(28))
     pos[2] = math.radians(-195.)
     with pytest.raises(ValueError, match=r"left_hip_yaw_joint 实测 \+165.00°"):
         start()
@@ -107,7 +246,7 @@ def test_deploy_turns_never_mask_limits_or_feedback_discontinuity():
         old, pos = simulated(28, revision[28])
         pos[2] = math.radians(-338.13)
         with pytest.raises(ValueError, match="超出模型范围"):
-            SoftwareZero(old, revision[28], pos, torque, 0, 0, profile=simulated_profile(28))
+            SoftwareZero(old, revision[28], pos, torque, 0, profile=simulated_profile(28))
 
 
 @pytest.mark.parametrize("dof", [24, 28])
@@ -131,7 +270,7 @@ def test_zero_limits_cover_every_axis_and_report_both_shoulders(dof):
             pos[row["motor_index"]] = math.radians(172.82 if row["name"].startswith("left") else -172.82)
     pos[2] = math.radians(-338.13)
     with pytest.raises(ValueError) as exc:
-        SoftwareZero(b, digest, pos, [0.]*dof, 0, 0, profile=dict(simulated_profile(dof), limits=limits))
+        SoftwareZero(b, digest, pos, [0.]*dof, 0, profile=dict(simulated_profile(dof), limits=limits))
     message = str(exc.value)
     assert "共 2 轴异常" in message and "left_shoulder_pitch_joint" in message and "right_shoulder_pitch_joint" in message
     assert "-187.18°" in message and "+187.18°" in message and "hip_yaw" not in message
@@ -140,40 +279,76 @@ def test_zero_limits_cover_every_axis_and_report_both_shoulders(dof):
 def test_limit_error_identifies_stage_joint_feedback_and_range():
     b, pos = simulated(28)
     digest, torque = reader.HIP_ZERO[28], [0.]*28
-    zero = SoftwareZero(b, digest, pos, torque, 0, 0, profile=simulated_profile(28))
+    zero = SoftwareZero(b, digest, pos, torque, 0, profile=simulated_profile(28))
     actual = zero.start[:]
     actual[b["joint_names"].index("left_knee_joint")] = math.radians(5)
     outside = mapping.logical_to_motor(actual, b)
     with pytest.raises(ValueError) as exc:
-        SoftwareZero(b, digest, outside, torque, 0, 0, profile=simulated_profile(28))
+        SoftwareZero(b, digest, outside, torque, 0, profile=simulated_profile(28))
     assert "归零前 left_knee_joint 实测 +5.00°" in str(exc.value)
     assert "-162.15° 至 +3.44°，已中止全身归零" in str(exc.value)
     with pytest.raises(ValueError, match="回位中 left_knee_joint"):
         zero.step(.01, outside, torque)
 
 
-def test_no_false_arrival_or_unverified_mapping():
+def test_cycle_and_start_pose_guards_and_unverified_mapping():
     b, pos = simulated(24)
     digest = reader.HIP_ZERO[24]
     torque = [0.] * 24
     with pytest.raises(ValueError):
-        SoftwareZero(dict(b, source_verified=False), digest, pos, torque, 0, 0, profile=simulated_profile(24))
+        SoftwareZero(dict(b, source_verified=False), digest, pos, torque, 0, profile=simulated_profile(24))
     with pytest.raises(ValueError):
-        SoftwareZero(b, reader.RP134_ZERO[24], pos, torque, 0, 0, profile=simulated_profile(24))
-    zero = SoftwareZero(b, digest, pos, torque, 0, 0, profile=simulated_profile(24))
+        SoftwareZero(b, reader.RP134_ZERO[24], pos, torque, 0, profile=simulated_profile(24))
+    zero = SoftwareZero(b, digest, pos, torque, 0, profile=simulated_profile(24))
     with pytest.raises(ValueError, match="周期"):
         zero.step(.2, pos, torque)
-    with pytest.raises(ValueError, match="时限"):
-        for i in range(180):
-            zero.step(i * .1, pos, torque)
     assert zero.holding_since is None
-    zero = SoftwareZero(b, digest, pos, torque, 0, 0, profile=simulated_profile(24))
+    zero = SoftwareZero(b, digest, pos, torque, 0, profile=simulated_profile(24))
     with pytest.raises(ValueError, match="偏差"):
         zero.step(.1, [pos[0]+.15, *pos[1:]], torque)
 
 
-@pytest.mark.parametrize("abort", [True, False])
-def test_session_requires_confirmation_and_disables(monkeypatch, abort):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_deploy_endpoint_writes_and_disable_between_frames(interrupt):
+    b, _ = simulated(28)
+    torque, gains = [0.] * 28, simulated_profile(28)
+    q = [0.] * 28
+    q[17] = math.radians(-29.15)
+    actual = mapping.logical_to_motor(q, b)
+    clock, sent, events = [0.], [], []
+    control = runtime.InputPump(None, str(uuid4()))
+    def command(target, *, kp, kd):
+        sent.append((clock[0], target[17], kp[17], kd[17]))
+        if interrupt and len(sent) == 201:
+            control.disable_requested.set()
+    driver = SimpleNamespace(feedback=SimpleNamespace(snapshot=lambda: (actual, torque)),
+                             command=command, disable=lambda: True, close=lambda: None)
+    session = runtime.ControlSession(b["motors"], 28, control, events.append, driver=driver, clock=lambda: clock[0])
+    session.enabled = True
+    session.zero = SoftwareZero(b, reader.HIP_ZERO[28], actual, torque, 0., profile=gains)
+    for i in range(201):
+        clock[0] = i / 50
+        session.tick()
+    assert sent[200] == (4., 0., 10., 1.)
+    assert all(frame[2:] == (10., 1.) for frame in sent[:201])
+    if interrupt:
+        assert len(sent) == 201 and not session.enabled and session.disable_sent
+        assert events[-1]["state"] == "disabled" and "zero_angles_deg" not in events[-1]
+        return
+    assert sent[201] == (4., 0., 25., 1.)
+    for i in range(201, 221):
+        clock[0] = i / 50
+        session.tick()
+    assert all(frame[1:] == (0., 25., 1.) for frame in sent[201:])
+    for event in events:
+        packet = dict(event, session_id=control.session_id, source_kind="hardware")
+        transport.validate_event(json.dumps(packet), control.session_id, 28)
+    assert events[-1]["phase"] == "hold" and events[-1]["angles_deg"][17] == pytest.approx(-29.15)
+
+
+@pytest.mark.parametrize("end", ["early", "manual", "generic", "during_send", "drift", "outside", "lost_feedback",
+                                  "no_receipt", "abort_lowering"])
+def test_session_requires_confirmation_and_disables(monkeypatch, end):
     b, pos = simulated(28)
     clock, events, sent = [5.], [], []
     session_id = str(uuid4())
@@ -182,7 +357,7 @@ def test_session_requires_confirmation_and_disables(monkeypatch, abort):
         pos[:] = target
         sent.append(list(target))
     driver = SimpleNamespace(feedback=SimpleNamespace(snapshot=lambda: (list(pos), [0.]*28)),
-                             command=command, disable=lambda: True, close=lambda: None)
+                             command=command, disable=lambda: end != "no_receipt", close=lambda: None)
     session = runtime.ControlSession(b["motors"], 28, control, events.append, driver=driver, clock=lambda: clock[0])
     session.digest = reader.HIP_ZERO[28]
     session.inspection_mapping = b
@@ -214,32 +389,140 @@ def test_session_requires_confirmation_and_disables(monkeypatch, abort):
     assert not sent
     session.handle(cmd)
     assert events[-1]["state"] == "zeroing"
+    release = dict(command="lower_elbows", session_id=session_id)
+    with pytest.raises(ValueError, match="保持期间"):
+        session.handle(release)
     with pytest.raises(ValueError):
         session.handle(cmd)
-    for i in range(500):
-        if abort and i == 35:
-            control.disable_requested.set()
+    cycles = 35 if end == "early" else 600
+    for i in range(cycles):
         clock[0] += .1
         session.tick()
-        if not session.enabled:
-            break
-    assert session.disable_sent and session.zero is None and events[-1]["state"] == "disabled"
-    assert ("zero_angles_deg" in events[-1]) is not abort
-    if abort:
-        assert len(sent) == 35
+        assert session.enabled and len(sent) == i + 1 + int(session.holding_zero)
+    assert session.holding_zero is (end != "early")
+    if session.holding_zero:
+        assert clock[0] - session.zero.holding_since > 30
+        assert sent[-1] == sent[-300]
+    if end in ("early", "generic", "during_send"):
+        control.commands.put({"command": "enable"})
     else:
+        if end == "drift":
+            pos[17] = math.radians(-29.15)
+        session.handle(release)
+        with pytest.raises(ValueError, match="保持期间"):
+            session.handle(release)
+        session.tick()
+        assert session.lowering_elbows and session.enabled and not session.disable_sent
+    count = len(sent)
+    if end == "during_send":
+        snapshot = driver.feedback.snapshot
+        def interrupt_snapshot():
+            control.disable_requested.set()
+            return snapshot()
+        driver.feedback.snapshot = interrupt_snapshot
+    elif end in ("early", "generic", "abort_lowering"):
+        control.disable_requested.set()
+    if end == "outside":
+        angles = [0.]*28
+        angles[b["joint_names"].index("left_knee_joint")] = math.radians(5.)
+        pos[:] = mapping.logical_to_motor(angles, b)
+        with pytest.raises(ValueError, match="双肘缓降时.*left_knee_joint.*超出模型范围"):
+            session.tick()
+        session.disable()  # run_session finally
+    elif end == "lost_feedback":
+        def missing():
+            raise runtime.FeedbackUnavailable("反馈丢失", "missing")
+        driver.feedback.snapshot = missing
+        with pytest.raises(runtime.FeedbackUnavailable):
+            session.tick()
+        session.disable()
+    elif end in ("drift", "manual", "no_receipt"):
+        for i in range(1, 72):
+            clock[0] += .1
+            session.tick()
+            if not session.enabled:
+                break
+            assert session.lowering_elbows and i <= 70
+        assert 70 <= i <= 71 and len(sent) == count + i - 1
+        count = len(sent)
+        if end == "drift":
+            assert events[-1]["zero_angles_deg"][17] == pytest.approx(-29.15)
+    else:
+        session.tick()
+    assert len(sent) == count and control.commands.empty()
+    assert session.disable_sent is (end != "no_receipt")
+    assert not session.enabled and session.zero is None and events[-1]["state"] == "disabled"
+    assert ("zero_angles_deg" in events[-1]) is (end in ("manual", "drift"))
+    if end == "manual":
         receipt = dict(events[-1], session_id=session_id, source_kind="hardware")
         assert transport.validate_event(json.dumps(receipt), session_id, 28) == receipt
-        for change in (dict(zero_angles_deg=[]), dict(zero_angles_deg=[2.]*28), dict(disable_sent=False)):
+        for change in (dict(zero_angles_deg=[]), dict(zero_angles_deg=[361.]*28), dict(disable_sent=False),
+                       dict(elbow_release_complete=False)):
             with pytest.raises(transport.MotorControlError):
                 transport.validate_event(json.dumps(dict(receipt, **change)), session_id, 28)
-        assert clock[0] > HOLD_S + 5
         data = [e for e in events if e["type"] == "software_zero"]
+        assert all("remaining_s" not in e for e in data)
+        assert data[-1]["phase"] == "lowering"
+        lowering = dict(data[-1], session_id=session_id, source_kind="hardware")
+        assert transport.validate_event(json.dumps(lowering), session_id, 28) == lowering
+        data = [e for e in data if e["phase"] == "hold"]
         assert data[-1]["phase"] == "hold" and max(map(abs, data[-1]["angles_deg"])) < 1e-6
         packet = dict(data[-1], session_id=session_id, source_kind="hardware")
         assert transport.validate_event(json.dumps(packet), session_id, 28) == packet
-        with pytest.raises(transport.MotorControlError):
-            transport.validate_event(json.dumps(dict(packet, angles_deg=[])), session_id, 28)
+        for change in [dict(angles_deg=[]), dict(angles_deg=[float('nan')]*28), dict(progress=.9),
+                       dict(targets_deg=[]), dict(targets_deg=[1.]*28),
+                       dict(elbow_ff_nm=[2.51, 0]), dict(elbow_ff_nm=[0, 1.]), dict(elbow_ff_nm=[0]),
+                       dict(tracking_peak=None), dict(tracking_peak=dict(packet["tracking_peak"], joint_index=28))]:
+            with pytest.raises(transport.MotorControlError):
+                transport.validate_event(json.dumps(dict(packet, **change)), session_id, 28)
+
+
+@pytest.mark.parametrize("phase", ["approach", "hold", "lowering"])
+def test_simulated_ssh_hour_limit_and_manual_disable_wire_format(monkeypatch, tmp_path, phase):
+    import paramiko
+
+    session_id = str(uuid4())
+    binding, _ = simulated(24)
+    def frame(**fields):
+        return (json.dumps(dict(fields, session_id=session_id, source_kind="hardware")) + "\n").encode()
+    frames = iter([
+        frame(type="metadata", dof=24, position_basis="motor_output_sdk_rad",
+              configuration_sha256=reader.HIP_ZERO[24], motors=binding["motors"]),
+        frame(type="software_zero", phase=phase, progress=1. if phase == "hold" else .5, elbow_ff_nm=[0., 0.],
+              angles_deg=[.2]*24, targets_deg=[0.]*24, tracking_peak=dict(joint_index=0, target_deg=0., actual_deg=.2)),
+        frame(type="complete", disable_sent=True, hardware_stop_verified=False),
+    ])
+    times = iter([0., 1., 3609.9, 3610.1])
+    monkeypatch.setattr(transport, "time", SimpleNamespace(monotonic=lambda: next(times), sleep=lambda _: None))
+    monkeypatch.setattr(transport, "build_remote_command", lambda *_: "simulated")
+    output = io.StringIO()
+    def noop(*args, **kwargs):
+        pass
+    channel = SimpleNamespace(recv_ready=lambda: True, recv_stderr_ready=lambda: False, recv=lambda _: next(frames),
+                              exit_status_ready=lambda: False, close=noop, shutdown_write=noop)
+    client = SimpleNamespace(load_host_keys=noop, set_missing_host_key_policy=noop, connect=noop, close=noop,
+                             exec_command=lambda *a, **kw: (output, SimpleNamespace(channel=channel), None))
+    monkeypatch.setattr(paramiko, "SSHClient", lambda: client)
+    keys = tmp_path / "known_hosts"
+    keys.touch()
+    commands = queue.Queue()
+    def receive(event):
+        if event.get("phase") == "hold":
+            commands.put(dict(command="lower_elbows"))
+    args = (dict(target="robo@192.0.2.1", connected=True, known_hosts=str(keys)), "simulated",
+            24, session_id, receive, commands, threading.Event())
+    if phase == "approach":
+        with pytest.raises(transport.MotorControlError, match="1小时"):
+            transport.run_motor_session(*args)
+    else:
+        assert transport.run_motor_session(*args)["disable_sent"]
+    pump = runtime.InputPump(io.BytesIO(output.getvalue().encode()), session_id)
+    pump._read()
+    if phase == "hold":
+        assert pump.commands.get_nowait() == dict(command="lower_elbows", session_id=session_id)
+    assert not pump.error and pump.commands.empty() and not pump.disable_requested.is_set()
+    with pytest.raises(runtime.StopRequested, match="SSH输入已关闭"):
+        pump.check()
 
 
 @pytest.mark.parametrize("dof", [24, 28])
@@ -253,11 +536,19 @@ def test_sys006_receipt_and_review_are_separate_and_bound(tmp_path, dof):
     attempt = dict(sn="S", dof=dof, robot_id="QA-robot", source_kind="ros2",
                    configuration_sha256=reader.HIP_ZERO[dof], reset_sha256="a"*64,
                    session_id=str(uuid4()), stream_id=str(uuid4()), run_id=str(uuid4()),
-                   hold_seen=True, angles_deg=[.1]*dof, reason="")
-    for change in (dict(angles_deg=[.1]), dict(hold_seen=False), dict(source_kind="simulated")):
+                   hold_seen=True, manual_disable_requested=True, release_seen=True, elbow_release_complete=True,
+                   angles_deg=[.1]*dof, reason="")
+    for change in (dict(angles_deg=[.1]), dict(angles_deg=[float("inf")]*dof), dict(hold_seen=False), dict(source_kind="simulated"),
+                   dict(manual_disable_requested=False), dict(cancelled=True), dict(release_seen=False),
+                   dict(elbow_release_complete=False)):
         with pytest.raises(ValueError):
             store.save_software_zero(dict(attempt, **change))
-    pending = store.save_software_zero(attempt)
+    peak = dict(joint_index=0, target_deg=19., actual_deg=25.5)
+    with pytest.raises(ValueError, match="峰值"):
+        store.save_software_zero(dict(attempt, tracking_peak=dict(peak, actual_deg=float("nan"))))
+    pending = store.save_software_zero(dict(attempt, tracking_peak=peak))
+    assert pending["software_zero"]["manual_disable_requested"] is True
+    assert pending["software_zero"]["tracking_peak"] == peak
     assert not pending["completed"] and row()["verdict"] == "待复核"
     assert "待人工核对" in row()["actual_result"]
     with pytest.raises(ValueError, match="SYS-006"):
@@ -296,6 +587,7 @@ def test_ssh_bootstrap_is_self_contained():
 def test_native_confirmation_and_stop(monkeypatch, tmp_path):
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication, QMessageBox
+
     from rp1_monitor.desktop_manual_check import ManualCalibrationDialog
     app = QApplication.instance() or QApplication([])
     context = dict(robot_id="simulated", source_kind="simulated", configured_dof=24)
@@ -325,8 +617,8 @@ def test_native_confirmation_and_stop(monkeypatch, tmp_path):
     dialog.zero_button.click()
     assert worker.commands.empty()
     def confirm(_, title, body, *args):
-        assert 'default.yaml' in body and '同步缓动' in body and '3°/s' in body
-        assert '左髋' in body and '-338.13° → +21.87°' in body and '10.9 秒' in body
+        assert 'default.yaml' in body and '恢复完整 Kp' in body and '3°/s' not in body
+        assert '左髋' in body and '-338.13° → +21.87°' in body and '4 秒' in body
         return QMessageBox.StandardButton.Yes
     monkeypatch.setattr(QMessageBox, "question", confirm)
     dialog.zero_button.click()
@@ -336,8 +628,14 @@ def test_native_confirmation_and_stop(monkeypatch, tmp_path):
     assert cmd["reset_sha256"] == 'a' * 64 and "kp" not in cmd and "kd" not in cmd
     assert not dialog.zero_button.isEnabled()
     event("state", state="zeroing")
-    event("software_zero", phase="hold", angles_deg=[.2]*24, progress=1., remaining_s=25)
+    event("software_zero", phase="approach", angles_deg=[19.8]*24, targets_deg=[20.]*24, elbow_ff_nm=[0., 0.],
+          tracking_peak=dict(joint_index=0, target_deg=20., actual_deg=19.8), progress=.1)
+    assert [dialog.zero_table.item(0, i).text() for i in range(1, 5)] == ["+20.00", "+19.80", "0.20", "19.80"]
+    assert "跟踪偏差 0.20°" in dialog.status.text()
+    event("software_zero", phase="hold", angles_deg=[.2]*24, progress=1., elbow_ff_nm=[.1, -.1],
+          targets_deg=[0.]*24, tracking_peak=dict(joint_index=0, target_deg=20., actual_deg=19.8))
     assert dialog.zero_table.rowCount() == 24 and '目视' in dialog.status.text()
+    assert '持续保持' in dialog.status.text() and '秒后' not in dialog.status.text()
     assert dialog.report is None and not dialog.start_button.isEnabled()
     dialog.stop_button.click()
     assert worker.cancel_event.is_set() and dialog.state == "stopping"
@@ -392,21 +690,18 @@ def test_deploy_gains_and_cubic_zero(tmp_path, monkeypatch, dof, revision):
     start = [.02 if high > .02 else -.02 for _, high in limits]
     start[0] = .4
     pos = mapping.logical_to_motor(start, b)
-    zero = SoftwareZero(b, revision[dof], pos, torque, 0, 0, profile=profile)
-    assert zero.duration > 4
+    zero = SoftwareZero(b, revision[dof], pos, torque, 0, profile=profile)
+    assert zero.duration == 4
     for step in range(201):
-        now = RAMP_S + zero.duration * step / 200
-        if not step:
-            for n in range(20):
-                pos, _, _ = zero.step(n / 10, pos, torque)
+        now = zero.duration * step / 200
         pos, kp, kd = zero.step(now, pos, torque)
         logical, _ = mapping.motor_to_logical(pos, torque, b)
         t = step / 200
         assert logical == pytest.approx([v * (1 - t*t*(3-2*t)) for v in start], abs=1e-6)
-        assert kp == pytest.approx([v / 2.5 for v in profile["kp"]])
+        assert kp == pytest.approx([v / 2.5 for v in profile["kp"]] if step < 200 else profile["kp"])
         assert kd == pytest.approx(profile["kd"])
     assert max(map(abs, logical)) < 1e-6
-    assert zero.phase == "settle" and zero.holding_since is None
+    assert zero.phase == "hold" and zero.holding_since == 4
 
 
 @pytest.mark.parametrize("dof", [24, 28])
@@ -424,7 +719,7 @@ def test_zero_profile_uses_deploy_joint_indices_and_rejects_bad_limits(tmp_path,
     # Within the model span but outside the narrower, non-uniform Deploy limits.
     pos[2] = .7
     with pytest.raises(ValueError, match="left_hip_yaw_joint.*超出 Deploy"):
-        SoftwareZero(b, reader.HIP_ZERO[dof], pos, [0.]*dof, 0, 0, profile=profile)
+        SoftwareZero(b, reader.HIP_ZERO[dof], pos, [0.]*dof, 0, profile=profile)
     for bad in ([], None, [-2, 2]*(dof-1), [0., 0.]*dof, [1, 2]*dof,
                 [-2, True]*dof, [-2, 10**400]*dof, [-2, float("nan")]*dof):
         change(bad)
@@ -487,6 +782,7 @@ def test_sys006_read_only_scan_before_enabling_and_rechecks_live_pose(monkeypatc
     pytest.importorskip("PySide6")
     from PySide6.QtCore import QEvent
     from PySide6.QtWidgets import QApplication, QMessageBox
+
     from rp1_monitor.desktop_manual_check import ManualCalibrationDialog
     app = QApplication.instance() or QApplication([])
     context = dict(robot_id="simulated", source_kind="simulated", configured_dof=dof)
@@ -572,6 +868,7 @@ def test_sys006_read_only_scan_before_enabling_and_rechecks_live_pose(monkeypatc
 def test_factory_sample_conflict_and_preflight_only(tmp_path):
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
+
     from rp1_monitor.desktop_manual_check import ManualCalibrationDialog
     app = QApplication.instance() or QApplication([])
     context = dict(robot_id="simulated", source_kind="simulated", configured_dof=28)

@@ -313,8 +313,19 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
         if any(e["event_id"] not in confirmed for e in batch):
             raise ValueError("机器人尚未确认全部测试事件，等待重试")
         mark(store, [e["event_id"] for e in batch], "on_robot")
-    return {"state": "created" if created else "synced", "cycle_id": cycle_id, "archive_id": header["archive_id"],
-            "imported": len(imported), "pushed": len(missing), "last_submission": header.get("last_submission")}
+    from . import wifi_sync
+
+    state = {"state": "created" if created else "synced", "cycle_id": cycle_id, "archive_id": header["archive_id"],
+             "imported": len(imported), "pushed": len(missing), "last_submission": header.get("last_submission")}
+    try:
+        state["wireless_count"] = wifi_sync.sync(store, context, sn, header["archive_id"],
+                                                result.get("has_wireless"), exchange)
+    except Exception:
+        from .ledger_evidence import incident
+
+        reason = "无线档案待同步，请更新并重启工位后台" if "has_wireless" not in result else "无线档案待同步，已保留本机记录"
+        state["wireless_issue"] = incident(reason)
+    return state
 
 
 def bind_robot(store, context, sn, *, origin, reset=False, exchange=station_ledger):

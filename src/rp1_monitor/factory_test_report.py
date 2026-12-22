@@ -386,7 +386,7 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         wireless = inspection["measurements"] if inspection else []
         # Legacy unbound samples are local-only and cannot enter a submitted PDF.
         if not board and selected_cases is None and report_uploader is None and motion_files is None:
-            wireless = [measurement(r, "") for r in store.wifi_history(sn)]
+            wireless = [measurement(r, "") for r in store.wifi_history(sn, local_only=True)]
         if store.model_dof(sn) == 28:
             segments = [s for s in segments if s["test_type"] != "stunt"]
     generated = generated or datetime.now().astimezone()
@@ -448,11 +448,12 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         parts.append(f"<p>RP002 · {origin} · 无线专项 {_text(inspection['applicability'])} · 本次 {len(wireless)} 条</p>")
     if wireless:
         from .inspection import describe
+        from .wifi_results import outcome
 
         parts.append("<h2>2.0.5 无线专项 · 实测记录</h2>"
-                     "<p>独立于整机必测结论。主控向电脑发 Ping，吞吐取接收端数据。无性能验收阈值。</p>")
-        parts.append(_table(("项目 / 测量编号", "时间 / UTC", "状态", "实测结果"),
-                     ((f"{r['code']} / {r['measurement_id'][:12]}", r["saved"], r["status"], describe(r))
+                     "<p>独立于整机必测结论。网关回包率或热点四段各自回包率 ≥95% 且网络已恢复即通过。时延和吞吐量仅供参考。</p>")
+        parts.append(_table(("项目 / 测量编号", "时间 / UTC", "收发结论", "实测结果"),
+                     ((f"{r['code']} / {r['measurement_id'][:12]}", r["saved"], outcome(r), describe(r))
                       for r in wireless), ""))
     if selected_cases is None or set(selected_cases).intersection(MOTION_CASE_CODES.values()):
         parts.append('<section><h2>运动记录与曲线</h2><p>现场结论按动作分别列出。下列片段按原始类型和记录时间保留历次观测。</p>')

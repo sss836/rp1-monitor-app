@@ -22,7 +22,8 @@ from PySide6.QtWidgets import (
 from .dexhand_test import RULE as DEXHAND_RULE
 from .factory_result_summary import current_measurement
 from .factory_test_catalog import CATEGORY_NAMES, MOTION_CASE_CODES, WIFI_CASES, test_catalog
-from .wifi_results import summary as wifi_summary
+from .wifi_results import history_text
+from .wifi_results import verdict as wifi_verdict
 from .wifi_session import can_open as can_open_wifi
 from .wifi_session import eligibility
 
@@ -69,7 +70,7 @@ _DESCRIPTIONS = {
     "SYS-013": "先固定手臂，清空手指全行程范围。点击后，所选手会使能、回零并自动完成一轮空载动作。",
     "SYS-012": "现场完成远程急停开关对频后，直接记录是否通过。",
     "SYS-005": "保留现有标零工具，完成操作后返回当前SN确认流程状态。",
-    "SYS-006": "打开软件归零，点击“连接并只读预检”核对全部关节。预检有异常时禁止使能。归零保持期间目视核对刻线，确认电机已失能后在这里选择结论。",
+    "SYS-006": "点击“连接并只读预检”核对关节。4 秒复位后保持软件 0° 目标，双肘逐步补偿下垂。目视核对刻线后点“核对完成，双肘缓降并失能”，现场确认失能后选择结论。",
     "SYS-007": "由人员操作独立急停遥控器，完成后确认现场测试结果。",
     "SYS-008": "开始监听SOC，分别标记换电前后的两块电池，再确认主控与通信状态。",
     "SYS-009": "站立记录达到2小时；策略由人员在机器人端手动启动。",
@@ -77,8 +78,8 @@ _DESCRIPTIONS = {
     "SYS-011": "24轴使用UFO特技，无两小时时长要求；策略由人员在机器人端手动启动。",
 }
 _HELP = {
-    "SYS-014": "请保持网线连接。只使用临时 WPA2 连接，不写入工位密码。记录先保存在本机，核实提交 SYS-001 时附带本轮脱敏指标。",
-    "SYS-015": "手动接入热点，等待不限时。点击「已连接，核对并测速」才开始测量，双向各 5 秒。取消后等待机器人恢复网络。",
+    "SYS-014": "保持网线连接，临时接入 WPA2 网络。网关回包率 ≥95%（5/5）且已恢复网络即通过。",
+    "SYS-015": "手动接入热点后点击「已连接，核对并测速」。各段回包率均 ≥95% 且已恢复网络即通过。空载、停压后各至少 95/100，上行、下行各至少 24/25。",
     "SYS-001": "在硬件自检页点击“一键执行17项基础自检”。原14项、IMU连续数据、IMU固件版本、BMS重启恢复依次运行，中文逐项结果自动保存。已经完成的自检也可在原工具中关联当前SN。",
     "SYS-002": "核对SN与当前连接后点击测试。上位机发送固定RGB点灯命令，收到成功回执后由人员确认灯板实际是否亮起。",
     "SYS-003": "固件版本按实际读取值记录；没有定义允许版本时，由现场人员确认测试结论。",
@@ -134,6 +135,7 @@ class FactoryWorkbench(QWidget):
         self.environment_labels = {}
         self.feedback_labels = {}
         self.evidence_labels = {}
+        self.wifi_buttons = {}
         self.motor_confirmation_buttons = {}
         self.motor_confirmation_labels = {}
         self.motion_slots = {}
@@ -325,7 +327,7 @@ class FactoryWorkbench(QWidget):
             from .desktop_wifi import open_wifi
 
             caption = "Wi-Fi 连接测试" if code == "SYS-014" else "AP 热点测试"
-            self._button(actions, caption, lambda: open_wifi(host, code), primary=True)
+            self.wifi_buttons[code] = self._button(actions, caption, lambda: open_wifi(host, code), primary=True)
         elif code == "SYS-013":
             self.hand_buttons = []
             for side, label in (("left", "启动左手动作测试（can0）"), ("right", "启动右手动作测试（can3）")):
@@ -358,7 +360,7 @@ class FactoryWorkbench(QWidget):
             self.motion_slots[code] = slot_layout
         else:
             heading = "自动判定结果" if code == "SYS-013" else "测试返回后的确认"
-            body.addWidget(_label("本次镜像的最近测量 · 独立于必测项" if code in WIFI_CASES else heading, "workbenchSection"))
+            body.addWidget(_label("无线测量记录 · 独立于必测项" if code in WIFI_CASES else heading, "workbenchSection"))
             evidence = _label("尚未记录结果。", "workbenchEvidence")
             body.addWidget(evidence)
             self.evidence_labels[code] = evidence
@@ -455,7 +457,7 @@ class FactoryWorkbench(QWidget):
 
     def select_case(self, code):
         busy = self._busy or self.host.busy or getattr(getattr(self.host, "result_summary", None), "busy", False)
-        if code in WIFI_CASES and not can_open_wifi(self.host):
+        if code in WIFI_CASES and (code not in self.case_items or self.case_items[code].isDisabled()):
             return False
         if code not in self.case_pages or (busy and code != self.current_code):
             return False
@@ -515,6 +517,8 @@ class FactoryWorkbench(QWidget):
         enabled = not self._busy and not host.busy and not host.closing
         if getattr(host, "workbench", None) is self:
             host.update_motion_controls()
+        for button in self.wifi_buttons.values():
+            button.setEnabled(enabled and can_open_wifi(host))
         for button in self.hand_buttons:
             button.setEnabled(enabled and bool(host.sn) and host.model.currentData() == 28)
         for button in host.estop_pairing_buttons.values():
@@ -543,7 +547,8 @@ class FactoryWorkbench(QWidget):
         elif receipt["angles_deg"] is None:
             message = f"本轮已中断，可记录不通过或重新归零。{receipt['reason']}"
         else:
-            message = "请按现场看到的刻线选择结论。到位反馈不会自动判通过。"
+            delta = max(map(abs, receipt["angles_deg"]))
+            message = f"刻线核对时实测最大偏差 {delta:.2f}°。请现场确认电机已失能，再按刻线核对结果选择通过或不通过。"
         self.zero_note.setText(message)
 
     def _update_confirmation_controls(self):
@@ -564,6 +569,7 @@ class FactoryWorkbench(QWidget):
                 label.hide()
 
     def show_environment(self):
+        from .factory_board_profile import environment_of, matching_release
         from .image_compatibility import case_guidance
 
         row = self.host.image_reading
@@ -572,24 +578,43 @@ class FactoryWorkbench(QWidget):
         note = "可进入测试，执行前核验镜像" if available and not wifi else reason or "已核验 2.0.5"
         self.wifi_note.setText("无线专项 · " + note)
         self.wifi_note.setToolTip(reason)
-        if not available and self.current_code in WIFI_CASES:
+        session = self.host.image_session()
+        history = []
+        if session and not self.host.store.free_test:
+            history = [r for r in self.host.store.wifi_history(session[0])
+                       if r["robot_id"] == session[1] and r["source_kind"] == "ros2"]
+        env = self.host.wifi_environment or (environment_of(row) if row else None)
+        version = matching_release(env) if not self.host.wifi_issue else None
+        if (not available and self.current_code in WIFI_CASES
+                and not any(r["code"] == self.current_code for r in history)):
             self.select_case("SYS-001")
         self._filter_cases()
-        history = self.host.store.wifi_history(self.host.sn) if wifi else []
         for code in WIFI_CASES:
-            recent = next((r for r in history if r["code"] == code and r["image"] == wifi
-                           and r["robot_id"] == self.host.image_session()[1]
-                           and r.get("report_id") == self.host.wifi_report_id
-                           and (self.host.wifi_report_id or r.get("stream_id") == self.host.image_session()[2])), None)
-            status = "不可用" if not available else recent["status"] if recent else "未测"
+            records = [r for r in history if r["code"] == code]
+            recent = next((r for r in records if r["image"] == wifi), None)
+            details = "当前样品尚无无线测量记录。"
+            status = "未测" if available else "不可用"
+            if recent:
+                status = wifi_verdict(recent) + (" · 机器人" if recent.get("robot_summary") else "")
+                details = history_text(recent, wifi)
+                if any(r["image"] != wifi for r in records):
+                    details += "\n另有其他镜像的记录，可查看无线复测历史。"
+            elif records:
+                changed = bool(wifi or version and version != "2.0.5")
+                status = "镜像已变" if changed else "有历史"
+                message = "镜像已变更，当前镜像未测。" if changed else "当前镜像尚未核验。"
+                details = message + "以下为历史记录。\n" + history_text(records[0], wifi)
             item = self.case_items[code]
-            item.setDisabled(not available)
+            item.setDisabled(not available and not records)
             item.setText(1, status)
+            color = {"通过": "#20815b", "不通过": "#b33b46"}.get(status.split(" · ")[0])
+            item.setForeground(1, QColor(color or ("#986923" if records else "#42546c")))
             for column in (0, 1):
-                item.setToolTip(column, reason or self.catalog[code]["name"])
+                item.setToolTip(column, details if records else reason or self.catalog[code]["name"])
             self.status_labels[code].setText(status)
-            self.evidence_labels[code].setText(wifi_summary(recent) if recent else "当前样品和镜像尚无记录。")
-            self.case_pages[code].setEnabled(available)
+            self.evidence_labels[code].setText(details)
+            self.case_pages[code].setEnabled(not item.isDisabled())
+            self.wifi_buttons[code].setEnabled(available)
         notes = case_guidance(row, self.host.model.currentData()) if row else {}
         for code, label in self.environment_labels.items():
             message = notes.get(code, "")
@@ -599,7 +624,9 @@ class FactoryWorkbench(QWidget):
             if code in WIFI_CASES and available and not wifi:
                 message = "可直接进入测试，先核验实机镜像。仅支持 RoboPi2 2.0.5。"
             if code in WIFI_CASES and wifi and not self.host.wifi_report_id:
-                message = "当前镜像已核验。尚无匹配的 RP002，本次测量仅保存在本机。"
+                message = "当前镜像已核验。无线摘要可同步到机器人，缺少匹配的 RP002，无法随 SYS-001 提交。"
+            if code in WIFI_CASES and not available:
+                message = reason
             label.setText(message)
             label.setVisible(bool(message))
 

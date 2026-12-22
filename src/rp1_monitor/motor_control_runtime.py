@@ -35,9 +35,9 @@ try:
     from . import motor_trajectory as trajectory
     from . import postzero_reader as reader
     from .gentle_motion import SmoothMove
-    from .software_zero import SoftwareZero, load_reset_profile
     from .preparation_control import PreparationController, interpolate_gains
     from .preparation_gains import preparation_gain_profile
+    from .software_zero import SoftwareZero, load_reset_profile
     from .torque_estimation import estimate_output_torque
 except ImportError:  # Explicit modules supplied by the SSH bootstrap.
     import calibration_check as check_logic
@@ -49,9 +49,9 @@ except ImportError:  # Explicit modules supplied by the SSH bootstrap.
     import motor_trajectory as trajectory
     import postzero_reader as reader
     from gentle_motion import SmoothMove
-    from software_zero import SoftwareZero, load_reset_profile
     from preparation_control import PreparationController, interpolate_gains
     from preparation_gains import preparation_gain_profile
+    from software_zero import SoftwareZero, load_reset_profile
     from torque_estimation import estimate_output_torque
 
 CONTROL_HZ = 50
@@ -147,7 +147,7 @@ class InputPump:
                     self.stop.set()
                 elif name == "disable":
                     self.disable_requested.set()
-                elif name in {"enable", "run", "software_zero", "prepare_check", "check", "continue_check",
+                elif name in {"enable", "run", "software_zero", "lower_elbows", "prepare_check", "check", "continue_check",
                               "manual_check", "manual_pause", "manual_retest", "manual_skip", "manual_confirm_pin",
                               "read_encoder", "read_joint_encoders"}:
                     self.commands.put_nowait(command)
@@ -585,6 +585,10 @@ class ControlSession:
     def _send_target(self, positions, *, kp, kd, feedforward=None):
         self.control.check()
         if self.control.disable_requested.is_set():
+            if self.holding_zero or self.lowering_elbows:
+                # A click may arrive while this cycle is computing its target.
+                self._requested_disable()
+                return
             raise StopRequested("发送目标前收到失能请求")
         elapsed = self.clock() - self.last_tick
         if elapsed > 0.15:
@@ -593,6 +597,21 @@ class ControlSession:
         if feedforward is not None:
             gains["feedforward"] = feedforward
         self.driver.command(positions, **gains)
+
+    @property
+    def holding_zero(self):
+        return self.enabled and self.zero is not None and self.zero.phase == "hold"
+
+    @property
+    def lowering_elbows(self):
+        return self.enabled and self.zero is not None and self.zero.phase == "lowering"
+
+    def _requested_disable(self):
+        self.control.disable_requested.clear()
+        self.disable()
+        # Never replay a queued operation after a higher-priority disable.
+        while not self.control.commands.empty():
+            self.control.commands.get_nowait()
 
     def disable(self, *, zero_angles_deg=None):
         self.zero = None
@@ -619,14 +638,22 @@ class ControlSession:
         self.driver.close()
         message = ("已向SDK提交失能指令，请现场确认电机已失能。" if self.disable_sent
                    else "失能发送未得到完整执行回执，请现场核对")
-        if zero_angles_deg is not None and self.disable_sent:
+        if (zero_angles_deg is not None and self.disable_sent and not self.control.disable_requested.is_set()
+                and not self.control.stop.is_set()):
+            self.control.check()
             self.emit(dict(type="state", state="disabled", message=message, zero_angles_deg=zero_angles_deg,
-                           disable_sent=True, hardware_stop_verified=False))
+                           elbow_release_complete=True, disable_sent=True, hardware_stop_verified=False))
         else:
             self.state("disabled", message)
 
     def handle(self, command):
         name = command.get("command")
+        if name == "lower_elbows":
+            if (not self.holding_zero or self.zero.release_requested
+                    or set(command) != {"session_id", "command"}):
+                raise ValueError("仅在软件零位保持期间可人工结束并缓降双肘")
+            self.zero.release_requested = True
+            return
         if self.zero is not None:
             raise ValueError("一键零位执行中，不能叠加其他操作")
         if name in {"run", "prepare_check", "check", "continue_check"}:
@@ -853,22 +880,37 @@ class ControlSession:
             raise ValueError("确认后起始姿态已变化，未开始回位")
         if joint_mapping.software_zero_turns(start, verified) != joint_mapping.software_zero_turns(positions, verified):
             raise ValueError("确认后关节反馈跨过整圈换算边界，未开始回位")
-        self.zero = SoftwareZero(verified, self.digest, positions, torques, self.clock(), self.damping_kd,
-                                 profile=profile)
-        self.state("zeroing", "正在低速回到软件零位")
+        self.zero = SoftwareZero(verified, self.digest, positions, torques, self.clock(),
+                                 profile=profile, confirmed=start)
+        self.state("zeroing", "正在按 Deploy 复位轨迹发送软件零位目标")
 
     def _tick_zero(self, now, positions, torques):
         zero = self.zero
-        target, kp, kd = zero.step(now, positions, torques)
-        if zero.remaining <= 0:
-            # Only the normal end of the full hold can issue a review receipt.
-            self.disable(zero_angles_deg=list(map(math.degrees, zero.actual)))
+        moving = zero.phase == "approach"
+        samples = getattr(self.driver.feedback, "values", None)
+        stamps = [v["received"] for v in samples] if samples is not None else None
+        target, kp, kd = zero.step(now, positions, torques, feedback_times=stamps)
+        if moving and zero.phase == "hold":
+            # Deploy sends the final moving frame, then the same target at full Kp.
+            # Both writes must independently honour stop and disable. The sample
+            # received this tick still belongs to the previous moving target.
+            self._send_target(target, kp=zero.moving_kp, kd=kd)
+            if self.zero is not None:
+                self._send_target(target, kp=kp, kd=kd)
             return
-        self._send_target(target, kp=kp, kd=kd)
-        if now - self.last_emit >= 0.2:
+        if self.lowering_elbows and zero.progress >= 1:
+            self.control.check()
+            if self.control.disable_requested.is_set():
+                self._requested_disable()
+            else:
+                self.disable(zero_angles_deg=zero.review_angles)
+            return
+        self._send_target(target, kp=kp, kd=kd, feedforward=zero.feedforward[:] if any(zero.feedforward) else None)
+        if self.zero is not None and now - self.last_emit >= 0.2:
             self.last_emit = now
             self.emit(dict(type="software_zero", phase=zero.phase, progress=zero.progress,
-                           remaining_s=zero.remaining, angles_deg=list(map(math.degrees, zero.actual))))
+                           angles_deg=list(map(math.degrees, zero.actual)), elbow_ff_nm=zero.elbow_commands(),
+                           targets_deg=list(map(math.degrees, zero.feedback_target)), tracking_peak=zero.tracking_peak))
 
     def _start_manual(self, command):
         if (not self.enabled or self.plan or self.check_engine is not None
@@ -1365,11 +1407,7 @@ class ControlSession:
     def tick(self, *, abort_torque_nm=None):
         self.control.check()
         if self.control.disable_requested.is_set():
-            self.control.disable_requested.clear()
-            self.disable()
-            # A queued run must not survive a higher-priority disable request.
-            while not self.control.commands.empty():
-                self.control.commands.get_nowait()
+            self._requested_disable()
             return
         if not self.enabled:
             return
@@ -1536,7 +1574,7 @@ def run_session(dof, session_id):
 
         while True:
             control.check()
-            if time.monotonic() - began >= SESSION_LIMIT_S:
+            if time.monotonic() - began >= SESSION_LIMIT_S and not (session.holding_zero or session.lowering_elbows):
                 raise StopRequested("控制会话达到1小时上限")
             if time.monotonic() - last_process_check >= 1.0:
                 check_other_writers(check_cancel=service_process_scan)

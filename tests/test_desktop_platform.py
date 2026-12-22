@@ -290,12 +290,16 @@ def test_scan_starts_local_record_and_checks_connected_sample(ui, monkeypatch):
     assert service.calls == calls
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, interrupt):
+@pytest.mark.parametrize("end", ["stop", "disable", "early", "fault", "stale", "disconnect", "unsolicited", "missing",
+                                  "emergency", "abort_lowering", "stale_lowering", "no_release"])
+def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, end):
     import queue
     from uuid import uuid4
+
     from PySide6.QtWidgets import QMessageBox
-    from rp1_monitor import calibration_mapping as mapping, postzero_reader as reader
+
+    from rp1_monitor import calibration_mapping as mapping
+    from rp1_monitor import postzero_reader as reader
 
     window, _ = ui
     factory, panel = window.factory_panel, window.joint_inspection_panel
@@ -334,21 +338,69 @@ def test_factory_sys006_manual_review_after_mock_hold(app, ui, monkeypatch, inte
         dialog.zero_button.click()
         assert worker.commands.get_nowait()["command"] == "software_zero"
         event("state", state="zeroing")
-        event("software_zero", phase="hold", progress=1., remaining_s=1., angles_deg=[.1]*dof)
+        measured = [.1]*dof
+        if end == "disable":
+            measured[binding["joint_names"].index("left_elbow_joint")] = -29.15
+        event("software_zero", phase="approach" if end == "early" else "hold",
+              progress=.9 if end == "early" else 1., angles_deg=measured,
+              elbow_ff_nm=[0., 0.] if end == "early" else [2.2, -2.1],
+              targets_deg=[0.]*dof, tracking_peak=dict(joint_index=0, target_deg=12., actual_deg=18.5))
+        assert dialog.finish_zero_button.isEnabled() is (end != "early")
+        if end == "disable":
+            assert "左肘" in dialog.status.text() and "-29.15°" in dialog.status.text()
+            assert "+2.20 / -2.10 N·m" in dialog.status.text()
         assert not buttons["pass"].isEnabled()
-        if interrupt:
+        if end == "fault":
             event("error", message="目视保持时 left_knee_joint 实测 +5.00°，超出模型范围 -162.15° 至 +3.44°，已中止全身归零")
             assert "左膝" in dialog.error_banner.text()
+        elif end == "stale":
+            dialog._zero_at -= 3
+            dialog.refresh()
+        elif end == "disconnect":
+            dialog.disconnect_session()
+        elif end in ("disable", "stop", "missing", "abort_lowering", "stale_lowering", "no_release"):
+            (dialog.disable_button if end == "disable" else dialog.finish_zero_button).click()
+            assert worker.commands.get_nowait() == {"command": "lower_elbows"}
+            assert not worker.cancel_event.is_set() and not buttons["pass"].isEnabled()
+            assert not dialog.disable_button.isEnabled() and not dialog.finish_zero_button.isEnabled()
+            if end != "no_release":
+                event("software_zero", phase="lowering", progress=.5, angles_deg=[.8]*dof,
+                      elbow_ff_nm=[.5, -.5], targets_deg=[0.]*dof,
+                      tracking_peak=dict(joint_index=0, target_deg=12., actual_deg=18.5))
+                assert "缓降 50%" in dialog.status.text() and "仍使能" in dialog.status.text()
+                assert dialog.stop_button.isEnabled() and not dialog.return_zero.isEnabled()
+            if end == "abort_lowering":
+                dialog.stop_button.click()
+            if end == "stale_lowering":
+                dialog._zero_at -= 3
+                dialog.refresh()
+        elif end in ("early", "emergency"):
+            dialog.stop_button.click()
+        if end in ("fault", "stale", "disconnect", "early", "emergency", "abort_lowering", "stale_lowering"):
+            assert worker.cancel_event.is_set() and worker.commands.empty()
         event("state", state="stopping")
-        event("state", state="disabled", zero_angles_deg=[.1]*dof, disable_sent=True, hardware_stop_verified=False)
+        if end == "missing":
+            event("state", state="disabled")
+        else:
+            event("state", state="disabled", zero_angles_deg=measured, elbow_release_complete=True,
+                  disable_sent=True, hardware_stop_verified=False)
+        if end in ("stop", "disable"):
+            assert worker.cancel_event.is_set() is (end == "stop")
+            assert dialog.return_zero.isEnabled()
+        if end == "stop":
+            event("complete", disable_sent=True, hardware_stop_verified=False)
+            assert "现场确认电机已失能" in dialog.status.text() and "返回 SYS-006" in dialog.status.text()
     finally:
         dialog.worker = None
         dialog.close()
         app.processEvents()
     assert factory.result_rows[2]["latest"]["status"] == "incomplete"
-    assert buttons["pass"].isEnabled() is not interrupt
+    assert buttons["pass"].isEnabled() is (end in ("stop", "disable"))
+    if end == "disable":
+        assert "29.15°" in factory.workbench.zero_note.text()
+        assert factory.result_rows[2]["latest"]["software_zero"]["angles_deg"] == measured
     assert buttons["fail"].isEnabled()
-    verdict = "fail" if interrupt else "pass"
+    verdict = "pass" if end == "stop" else "fail"
     buttons[verdict].click()
     wait_for(app, lambda: not factory.busy)
     assert factory.result_rows[2]["latest"]["status"] == verdict

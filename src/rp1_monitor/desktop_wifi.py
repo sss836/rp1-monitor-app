@@ -22,7 +22,7 @@ from .factory_board_profile import environment_of
 from .factory_test_catalog import WIFI_CASES
 from .logging_setup import new_incident, registry, scrub
 from .wifi_device import ap_name
-from .wifi_results import inventory_text, summary
+from .wifi_results import history_text, inventory_text, outcome, summary
 
 
 def incident(exc):
@@ -283,8 +283,8 @@ class WifiDialog(QDialog):
         try:
             self.host.store.save_wifi(data)
             self.host.workbench.show_environment()
-            self.message.setText(f"{data['status']} · 本轮已保存到 {data['sn']}，性能由人员复核。"
-                                 if data.get("restored") else f"{data['status']} · 恢复未确认，请核对机器人网络。")
+            self.message.setText(f"{outcome(data)} · 已保存到 {data['sn']}，将自动同步到机器人档案。"
+                                 if data.get("restored") else f"{outcome(data)} · 恢复未确认，请核对机器人网络。")
         except Exception as exc:
             self.message.setText("记录未保存，" + incident(exc))
 
@@ -306,24 +306,21 @@ class WifiDialog(QDialog):
 
 
 def open_wifi(host, code, *, history=False):
-    if not wifi_session.can_open(host) or host.busy or host.closing or host.wifi_dialog:
+    if host.busy or host.closing or host.wifi_dialog or (not history and not wifi_session.can_open(host)):
         return
     if history:
+        session = host.image_session()
+        if not session or host.store.free_test:
+            return
         dialog = QDialog(host)
-        dialog.setWindowTitle(code + " · 本地复测记录")
+        dialog.setWindowTitle(f"{code} · 无线复测历史 · {session[0]} · {session[1]}")
         dialog.resize(800, 520)
         output = QPlainTextEdit()
         output.setReadOnly(True)
         QVBoxLayout(dialog).addWidget(output)
-        def origin(row):
-            current = (row.get("image") == wifi_session.selected_image(host)
-                       and row.get("report_id") == host.wifi_report_id
-                       and row.get("robot_id") == host.image_session()[1]
-                       and (host.wifi_report_id or row.get("stream_id") == host.image_session()[2]))
-            return ("本轮" if current else "历史") + " · " + row.get("image", {}).get("uuid", "无 UUID")
-
-        output.setPlainText("\n\n".join(f"{origin(r)} · {r['saved']} · {r['status']}\n{summary(r)}"
-                                         for r in host.store.wifi_history(host.sn) if r["code"] == code)
+        image = wifi_session.selected_image(host)
+        output.setPlainText("\n\n".join(history_text(r, image) for r in host.store.wifi_history(host.sn)
+                                         if r["code"] == code and r["robot_id"] == session[1])
                             or "该样品尚无记录。")
     else:
         dialog = WifiDialog(host, code)

@@ -73,6 +73,6 @@ def test_catalog(dof=24, *, wifi=False):
                 for key, name, source in (("standing", "站立", "standing"),
                     ("walking", "行走／跑步", "walking / running"), ("stunt", "UFO特技", "stunt")))
     if wifi:
-        rows.extend(dict(code=code, category="CTRL", name=name, source_id="Wi-Fi · 2.0.5 本地专项",
+        rows.extend(dict(code=code, category="CTRL", name=name, source_id="Wi-Fi · 2.0.5 无线专项",
                          item=1, applicable=True) for code, name in WIFI_CASES.items())
     return rows

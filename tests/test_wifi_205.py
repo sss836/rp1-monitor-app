@@ -625,3 +625,99 @@ def test_missing_metadata_never_invents_image_or_runs_with_wrong_release(monkeyp
         session.run(dict(connected=True, robot_id="fixture", tunnel=tunnel), dict(action="scan", image=None),
                     "", data, threading.Event(), threading.Event(), lambda *args: None)
     assert "image" not in data
+
+
+@pytest.mark.parametrize(("sent", "received", "expected"), [
+    (5, 5, "通过"), (5, 4, "不通过"), (5, 0, "不通过"),
+    (100, 95, "通过"), (100, 94, "不通过"), (10000, 9499, "不通过"),
+    (0, 0, "待复核"), (5, 6, "待复核"), (5, None, "待复核"),
+])
+def test_gateway_reply_threshold(sent, received, expected):
+    from rp1_monitor.wifi_results import verdict
+
+    record = dict(code="SYS-014", status="有丢包", restored=True,
+                  gateway=dict(sent=sent, received=received, avg_ms=850))
+    assert verdict(record) == expected
+    assert verdict(dict(record, error="lost")) == "未完成"
+    assert verdict(dict(record, restored=False)) == "未完成"
+    assert verdict(dict(record, status="已中断")) == "已中断"
+    assert verdict(dict(record, source_kind="simulated")) != "通过"
+    assert session.ping_result("5 packets transmitted, 0 received, 100% packet loss", 5) == dict(sent=5, received=0)
+
+
+@pytest.mark.parametrize("stage", ["idle", "up", "down", "recovery"])
+def test_ap_each_stage_must_meet_threshold(stage):
+    from rp1_monitor.wifi_results import outcome, verdict
+
+    record = dict(code="SYS-015", status="有丢包", restored=True,
+                  idle=dict(sent=100, received=95), recovery=dict(sent=100, received=95),
+                  up=dict(sent=25, received=24, mbps=.05), down=dict(sent=25, received=24, mbps=.01))
+    assert outcome(record) == "通过（有丢包）"
+    record[stage]["received"] -= 1
+    assert verdict(record) == "不通过"
+    record.pop(stage)
+    assert verdict(record) == "待复核"
+
+
+def test_workbench_keeps_history_on_reconnect_and_separates_changed_images(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    panel = FactoryPanel(lambda: "http://127.0.0.1", tmp_path)
+    frame = dict(source_kind="ros2", stream_id="A", robot_id="fixture")
+    try:
+        panel.activate_sn("SYNTH")
+        panel.set_frame(frame)
+        first = reading()
+        panel.bind_image(panel.image_session(), first)
+        environment = first["factory_observations"]["environment"]
+        data = dict(**frame, sn=panel.sn, report_id=first["report_id"], image=device.image_key(environment),
+                    environment=environment, status="已测量", restored=True)
+        panel.store.save_wifi(dict(data, code="SYS-014", gateway=dict(sent=5, received=5)))
+        panel.store.save_wifi(dict(data, code="SYS-015", idle=dict(sent=100, received=100),
+                                  up=dict(sent=25, received=24), down=dict(sent=25, received=23),
+                                  recovery=dict(sent=100, received=100), status="有丢包"))
+        work = panel.workbench
+        work.show_environment()
+        count = work.pass_count.text()
+        assert work.case_items["SYS-014"].text(1) == "通过"
+        assert work.case_items["SYS-015"].text(1) == "不通过"
+        panel.mark_disconnected()
+        panel.set_frame(dict(frame, stream_id="B"))
+        panel._wifi_timer.stop()
+        assert work.case_items["SYS-014"].text(1) == "有历史"
+        panel.bind_image(panel.image_session(), dict(first, report_id="later"))
+        assert work.case_items["SYS-014"].text(1) == "通过"
+        assert "92.0%" in work.evidence_labels["SYS-015"].text()
+        for new in (reading(), reading("2.0.4")):
+            panel.bind_image(panel.image_session(), new)
+            assert work.case_items["SYS-014"].text(1) == "镜像已变"
+            assert "当前镜像未测" in work.evidence_labels["SYS-014"].text()
+            assert panel.select_case("SYS-014")
+        assert not work.wifi_buttons["SYS-014"].isEnabled()
+        assert work.pass_count.text() == count
+        panel.set_frame(dict(frame, robot_id="other"))
+        assert "5/5" not in work.evidence_labels["SYS-014"].text()
+        assert work.case_items["SYS-014"].text(1) != "通过"
+        assert len(panel.store.wifi_history(panel.sn)) == 2
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+        app.processEvents()
+
+
+def test_no_reply_is_not_missing_and_report_uses_packet_counts(tmp_path, monkeypatch):
+    monkeypatch.setattr(device.subprocess, "run", lambda *a, **k: SimpleNamespace(
+        returncode=1, stdout="5 packets transmitted, 0 received, 100% packet loss"))
+    empty = session.ping_result(device.command(["ping", "fixture"], optional=True), 5)
+    assert empty == dict(sent=5, received=0)
+    assert session.ping_result("5 packets transmitted, 5 received", 5) == dict(sent=5, received=5)
+    monkeypatch.undo()
+    environment = env()
+    data = dict(code="SYS-014", sn="SYNTH", robot_id="fixture", source_kind="ros2",
+                environment=environment, image=device.image_key(environment), restored=True)
+    with closing(FactoryStore(tmp_path)) as store:
+        store.save_wifi(dict(data, status="有丢包", gateway=empty))
+        store.save_wifi(dict(data, status="已测量", gateway=dict(sent=5, received=5)))
+        assert [row["verdict"] for row in store.wifi_history("SYNTH")] == ["通过", "不通过"]
+        report = store.export_test_report("SYNTH", tmp_path).read_text()
+        section = report.split("2.0.5 无线专项 · 实测记录")[1].split("</table>")[0]
+        assert "通过" in section and "不通过" in section and "回包率 0.0%" in section

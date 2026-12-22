@@ -1,5 +1,20 @@
 """Text shared by the native results pane, history and local report."""
 
+from .wifi_archive import packet_counts, reply_percent, verdict
+
+
+def outcome(row):
+    result = verdict(row)
+    return result + "（有丢包）" if row["status"] == "有丢包" else result
+
+
+def history_text(row, image):
+    saved = row["image"]
+    origin = "机器人档案" if row.get("robot_summary") else "本机原件"
+    identity = "镜像待核验" if not image else "同一镜像" if image == saved else "其他镜像"
+    return (f"{outcome(row)} · {origin} · {row['saved']}\n"
+            f"{identity} · {saved['version']} · {saved['uuid']}\n{summary(row)}")
+
 
 def network_text(row):
     return " · ".join(str(value) for value in (
@@ -19,6 +34,10 @@ def inventory_text(data):
 
 
 def summary(data):
+    if data.get("robot_summary"):
+        from .inspection import describe
+
+        return describe(data)
     lines = []
     if ap := data.get("ap"):
         channel = data.get("channel_setting")
@@ -34,9 +53,10 @@ def summary(data):
                        ("recovery", "停压后")):
         if info := data.get(key):
             rate = f" {info['mbps']} Mbit/s" if "mbps" in info else ""
-            loss = (1 - info["received"] / info["sent"]) * 100
-            lines.append(f"{label}{rate} · 丢包 {loss:.1f}% · Ping 返回 {info['received']}/{info['sent']} · "
-                         f"平均 {info['avg_ms']} ms · 最大 {info['max_ms']} ms")
+            counts = packet_counts(info)
+            loss = f"{(1 - counts[1] / counts[0]) * 100:.1f}%" if counts else "未知"
+            lines.append(f"{label}{rate} · 回包率 {reply_percent(info)} · 丢包 {loss} · Ping 返回 {info.get('received','—')}/{info.get('sent','—')} · "
+                         f"平均 {info.get('avg_ms','—')} ms · 最大 {info.get('max_ms','—')} ms")
     if data.get("error"):
         lines.append(data["error"])
     if data.get("code"):

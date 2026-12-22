@@ -29,6 +29,9 @@ def command(args, *, timeout=6, data=None, optional=False):
                           capture_output=True, text=True, errors="replace", env=env)
     if proc.returncode and not optional:
         raise ValueError(f"{Path(args[0]).name} 执行失败，退出码 {proc.returncode}")
+    if args[0] == "ping" and proc.returncode == 1:
+        # A completed probe with zero replies carries usable packet counts.
+        return proc.stdout
     return proc.stdout if not proc.returncode else ""
 
 

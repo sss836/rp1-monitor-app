@@ -33,12 +33,13 @@ from PySide6.QtWidgets import (
 )
 
 from . import calibration_mapping
+from .calibration_check import DEPLOY_RESET_DURATION_S
 from .desktop_angle_check import AngleObservations, EncoderAngleCheck, ZeroPoseScan
 from .desktop_motor_control import MotorControlDialog, MotorControlWorker, _binding
 from .desktop_urdf_guide import UrdfJointGuide
 from .logging_setup import new_incident, scrub
 from .manual_calibration_check import MAX_ENCODER_FRAME_GAP_S, validate_report
-from .software_zero import HOLD_S, RAMP_S, SPEED_DEG_S, TOLERANCE_DEG, reset_duration, zero_limit_issue
+from .software_zero import ELBOW_DAMP_S, ELBOW_FF_MAX_NM, ELBOW_UNLOAD_S, zero_limit_issue
 
 _LABELS = {'hip': '髋', 'knee': '膝', 'ankle': '踝', 'waist': '腰',
            'shoulder': '肩', 'elbow': '肘', 'wrist': '腕'}
@@ -144,6 +145,7 @@ class ManualCalibrationDialog(QDialog):
         self._configuration_digest = None
         self._zero_feedback = None
         self._zero_pending = False
+        self._zero_phase = None
         self._zero_at = 0.0
         self.run_id = self.report = self.last_event = self.last_saved_path = None
         self._save_at = 0.0
@@ -161,6 +163,7 @@ class ManualCalibrationDialog(QDialog):
             QPushButton:disabled {color:#79869b;background:#e3e9f2;}
             QPushButton:focus,QLineEdit:focus,QComboBox:focus,QDoubleSpinBox:focus {border:2px solid #4165a0;}
             QPushButton#manualStop {background:#a2363b;color:white;font-weight:700;}
+            QPushButton#finishZero:enabled {background:#315bef;color:white;font-weight:700;}
             QHeaderView::section {background:#e6edf8;color:#263451;padding:7px;}
         ''')
         area = self.screen().availableGeometry()
@@ -199,7 +202,7 @@ class ManualCalibrationDialog(QDialog):
         self.setup_toggle.toggled.connect(self.setup_panel.setVisible)
         setup_layout.addWidget(_label(
             '先固定机器人并退出其他运控和标零工具。连接后逐轴只读预检，不会自动使能。'
-            '在保持期间目视核对所有关节刻线。确认失能后返回 SYS-006 选择通过或不通过。' if zero_only else
+            '保持时目视核对刻线，完成后点击“核对完成，双肘缓降并失能”。现场确认失能后返回 SYS-006 选择通过或不通过。' if zero_only else
             '先支撑固定机器人并退出其他运控或标零工具。连接成功后可逐项检查角度。需要电机辅助时，请先核对映射并确认现场条件。'))
         bar = QHBoxLayout()
         self.dof = QComboBox()
@@ -243,7 +246,7 @@ class ManualCalibrationDialog(QDialog):
             form.addRow('稳定窗口最大位置跨度', self.position_span)
         params.addLayout(form)
         params.addWidget(_label(
-            f'本次从 Deploy 读取复位配置，全部关节同步回到软件 0°。保持 {HOLD_S:g} 秒后请求失能。不会写入硬件零位。'
+            f'按 Deploy 配置用 {DEPLOY_RESET_DURATION_S:g} 秒移至软件 0° 目标，完整 Kp 保持，双肘逐步补偿下垂。请目视核对，不写硬件零位。'
             if zero_only else '人工摆动时 Kp=0、前馈=0。一键零位单独确认后使用位置控制。\n改变Kd需先失能后明确重新使能。\n腰部和髋 pitch 零位±2°、5秒；其他关节固定容差±3°。'), 1)
         setup_layout.addLayout(params)
         self.site_ready = QCheckBox('现场已支撑固定、急停可用、其他运控已退出；已核对关节映射与表中参考')
@@ -259,7 +262,7 @@ class ManualCalibrationDialog(QDialog):
             actions.addWidget(self.scan_button)
             self.zero_button.setText('回到软件 0°')
         self.zero_button.setAccessibleName(self.zero_button.text())
-        self.zero_button.setToolTip('全身逻辑关节低速回到软件 0°，便于目视刻线。不会写入硬件零位。')
+        self.zero_button.setToolTip('所有逻辑关节目标同步回到软件 0°，持续保持至手动失能。不会写入硬件零位。')
         self.start_button = QPushButton('开始人工逐关节检查')
         self.pause_button = QPushButton('暂停检查')
         self.retest_button = QPushButton('重测选中关节（保留历史）')
@@ -288,8 +291,8 @@ class ManualCalibrationDialog(QDialog):
             self.scan_table.setMinimumHeight(235)
             self.scan_table.hide()
             layout.addWidget(self.scan_table)
-        self.zero_table = QTableWidget(0, 4)
-        self.zero_table.setHorizontalHeaderLabels(['逻辑关节', '软件目标 / °', '实时角度 / °', '绝对偏差 / °'])
+        self.zero_table = QTableWidget(0, 5)
+        self.zero_table.setHorizontalHeaderLabels(['逻辑关节', '跟踪目标 / °', '实时角度 / °', '跟踪偏差 / °', '距零位 / °'])
         self.zero_table.setAccessibleName('一键零位全身实测反馈')
         self.zero_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.zero_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
@@ -392,9 +395,16 @@ class ManualCalibrationDialog(QDialog):
         self.status = _label('尚未连接；未发送电机指令。')
         outer.addWidget(self.status)
         if zero_only:
+            finish_actions = QHBoxLayout()
+            self.finish_zero_button = QPushButton('核对完成，双肘缓降并失能')
+            self.finish_zero_button.setObjectName('finishZero')
+            self.finish_zero_button.setAutoDefault(False)
+            self.finish_zero_button.clicked.connect(lambda: self.disable_motors(disconnect=True))
+            finish_actions.addWidget(self.finish_zero_button)
             self.return_zero = QPushButton('返回 SYS-006 人工核对')
             self.return_zero.clicked.connect(self.reject)
-            outer.addWidget(self.return_zero)
+            finish_actions.addWidget(self.return_zero)
+            outer.addLayout(finish_actions)
         self.stop_button = QPushButton('停止并失能')
         self.stop_button.setObjectName('manualStop')
         self.stop_button.setMinimumHeight(44)
@@ -853,7 +863,10 @@ class ManualCalibrationDialog(QDialog):
             self.stop_and_disable()
             self.status.setText('一键零位确认取消或反馈中断，已请求停止并失能，请现场核对。')
             return
-        self.disable_button.setEnabled(enabled or (zeroing and active and self.state != 'stopping'))
+        holding = self.state == 'zeroing' and self._zero_phase == 'hold'
+        lowering = self.state == 'zeroing' and (self._zero_phase == 'lowering' or holding and self._pending)
+        self.disable_button.setText('双肘缓降并失能（保留连接）' if holding or lowering else '失能（保留连接）')
+        self.disable_button.setEnabled(enabled or (zeroing and active and self.state != 'stopping' and not lowering))
         reset_ready = bool(metadata.get('reset_sha256') and metadata.get('reset_path'))
         scan_hint = ''
         if self.zero_only:
@@ -885,11 +898,13 @@ class ManualCalibrationDialog(QDialog):
             and (not manual_active or self.report.get('phase') == 'complete') and not self._awaiting_manual))
         if self.zero_only:
             self.start_button.setEnabled(False)
+            self.finish_zero_button.setEnabled(active and holding and not lowering)
+            self.finish_zero_button.setText('双肘缓降中，仍使能' if lowering else '核对完成，双肘缓降并失能')
             self.return_zero.setEnabled(not active or self.state in ('ready', 'disabled') and not self._pending)
         next_step = ''
         if not self._failure_reason and not self._completed:
             if zeroing:
-                next_step = '目视刻线期间保持工装固定。可随时点击下方“停止并失能”。'
+                next_step = '工装保持固定，前臂下落路径须畅通。出现异常时点红色“立即停止并失能”，跳过缓降。'
             elif connection_error:
                 next_step = connection_error
             elif not active:
@@ -966,7 +981,8 @@ class ManualCalibrationDialog(QDialog):
         self.continue_failed_button.setEnabled(angle_ready and auto_failed)
         self.pause_button.setText('继续人工检查' if paused else '暂停检查')
         self.stop_button.setEnabled(active)
-        self.stop_button.setText('结束检查并断开' if self.angle_view else '停止并失能')
+        self.stop_button.setText('结束检查并断开' if self.angle_view else
+                                 '立即停止并失能（跳过缓降）' if zeroing else '停止并失能')
         self.export_button.setText('导出角度记录…' if self.angle_view else '另存本轮 JSON')
         automatic = self.auto_check if self.angle_view else None
         self.save_to_results_button.setVisible(automatic is not None)
@@ -1186,9 +1202,11 @@ class ManualCalibrationDialog(QDialog):
             f'Deploy · {self.metadata["reset_path"]} · SHA256 {reset_hash[:12]}\n'
             f'{turn_note}'
             f'当前偏差最大为 {joint_title(binding["joint_names"][joint])}，{math.degrees(actual[joint]):+.2f}°。\n'
-            f'按复位增益 Kp/2.5、Kd 原值，渐增 {RAMP_S:g} 秒后全身同步缓动约 {reset_duration(actual):.1f} 秒。\n'
-            f'目标速度上限 {SPEED_DEG_S:g}°/s。全身进入 ±{TOLERANCE_DEG:g}° 并稳定后保持 {HOLD_S:g} 秒，随后请求失能。\n'
-            '请确认关节映射正确、整机工装固定、定位销已移除、全程无干涉、人员远离且急停可用。\n'
+            f'从实测姿态开始，使用 Deploy 的 Kp/2.5、Kd 原值，全身目标在 {DEPLOY_RESET_DURATION_S:g} 秒内同步移至软件 0°。\n'
+            '轨迹结束立即恢复完整 Kp，即使实测角仍有偏差也会保持目标。偏差仅记录，不自动判定到位。\n'
+            f'保持时根据双肘实测下垂逐步增加补偿，每侧上限 {ELBOW_FF_MAX_NM:g} N·m。请目视核对刻线。\n'
+            f'正常结束时双肘用 {ELBOW_UNLOAD_S:g} 秒逐渐卸力，再保留 {ELBOW_DAMP_S:g} 秒阻尼后请求失能。红色停止跳过缓降。\n'
+            '请确认关节映射正确、整机直立固定、定位销已移除、双手空载、前臂下落无干涉、人员远离且急停可用。\n'
             '可随时停止并失能。不写硬件零位，不自动判定刻线对齐。确认开始？',
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
         self.refresh()
@@ -1215,27 +1233,54 @@ class ManualCalibrationDialog(QDialog):
         attempt, self._zero_attempt = self._zero_attempt, None
         if not attempt:
             return
-        reason = self._failure_reason or self._terminal_reason or '未取得完整归零、保持及失能发送回执'
+        reason = self._failure_reason or self._terminal_reason or '未取得完整归零、保持、双肘缓降及失能发送回执'
         if angles is None:
             self._zero_outcome = '软件归零中断，请现场核对失能状态。本轮不能判通过。'
         else:
-            self._zero_outcome = '归零保持结束。请现场确认电机已失能，返回 SYS-006 按刻线核对结果选择通过或不通过。'
+            self._zero_outcome = '缓降指令执行完毕，已提交失能指令。请现场确认电机已失能，返回 SYS-006 按刻线核对结果选择通过或不通过。'
         self.zero_finished.emit(dict(attempt, angles_deg=angles, reason=reason if angles is None else ''))
 
     def show_zero_feedback(self, event):
-        if self._zero_attempt and event['phase'] == 'hold':
-            self._zero_attempt['hold_seen'] = True
+        self._zero_phase = event['phase']
+        if self._zero_attempt:
+            self._zero_attempt['tracking_peak'] = event['tracking_peak']
+            if self._zero_phase == 'hold':
+                self._zero_attempt['hold_seen'] = True
+            elif self._zero_phase == 'lowering' and self._zero_attempt.get('manual_disable_requested'):
+                self._zero_attempt['release_seen'] = True
         self._zero_at = event.get('_host_received_at', time.monotonic())
         angles = event['angles_deg']
         self.zero_table.setRowCount(len(angles))
-        for row, (name, angle) in enumerate(zip(self.plan['joint_names'], angles)):
-            for column, value in enumerate((name, '0.00', f'{angle:+.2f}', f'{abs(angle):.2f}')):
-                self.zero_table.setItem(row, column, QTableWidgetItem(value))
+        targets = event['targets_deg']
+        errors = [abs(t - a) for t, a in zip(targets, angles, strict=True)]
+        elbows = ('left_elbow_joint', 'right_elbow_joint')
+        for row, name in enumerate(self.plan['joint_names']):
+            releasing = self._zero_phase == 'lowering' and name in elbows
+            values = (joint_title(name), '卸力中' if releasing else f'{targets[row]:+.2f}', f'{angles[row]:+.2f}',
+                      '—' if releasing else f'{errors[row]:.2f}', f'{abs(angles[row]):.2f}')
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setToolTip(name + '\n' + value)
+                self.zero_table.setItem(row, column, item)
         self.zero_table.show()
-        phase = {'approach': (f"全身同步归零 {event['progress']:.0%}" if event['progress'] else "正在渐增复位增益"),
-                 'settle': '等待全部关节稳定',
-                 'hold': f"请目视刻线，约 {math.ceil(event['remaining_s'])} 秒后请求失能"}[event['phase']]
-        self.status.setText(f'一键零位 · {phase} · 最大偏差 {max(map(abs, angles)):.2f}°')
+        left, right = (angles[self.plan['joint_names'].index(name)] for name in elbows)
+        left_ff, right_ff = event['elbow_ff_nm']
+        detail = (f'左肘 {left:+.2f}° · 右肘 {right:+.2f}° · 补偿指令（左 / 右）'
+                  f'{left_ff:+.2f} / {right_ff:+.2f} N·m')
+        if self._zero_phase == 'lowering':
+            self.status.setText(f"双肘缓降 {event['progress']:.0%} · 仍使能，请保持距离 · {detail}")
+            return
+        phase = {'approach': f"复位轨迹 {event['progress']:.0%}",
+                 'hold': '完整 Kp 持续保持软件 0° 目标，请目视核对刻线'}[event['phase']]
+        if self._pending:
+            phase = '已请求双肘缓降，仍使能'
+        peak = event['tracking_peak']
+        joint = joint_title(self.plan['joint_names'][peak['joint_index']])
+        delta = abs(peak['target_deg'] - peak['actual_deg'])
+        farthest = max(range(len(angles)), key=lambda i: abs(angles[i]))
+        name = joint_title(self.plan['joint_names'][farthest])
+        self.status.setText(f'软件归零 · {phase} · {detail}\n距零位最远 {name} 实测 {angles[farthest]:+.2f}°'
+                            f' · 当前最大跟踪偏差 {max(errors):.2f}° · 本次峰值 {delta:.2f}°（{joint}）')
 
     def start_check(self):
         self.refresh()
@@ -1368,13 +1413,25 @@ class ManualCalibrationDialog(QDialog):
             self.status.setText('已确认销钉，等待确认后的新角度反馈。')
             self.refresh()
 
-    def disable_motors(self):
-        if self.disable_button.isEnabled() and self.send({'command': 'disable'}):
-            if self._zero_attempt:
-                self._zero_attempt['cancelled'] = True
-            self._pending = True
-            self.status.setText('已请求失能，等待回执；请现场确认。')
-            self.refresh()
+    def disable_motors(self, *, disconnect=False):
+        attempt = self._zero_attempt
+        finish = bool(self._zero_phase == 'hold' and self.state == 'zeroing'
+                      and not self._pending and self.site_ready.isChecked()
+                      and 0 <= time.monotonic() - self._zero_at <= 2.0)
+        command = {'command': 'lower_elbows' if finish else 'disable'}
+        try:
+            sent = self.send(command)
+        except ValueError:
+            sent = False
+        if not sent:
+            self.stop_and_disable()
+            return
+        if attempt:
+            attempt.update(manual_disable_requested=finish, cancelled=not finish,
+                           disconnect_after_disable=disconnect)
+        self._pending = True
+        self.status.setText('已请求双肘缓降，仍使能，请保持距离。' if finish else '已请求失能，等待回执。请现场确认。')
+        self.refresh()
 
     def stop_and_disable(self):
         if self.active():
@@ -1441,15 +1498,21 @@ class ManualCalibrationDialog(QDialog):
             if self.state == 'disabled':
                 attempt = self._zero_attempt or {}
                 finished = (previous == 'stopping' and not self._failure_reason and not self._invalidated
-                            and attempt.get('hold_seen') and not attempt.get('cancelled') and not self._terminal_reason
+                            and attempt.get('hold_seen') and attempt.get('manual_disable_requested')
+                            and attempt.get('release_seen') and event.get('elbow_release_complete') is True
+                            and not attempt.get('cancelled') and not self._terminal_reason
                             and self.site_ready.isChecked()
                             and event.get('disable_sent') is True and event.get('hardware_stop_verified') is False)
+                if attempt.pop('disconnect_after_disable', False) and self.active():
+                    self.worker.stop()
+                attempt['elbow_release_complete'] = bool(finished)
                 self._finish_zero(event.get('zero_angles_deg') if finished else None)
             self._zero_feedback = None
             self._zero_pending = False
+            self._zero_phase = None
             if self.state == 'zeroing':
                 self._zero_at = time.monotonic()
-                self.status.setText('一键零位 · 正在低速回位')
+                self.status.setText('软件归零 · 正在执行 Deploy 复位轨迹')
             else:
                 self.zero_table.hide()
             self._pending = self.state == 'stopping'
@@ -1532,7 +1595,7 @@ class ManualCalibrationDialog(QDialog):
         elif kind == 'error':
             incident = new_incident()
             message = scrub(event.get('message') or '控制端报告异常')
-            if self.plan and ('模型范围' in message or '超出 Deploy 范围' in message):
+            if self.plan and any(s in message for s in ('模型范围', '超出 Deploy 范围', '软件目标 0°')):
                 for name in self.plan['joint_names']:
                     if name in message:
                         message = message.replace(name, f'{joint_title(name)}（{name}）')
@@ -1547,6 +1610,8 @@ class ManualCalibrationDialog(QDialog):
                 self.status.setText('连接核验结束，本次未进入电机控制，未发送使能指令。')
             elif self.angle_view:
                 self.status.setText('角度检查连接已结束。')
+            elif self.zero_only and self._zero_outcome and event.get('disable_sent'):
+                self.status.setText(self._zero_outcome)
             else:
                 self._terminal_reason = event.get('reason') or '控制会话结束'
                 self.persist(force=True)
@@ -1690,6 +1755,7 @@ class ManualCalibrationDialog(QDialog):
         self.end_zero_scan()
         self._finish_zero()
         self._zero_pending = False
+        self._zero_phase = None
         self._zero_feedback = None
         self.zero_table.hide()
         self.encoder_query = None

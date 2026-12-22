@@ -73,6 +73,23 @@ class RobotResultsPanel(QWidget):
             self.table.selectRow(0)
         self._show_detail(self.table.currentRow())
 
+    def _wireless_entries(self, sn, robot):
+        from .factory_test_catalog import WIFI_CASES
+        from .wifi_results import outcome, summary
+
+        entries = {}
+        for record in self.host.store.wifi_history(sn):
+            code = record["code"]
+            if (code in entries or record["robot_id"] != robot
+                    or not (record.get("on_robot") or record.get("robot_summary"))):
+                continue
+            image = record["image"]
+            row = dict(case_code=code, test_name=WIFI_CASES[code], level="专项", source_kind="ros2",
+                       verdict=outcome(record) + "（历史）", actual_result=summary(record),
+                       notes=f"测量镜像 {image['version']} · {image['uuid']}。当前镜像请在整机清单中核验。")
+            entries[code] = dict(row_key=code, observed_at=record["saved"], record_id=record["measurement_id"], row=row)
+        return entries
+
     def _connection(self):
         host = self.host
         frame = host.live_frame
@@ -156,6 +173,9 @@ class RobotResultsPanel(QWidget):
                 self.status.setText(f"{key[0]} · 机器人尚未登记样品 SN。可在采集端管理中登记，当前结果保存在本机。")
                 return
             entries = {entry["row_key"]: entry for entry in result["entries"]}
+            ledger = result.get("ledger") or {}
+            if ledger.get("wireless_count"):
+                entries.update(self._wireless_entries(sn, key[0]))
             if not host.busy and not host.result_summary.busy:
                 if host.sn != sn:
                     host.activate_sn(sn)
@@ -164,7 +184,14 @@ class RobotResultsPanel(QWidget):
             else:
                 self.next_read = 0
             self._render(entries)
-            self.status.setText(f"已读取机器人 {key[0]} · 样品 SN {sn} · {len(self.entries)} 条最新项目及子项结果")
+            info = f"已读取机器人 {key[0]} · 样品 SN {sn} · {len(self.entries)} 条最新项目及子项结果"
+            if ledger.get("wireless_issue"):
+                info += " · " + ledger["wireless_issue"]
+            elif ledger.get("wireless_count"):
+                info += f" · 无线历史 {ledger['wireless_count']} 条"
+            elif ledger and "wireless_count" not in ledger:
+                info += " · 无线档案待同步"
+            self.status.setText(info)
             host.refresh_case_status()
 
         def failed(exc):

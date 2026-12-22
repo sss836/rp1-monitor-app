@@ -611,6 +611,9 @@ class FactoryStore:
             CREATE TABLE IF NOT EXISTS wifi_tests (
                 seq INTEGER PRIMARY KEY, sn TEXT NOT NULL, payload TEXT NOT NULL, sha256 TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS wifi_by_sn ON wifi_tests(sn);
+            CREATE TABLE IF NOT EXISTS robot_wifi_cache (
+                sample TEXT NOT NULL, robot_id TEXT NOT NULL, measurement_id TEXT NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(sample,robot_id,measurement_id));
             CREATE TABLE IF NOT EXISTS manual_sample_origin (
                 sn TEXT PRIMARY KEY, robot_id TEXT NOT NULL, source_kind TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS robot_result_cache (
@@ -887,13 +890,14 @@ class FactoryStore:
 
     def save_wifi(self, data):
         from .factory_test_catalog import WIFI_CASES
+        from .wifi_archive import verdict
         from .wifi_device import image_key
 
         sn, robot = _sn(data["sn"]), data["robot_id"]
         if (self.free_test or not robot or data.get("source_kind") != "ros2" or data["code"] not in WIFI_CASES
                 or image_key(data["environment"]) != data["image"]):
             raise ValueError("无线记录仅适用于已核对的 2.0.5 实机")
-        payload = _json({**data, "saved": _now()})
+        payload = _json({**data, "saved": _now(), "verdict": verdict(data)})
         if any(f'"{key}"' in payload.lower() for key in ("password", "secret", "psk", "sudo")):
             raise ValueError("无线测试禁止保存凭据")
         with self.lock, self.db:
@@ -902,13 +906,31 @@ class FactoryStore:
             self.db.execute("INSERT INTO wifi_tests(sn,payload,sha256) VALUES(?,?,?)",
                             (sn, payload, hashlib.sha256(payload.encode()).hexdigest()))
 
-    def wifi_history(self, sn):
+    def wifi_history(self, sn, *, local_only=False):
+        from .wifi_archive import validate, verdict
+
+        sn = _sn(sn)
         with self.lock:
             rows = self.db.execute("SELECT payload,sha256 FROM wifi_tests WHERE sn=? ORDER BY seq DESC",
-                                   (_sn(sn),)).fetchall()
+                                   (sn,)).fetchall()
+            cached = [] if local_only else self.db.execute(
+                "SELECT robot_id,measurement_id,payload FROM robot_wifi_cache WHERE sample=?", (sn,)).fetchall()
         if any(hashlib.sha256(payload.encode()).hexdigest() != digest for payload, digest in rows):
             raise ValueError("无线记录校验异常，请核对原始数据")
-        return [json.loads(row[0]) for row in rows]
+        history = {}
+        for payload, digest in rows:
+            record = json.loads(payload)
+            history[digest] = dict(record, measurement_id=digest, verdict=verdict(record))
+        for robot, key, payload in cached:
+            row = json.loads(payload)
+            if validate(row, sn, robot) != key:
+                raise ValueError("机器人无线档案编号校验异常")
+            if key in history:
+                history[key]["on_robot"] = True
+            else:
+                history[key] = dict(row, robot_summary=True)
+        return sorted(history.values(), key=lambda r: datetime.fromisoformat(r["saved"].replace("Z", "+00:00")),
+                      reverse=True)
 
     def _check_identity(self, sn, robot_id, source_kind):
         origin = self.db.execute("SELECT robot_id,source_kind FROM manual_sample_origin WHERE sn=?", (sn,)).fetchone()
@@ -1326,7 +1348,7 @@ class FactoryStore:
     def save_software_zero(self, attempt):
         """Store the native receipt for review, never infer the operator's verdict."""
         from .postzero_reader import supported_observation
-        from .software_zero import TOLERANCE_DEG
+        from .software_zero import valid_tracking_peak, valid_zero_angles
 
         sn = _sn(attempt["sn"])
         robot = _robot_id.validate_python(attempt["robot_id"])
@@ -1336,14 +1358,21 @@ class FactoryStore:
                 or len(attempt["reset_sha256"]) != 64
                 or any(c not in "0123456789abcdef" for c in attempt["reset_sha256"])):
             raise ValueError("SYS-006 归零记录的来源或配置无效")
-        if angles is not None and (not isinstance(angles, list) or len(angles) != dof
-                or attempt.get("hold_seen") is not True or attempt.get("cancelled") or attempt["reason"]
-                or any(type(v) not in (int, float) or not abs(v) <= TOLERANCE_DEG for v in angles)):
+        if angles is not None and (not valid_zero_angles(angles, dof)
+                or attempt.get("hold_seen") is not True or attempt.get("manual_disable_requested") is not True
+                or attempt.get("release_seen") is not True or attempt.get("elbow_release_complete") is not True
+                or attempt.get("cancelled") or attempt["reason"]):
             raise ValueError("归零结束反馈无效，请复核实际记录")
         receipt = {k: str(UUID(str(attempt[k]))) for k in ("session_id", "stream_id", "run_id")}
         receipt.update(robot_id=robot, dof=dof, observed_at=_now(), angles_deg=angles,
+                       manual_disable_requested=attempt.get("manual_disable_requested") is True,
+                       elbow_release_complete=angles is not None,
                        configuration_sha256=attempt["configuration_sha256"], reset_sha256=attempt["reset_sha256"],
                        reason=attempt["reason"][:500] if angles is None else "")
+        if "tracking_peak" in attempt:
+            if not valid_tracking_peak(attempt["tracking_peak"], dof):
+                raise ValueError("软件归零跟踪峰值记录无效")
+            receipt["tracking_peak"] = dict(attempt["tracking_peak"])
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if self.model_dof(sn) != dof:

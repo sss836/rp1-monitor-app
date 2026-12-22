@@ -110,7 +110,7 @@ class FactoryLatestRequest(NativeRobotRequest):
 
 
 class FactoryLedgerRequest(NativeRobotRequest):
-    op: Literal["read", "bind", "append", "note_submission"] = "read"
+    op: Literal["read", "bind", "append", "note_submission", "wireless"] = "read"
     sn: str | None = Field(default=None, min_length=1, max_length=96)
     cycle_id: str | None = Field(default=None, min_length=3, max_length=110)
     expected_archive_id: str | None = Field(default=None, max_length=64)
@@ -533,7 +533,7 @@ class StationManager:
                 request[key] = getattr(query, key)
         if query.op != "read":
             request["expected_archive_id"] = query.expected_archive_id
-        if query.op == "append":
+        if query.op in ("append", "wireless"):
             request["events"] = query.events
         if query.reset:
             request["reset"] = True

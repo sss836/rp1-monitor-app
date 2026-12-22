@@ -23,8 +23,13 @@ from uuid import UUID
 from .manual_calibration_check import validate_report as validate_manual_report
 from .postzero_reader import CONFIGURATIONS as CONFIGURATIONS
 from .postzero_reader import QUERY_TIMEOUT_NS, supported_observation
+from .software_zero import (
+    ELBOW_FF_MAX_NM,
+    valid_reset_limits,
+    valid_tracking_peak,
+    valid_zero_angles,
+)
 from .ssh_transport import parse_ssh_target
-from .software_zero import TOLERANCE_DEG, valid_reset_limits
 
 PASSWORD_PROMPT = b"RP1_MOTOR_CONTROL_SUDO_PASSWORD:"
 # Reports retain attempt history (engine bound 8MiB) plus receive evidence.
@@ -244,10 +249,17 @@ def validate_event(raw, session_id, dof):
                 or not math.isfinite(event["progress"]) or not 0 <= event["progress"] <= 1):
             raise MotorControlError("实时电机反馈缺失或数值无效")
     elif kind == "software_zero":
-        if (event.get("phase") not in ("approach", "settle", "hold")
-                or not _numbers(event.get("angles_deg"), dof)
-                or not _numbers([event.get("progress"), event.get("remaining_s")], 2)
-                or not 0 <= event["progress"] <= 1 or not 0 <= event["remaining_s"] <= 30):
+        if (event.get("phase") not in ("approach", "hold", "lowering")
+                or not valid_zero_angles(event.get("angles_deg"), dof)
+                or not _numbers(event.get("targets_deg"), dof)
+                or not _numbers(event.get("elbow_ff_nm"), 2)
+                or not 0 <= event["elbow_ff_nm"][0] <= ELBOW_FF_MAX_NM
+                or not -ELBOW_FF_MAX_NM <= event["elbow_ff_nm"][1] <= 0
+                or not valid_tracking_peak(event.get("tracking_peak"), dof)
+                or not _numbers([event.get("progress")], 1) or not 0 <= event["progress"] <= 1
+                or event["phase"] == "approach" and any(event["elbow_ff_nm"])
+                or event["phase"] == "hold" and event["progress"] != 1
+                or event["phase"] != "approach" and any(event["targets_deg"])):
             raise MotorControlError("一键零位回执无效")
     elif kind == "encoder_position":
         _validate_encoder_position(event, dof)
@@ -256,10 +268,10 @@ def validate_event(raw, session_id, dof):
     elif kind == "state":
         if "zero_angles_deg" in event and (
                 event.get("state") != "disabled" or event.get("disable_sent") is not True
+                or event.get("elbow_release_complete") is not True
                 or event.get("hardware_stop_verified") is not False
-                or not _numbers(event["zero_angles_deg"], dof)
-                or max(map(abs, event["zero_angles_deg"])) > TOLERANCE_DEG):
-            raise MotorControlError("软件归零结束回执不完整或偏差超限，不能确认到位")
+                or not valid_zero_angles(event["zero_angles_deg"], dof)):
+            raise MotorControlError("软件归零结束回执或关节反馈无效")
         if event.get("state") not in {"ready", "enabled", "preparing", "prepared", "running", "disabled", "stopping", "fault", "zeroing"}:
             raise MotorControlError("未知电机控制状态")
     elif kind == "manual_state":
@@ -466,6 +478,7 @@ def run_motor_session(connection, password, dof, session_id, on_event, commands,
         encoder_observation_ready = False
         heartbeat_at, stopped_at = 0.0, None
         started = time.monotonic()
+        deadline = started + 3610
         stderr_size = 0
 
         def send(value):
@@ -488,7 +501,7 @@ def run_motor_session(connection, password, dof, session_id, on_event, commands,
                 raise MotorControlError("停止等待超过8秒，未收到完整失能发送记录；请现场核对")
             if not metadata and now - started > 60:
                 raise MotorControlError("控制配置预检超过60秒，已结束连接")
-            if now - started > 3610:
+            if now > deadline:
                 raise MotorControlError("电机控制会话超过1小时")
             if channel.recv_stderr_ready():
                 data = channel.recv_stderr(8192)
@@ -534,6 +547,9 @@ def run_motor_session(connection, password, dof, session_id, on_event, commands,
                                        for sample in event["samples"] for key in ("interface", "motor_id"))):
                             raise MotorControlError("关节位置反馈与查询或已核对的电机地址不匹配")
                         pending_encoder = None
+                    if event["type"] == "software_zero" and event["phase"] in ("hold", "lowering"):
+                        # Extend only on verified hold frames, allowing time for the disable receipt.
+                        deadline = max(deadline, now + STOP_TIMEOUT_S)
                     on_event(event)
                     if event["type"] == "complete":
                         result = event
@@ -550,6 +566,7 @@ def run_motor_session(connection, password, dof, session_id, on_event, commands,
                 if value:
                     if value.get("command") not in {"enable", "disable", "run", "stop",
                                                      "prepare_check", "check", "continue_check", "manual_check", "software_zero",
+                                                     "lower_elbows",
                                                      "manual_pause", "manual_retest", "manual_skip", "manual_confirm_pin",
                                                      "read_encoder", "read_joint_encoders"}:
                         raise MotorControlError("桌面控制命令无效")

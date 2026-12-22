@@ -456,6 +456,7 @@ class LedgerPanel(QWidget):
         if not ledger:
             return
         from .inspection import describe
+        from .wifi_results import outcome
         self.ledger = ledger
         self.history_report = ledger.get("history_report")
         self.view_history.setVisible(bool(self.history_report))
@@ -470,7 +471,7 @@ class LedgerPanel(QWidget):
                 if record["measurement_id"] in seen:
                     continue
                 seen.add(record["measurement_id"])
-                lines.append(f"{record['code']} · {record['saved']} · {record['status']} · {describe(record)}")
+                lines.append(f"{record['code']} · {record['saved']} · {outcome(record)} · {describe(record)}")
         self.inspection.setPlainText("平台归档历史（只读，未导入本机本轮实测）\n" + "\n".join(lines))
         self.inspection.setVisible(bool(lines))
         robot = (ledger.get("last_sync") or {}).get("robot") or {}

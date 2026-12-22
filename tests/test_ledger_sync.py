@@ -415,3 +415,197 @@ def test_malformed_inventory_never_marks_local_events_as_sent(desks, monkeypatch
         ledger_sync.sync_backend(a, platform, SN)
     assert ledger_sync.status(a, SN)["unsent"] == 1
     assert len(platform.events) == 1
+
+
+def wireless(code="SYS-014", status="已测量"):
+    from rp1_monitor.wifi_device import image_key
+
+    release = dict(BOARD="robopi2", VERSION="2.0.5", REVISION="2.0.5", BUILD_REPOSITORY_COMMIT="synthetic")
+    env = dict(image=dict(release, IMAGE_UUID="a40af328-7978-4f20-8b50-9003cedbc123"), runtime=release)
+    return dict(code=code, status=status, sn=SN, robot_id="RP-1", source_kind="ros2", environment=env,
+                image=image_key(env), report_id=None, stream_id="synthetic", restored=True,
+                sta=dict(ssid="PRIVATE_SSID", ipv4="PRIVATE_ADDR", signal_pct=72), dhcp_ms=81.5,
+                gateway=dict(sent=5, received=4, avg_ms=2, max_ms=4),
+                error="PRIVATE_ERROR" if status == "未完成" else "")
+
+
+def sync_desk(store, robot, exchange=None):
+    def latest(context, **request):
+        return remote.main(dict(request, action="factory-latest", robot_id=context["robot_id"]), _home=robot.home)
+
+    return synchronize(store, CONTEXT, exchange=latest, ledger_exchange=exchange or robot.exchange)[0]
+
+
+def test_wireless_history_round_trip_and_reimage(tmp_path, monkeypatch, desks):
+    from rp1_monitor.robot_result_sync import is_pending
+
+    a, b = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    for code, status in (("SYS-014", "有丢包"), ("SYS-015", "已中断"), ("SYS-014", "已测量")):
+        a.save_wifi(wireless(code, status))
+    originals = a.wifi_history(SN)
+    assert is_pending(a, SN)
+    sync_desk(a, robot)
+    assert not is_pending(a, SN)
+    sync_desk(b, robot)
+    history = b.wifi_history(SN)
+    assert [(r["code"], r["saved"], r["status"]) for r in history] == [
+        (r["code"], r["saved"], r["status"]) for r in originals]
+    assert history[0]["gateway"]["received"] == 4 and history[0]["dhcp_ms"] == 81.5
+    assert all(r["robot_summary"] for r in history) and not b.wifi_history("OTHER")
+    assert not b.db.execute("SELECT 1 FROM wifi_tests").fetchone()
+    assert not ledger_sync.local_events(b, SN)
+    assert not any(r["case_code"] in ("SYS-014", "SYS-015") for r in b.report_rows(SN))
+    for path in (robot.home / remote._LATEST_DIRECTORY).glob("*.json"):
+        assert b"PRIVATE_" not in path.read_bytes()
+    b.save_wifi(wireless("SYS-015", "未完成"))
+    sync_desk(b, robot)
+    sync_desk(a, robot)
+    sync_desk(a, robot)
+    assert [r["status"] for r in a.wifi_history(SN)] == ["未完成", "已测量", "已中断", "有丢包"]
+    assert a.wifi_history(SN)[1]["sta"]["ssid"] == "PRIVATE_SSID"
+    robot.reimage(keep_collector=True)
+    sync_desk(b, robot)
+    with closing(FactoryStore(tmp_path / "c")) as c:
+        sync_desk(c, robot)
+        assert len(c.wifi_history(SN)) == 4
+
+
+@pytest.mark.parametrize("failure", ["old", "wrong_sn", "wrong_robot", "broken", "missing", "lost_receipt"])
+def test_wireless_retains_unconfirmed_rows_until_retry(tmp_path, monkeypatch, desks, failure):
+    from rp1_monitor.robot_result_sync import is_pending
+
+    a, b = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    a.save_wifi(wireless())
+    a.save_estop_pairing(SN, "pass")
+
+    def unreliable(context, body):
+        value = robot.exchange(context, body)
+        if failure == "old":
+            value.pop("has_wireless", None)
+        if body["op"] == "wireless":
+            if failure == "wrong_sn":
+                value["sn"] = "OTHER"
+            if failure == "wrong_robot":
+                value["robot_id"] = "OTHER"
+            if failure == "broken":
+                value["events"][0]["gateway"]["received"] = 0
+            if failure == "missing":
+                value["events"] = []
+            if failure == "lost_receipt":
+                raise TimeoutError
+        return value
+
+    result = sync_desk(a, robot, unreliable)
+    assert "诊断编号" in result["ledger"]["wireless_issue"]
+    assert is_pending(a, SN) and not a.wifi_history(SN)[0].get("on_robot")
+    assert "SYS-012" in {e["row_key"] for e in result["entries"]}
+    assert sync_desk(a, robot)["ledger"]["wireless_count"] == 1
+    assert not is_pending(a, SN)
+    sync_desk(b, robot)
+    assert len(b.wifi_history(SN)) == 1
+
+
+def test_wireless_archive_refuses_foreign_or_private_fields(tmp_path, monkeypatch, desks):
+    from rp1_monitor import wifi_archive
+
+    a, _ = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    a.save_wifi(wireless())
+    state = sync_desk(a, robot)["ledger"]
+    request = dict(op="wireless", sn=SN, expected_archive_id=state["archive_id"])
+    saved = robot.exchange(CONTEXT, request)["events"]
+    for invalid in (dict(source_kind="simulated"), dict(robot_id="other"), dict(sn="OTHER"),
+                    dict(code="SYS-001"), dict(ssid="secret"), dict(up=dict(secret=1)), dict(dhcp_ms=42)):
+        changed = dict(saved[0], **invalid)
+        changed["sha256"] = wifi_archive.digest(changed)
+        with pytest.raises(ValueError):
+            robot.exchange(CONTEXT, dict(request, events=[changed]))
+    assert robot.exchange(CONTEXT, request)["events"] == saved
+    with pytest.raises(ValueError):
+        robot.exchange(CONTEXT, dict(request, expected_archive_id="changed"))
+    install(robot.home, "OTHER")
+    with pytest.raises(ValueError):
+        robot.exchange(CONTEXT, request)
+
+
+def test_wireless_cross_station_through_packaged_helper_and_native_window(tmp_path, monkeypatch, desks):
+    import time
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+    from PySide6.QtWidgets import QApplication
+    from test_robot_factory_latest import RobotChannel
+
+    from rp1_monitor import desktop_robot_results
+    from rp1_monitor.deploy_policy import station_headers
+    from rp1_monitor.desktop_factory import FactoryPanel
+    from rp1_monitor.factory_client import FactoryClient
+    from rp1_monitor.station import StationConnection, create_station_app
+
+    a, _ = desks
+    home = tmp_path / "remote"
+    install(home)
+    identity = dict(robot_id="RP-1", source_kind="ros2")
+    monkeypatch.setattr(FactoryClient, "probe", lambda client: dict(identity))
+    relay = "http://127.0.0.1:12345"
+    env = wireless()["environment"]
+
+    def desktop(name):
+        directory = tmp_path / name
+        app = create_station_app(directory)
+        transport = SimpleNamespace(is_active=lambda: True, open_session=lambda timeout: RobotChannel(home))
+        tunnel = SimpleNamespace(url=relay, transport=transport)
+        app.state.station.connections["RP-1"] = StationConnection(
+            tunnel, dict(identity), "tech@mock-robot", ("mock-robot", 22, 8891), relay_url=relay)
+        context = dict(CONTEXT, relay_url=relay, station_url="http://127.0.0.1:18980",
+                       station_token_file=directory / "viewer-token.txt", connected=True)
+        client = TestClient(app, base_url=context["station_url"])
+        headers = station_headers(context)
+
+        def post(path, body):
+            response = client.post("/api/v1/station/" + path, headers=headers,
+                                   json=dict(body, robot_id="RP-1", relay_url=relay))
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        def sync(store, ctx):
+            return synchronize(store, ctx, exchange=lambda _, **data: post("factory-latest", data),
+                               ledger_exchange=lambda _, data: post("factory-ledger", data))
+
+        return context, sync
+
+    first, upload = desktop("station-1")
+    a.save_wifi(dict(wireless(), gateway=dict(sent=5, received=5)))
+    a.save_wifi(dict(wireless("SYS-015", "有丢包"), idle=dict(sent=100, received=95),
+                     up=dict(sent=25, received=24), down=dict(sent=25, received=24),
+                     recovery=dict(sent=100, received=100)))
+    result, _ = upload(a, first)
+    assert result["ledger"]["wireless_count"] == 2
+    second, download = desktop("station-2")
+    monkeypatch.setattr(desktop_robot_results, "synchronize", download)
+    app = QApplication.instance() or QApplication([])
+    panel = FactoryPanel(lambda: relay, tmp_path / "new-factory", lambda: second)
+    try:
+        panel.set_frame(dict(identity, stream_id="new-stream"))
+        panel.robot_results.poll()
+        deadline = time.monotonic() + 8
+        while panel.robot_results.worker and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(.01)
+        assert panel.sn == SN and panel.robot_results.worker is None
+        assert set(panel.robot_results.entries) == {"SYS-014", "SYS-015"}
+        assert panel.workbench.case_items["SYS-015"].text(1) == "有历史"
+        panel._wifi_timer.stop()
+        panel.bind_image(panel.image_session(), dict(identity, report_id="new-rp002", result="needs_review",
+                         details=dict(snapshot=env["image"]), factory_observations=dict(environment=env)))
+        for code in ("SYS-014", "SYS-015"):
+            assert panel.workbench.case_items[code].text(1) == "通过 · 机器人"
+            assert "机器人档案" in panel.workbench.evidence_labels[code].text()
+        assert "95.0%" in panel.workbench.evidence_labels["SYS-015"].text()
+        assert not panel.store.db.execute("SELECT 1 FROM board_evidence").fetchone()
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+        app.processEvents()

@@ -182,8 +182,12 @@ def adapter_status(ap):
 def ping_result(output, count):
     sent = re.search(r"(\d+) packets transmitted, (\d+) received", output)
     rtt = re.search(r"= ([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+) ms", output)
-    if not sent or int(sent[1]) != count or not 0 < int(sent[2]) <= count or not rtt:
-        raise ValueError("Ping 无应答或采样未完成")
+    if not sent or int(sent[1]) != count or int(sent[2]) > count:
+        raise ValueError("Ping 采样未完成")
+    if int(sent[2]) == 0:
+        return dict(sent=count, received=0)
+    if not rtt:
+        return dict(sent=count, received=int(sent[2]))
     return dict(sent=count, received=int(sent[2]), min_ms=float(rtt[1]), avg_ms=float(rtt[2]),
                 max_ms=float(rtt[3]), mdev_ms=float(rtt[4]))
 

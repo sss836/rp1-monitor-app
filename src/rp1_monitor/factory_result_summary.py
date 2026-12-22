@@ -842,14 +842,14 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 # The optional limit inspection retains its original evidence.
                 # It must not decide the new visual inspection on the operator's behalf.
                 angles = zero["angles_deg"]
-                measured = (f"软件归零保持结束，最大绝对偏差 {max(map(abs, angles)):.2f}°。"
+                measured = (f"软件 0° 目标保持结束，刻线核对时实测最大绝对偏差 {max(map(abs, angles)):.2f}°。"
                             if angles is not None else "软件归零中断。" + zero["reason"])
                 verdict = _STATUS[head["status"]]
                 review = ("待人工核对" if head["status"] == "incomplete" else
                           f"人工核对：{verdict}，记录时间 {head['created_at']}")
                 row.update(test_name="软件归零与刻线核对", verdict=verdict, zero_interrupted=angles is None,
                            actual_result=f"{review}。{measured}\n{zero['robot_id']} · {zero['dof']} 轴 · {zero['observed_at']}",
-                           criterion="全身软件归零并保持后，人员目视核对各关节刻线。由人员选择通过或不通过，归零中断不能判通过。",
+                           criterion="保持全身软件 0° 目标时目视核对刻线，失能后由人员选择通过或不通过。归零中断不能判通过。",
                            criterion_source="SYS-006 人工核对 · Deploy " + zero["reset_sha256"][:12],
                            notes="对侧行程和编码器复查单独保留。归零动作不会写入硬件零位。",
                            evidence=_reference(store, "results", head["result_id"]), _inputs=[head])

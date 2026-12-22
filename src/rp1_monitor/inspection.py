@@ -7,10 +7,8 @@ from uuid import UUID
 
 from .factory_board_profile import environment_of, matching_release, plugin_version
 from .image_compatibility import deploy_summary
+from .wifi_archive import LINKS, STATES, reply_percent
 from .wifi_device import image_key
-
-LINKS = {"gateway": "网关", "idle": "空载", "up": "上行", "down": "下行", "recovery": "停压后"}
-STATES = {"已中断", "未完成", "有丢包", "待复核", "已测量"}
 
 
 def _number(data, key):
@@ -27,6 +25,8 @@ def measurement(data, digest):
     result = dict(measurement_id=digest, code=data["code"], saved=data["saved"],
                   status=data["status"] if data.get("status") in STATES else "待复核",
                   restored=data.get("restored") is True)
+    if data.get("error") and result["status"] != "已中断":
+        result["status"] = "未完成"
     for key in ("dhcp_ms", "connect_ms", "start_ms"):
         if _number(data, key):
             result[key] = data[key]
@@ -112,7 +112,7 @@ def describe(r):
         v = r.get(k)
         if v:
             rate = f" {v['mbps']} Mbit/s" if "mbps" in v else ""
-            items.append(f"{name}{rate} · 回包 {v.get('received','—')}/{v.get('sent','—')} · "
+            items.append(f"{name}{rate} · 回包 {v.get('received','—')}/{v.get('sent','—')} · 回包率 {reply_percent(v)} · "
                          f"平均/最大 {v.get('avg_ms','—')}/{v.get('max_ms','—')} ms")
     items.append("网络已恢复" if r.get("restored") else "恢复未确认")
     return "\n".join(items)
