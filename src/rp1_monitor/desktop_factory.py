@@ -313,6 +313,7 @@ class FactoryPanel(QScrollArea):
         self.action_buttons = []
         self.selected_stage = 1
         self.board_queue = []
+        self.board_in_progress = lambda: False
         self.setWidgetResizable(True)
         self.setStyleSheet("""
             QPushButton#factorySecondaryAction { background:white; color:#45618b;
@@ -891,6 +892,53 @@ class FactoryPanel(QScrollArea):
     def has_running_record(self):
         return any(r["sn"] == self.sn and r["test_type"] == "running"
                    for r in (*self.local_rows, *self.remote_rows))
+
+    def review_full_board(self):
+        from .logging_setup import new_incident, scrub
+
+        sn = self.sn
+
+        def ready():
+            if (not sn or self.sn != sn or self.busy or self.closing or self.result_summary.busy
+                    or self.board_in_progress() or self.board_queue):
+                self.notice.setText("请等待自检和保存结束，核对当前 SN 后再选择整轮记录。")
+                return False
+            if any(k.split("/")[0] == "SYS-001" for k in self.result_summary._drafts.get(sn, {})):
+                self.notice.setText("SYS-001 有未保存的修改，请先在「结果与提交」处理草稿。")
+                return False
+            return True
+
+        def failed(exc):
+            import logging
+
+            incident = new_incident()
+            logging.getLogger(__name__).error("factory.board.review", exc_info=exc, extra={"incident": incident})
+            self.notice.setText(f"未切换批次。{scrub(str(exc))}（诊断编号 {incident}）")
+
+        def saved(snapshot):
+            self.refresh_local()
+            self.board_saved.emit(sn, snapshot)
+            self.notice.setText("已采用本机同一批次的 17 份原件。请点「复核 17 个子项」核对后再确认主项。")
+
+        if not ready():
+            return
+        try:
+            choice = self.store.review_full_board(sn)
+        except (ValueError, OSError, KeyError, TypeError, sqlite3.Error) as exc:
+            failed(exc)
+            return
+        stamp = datetime.fromisoformat(choice["original_time"]).astimezone()
+        kind = "模拟数据 · 非实机" if choice["source"] == "simulated" else "ROS 2"
+        answer = QMessageBox.question(
+            self, "核对本机完整批次",
+            f"{sn} · {choice['robot_id']} · {choice['model']} · {kind}\n"
+            f"当前记录仅含 {len(choice['received'])}/17 项。\n"
+            f"本机整轮判定时间 {stamp:%Y-%m-%d %H:%M:%S %z} · 批次 {choice['original'][:12]}\n"
+            "请核对是否为本次实测的完整批次。采用后保留原始时间和其他批次，主项仍需人工确认。\n"
+            "采用这 17 份同批原件进行复核？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Yes and ready():
+            self._job(lambda: self.store.review_full_board(sn, confirmed=choice), saved, failed)
 
     def confirm_case(self, key, verdict):
         """One explicit answer for the visible question. Never save other drafts."""

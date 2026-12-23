@@ -385,6 +385,7 @@ class AppMonitorWindow(MonitorWindow):
         board.native_context = lambda: {**self.calibration_connection(), "station_url": self.station_url,
                                         "station_token_file": self.station_token_file}
         if hasattr(self.factory_panel, "store"):
+            self.factory_panel.board_in_progress = lambda: board.batch_active or board.busy or bool(board._pending_run)
             board.set_board_profile(self.factory_panel.board_profile_values)
             board.profile_saver = self.factory_panel.save_board_profile
         board.factory_sync.clicked.connect(self.sync_existing_board_results)
@@ -977,7 +978,14 @@ class AppMonitorWindow(MonitorWindow):
             return
         if "RP002" in result["reports"] and target.get("image_epoch") == self.factory_panel._wifi_epoch:
             self.factory_panel.bind_image(target.get("image_session"), result["reports"]["RP002"])
-        self.factory_panel.sync_board_snapshot(target["sn"], result["robot_id"], result["source_kind"], result["reports"], target["profile"], batch_id=target["batch_id"])
+        reports = result["reports"]
+        # Each autosave carries the verified prefix of this run. A failed or
+        # interleaved write must not leave only the final BMS receipt on disk.
+        if (board.round_reports and target["batch_id"] == board.batch_id
+                and board.batch_context == (result["robot_id"], result["source_kind"], target["sn"])
+                and all(board.round_reports.get(k) == value for k, value in reports.items())):
+            reports = board.round_reports
+        self.factory_panel.sync_board_snapshot(target["sn"], result["robot_id"], result["source_kind"], reports, target["profile"], batch_id=target["batch_id"])
         board.factory_save_note.setText(f"正在将本次检查保存到SN：{target['sn']}…")
 
     def sync_existing_board_results(self):

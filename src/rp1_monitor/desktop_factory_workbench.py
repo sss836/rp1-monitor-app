@@ -340,6 +340,8 @@ class FactoryWorkbench(QWidget):
             host.tool_buttons[target] = self._button(actions, caption,
                 lambda _checked=False, route=target, item=row["item"]: host.tool_requested.emit(route, item), primary=True)
             if code == "SYS-001" and not host.store.free_test:
+                self.recover_board = self._button(actions, "核对本机完整批次", host.review_full_board)
+                self.recover_board.hide()
                 self._button(actions, "同步部署版本", host.read_deploy_revision)
                 self._button(actions, "重新核验镜像", host.recheck_wifi_image)
                 host.deploy_revision_label = _label("部署版本　未采集", "workbenchMuted")
@@ -615,6 +617,10 @@ class FactoryWorkbench(QWidget):
                 if key == "SYS-001":
                     self.board_details_button.setVisible(key not in choices)
                     self.board_review_button.setEnabled(idle)
+                    if hasattr(self, "recover_board"):
+                        self.recover_board.setVisible(key in choices and any(
+                            r["level"] == "子项" and r["verdict"] == "未测试" for r in group))
+                        self.recover_board.setEnabled(idle)
                 if key not in choices:
                     continue
                 reason = choices[key]
@@ -624,7 +630,8 @@ class FactoryWorkbench(QWidget):
                     text = "SYS-001 主项复核"
                     if missing and reason:
                         text = f"本轮已取得 {17 - missing}/17 项，还缺 {missing} 项报告。"
-                        reason = "请前往硬件自检，完成本轮后再复核通过。"
+                        reason = ("已测完可点「核对本机完整批次」。" if hasattr(self, "recover_board")
+                                  else "请前往硬件自检，完成本轮后再复核通过。")
                     elif not reason:
                         text = "同一批次 17 项均已通过，请核对明细后点「复核通过」。"
                 if rows[key].get("source_kind") == "simulated":

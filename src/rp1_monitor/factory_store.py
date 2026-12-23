@@ -1574,13 +1574,94 @@ class FactoryStore:
             self.db.execute("INSERT OR IGNORE INTO board_assessments(sn,sha256,payload) VALUES(?,?,?)", (sn, digest, _json(assessment)))
             return self.board_snapshot(sn)
 
-    def board_snapshot(self, sn):
+    def review_full_board(self, sn, *, confirmed=None):
+        """Preview or explicitly reselect one intact local run. Never union two runs."""
+        from . import ledger_sync
+        from .factory_ledger import BOARD_GROUP
+
+        sn = _sn(sn)
+        with self.lock, self.db:
+            ledger_sync.ensure(self)
+            self.db.execute("BEGIN IMMEDIATE")
+            cycle, state, opened = ledger_sync.current_cycle(self, sn)
+            if state not in {"NEW", "OPEN"}:
+                raise ValueError("本轮台账已提交或关闭，不能更换复核批次。")
+            group = {r["row_key"]: r for r in self.report_rows(sn) if r["row_key"] in BOARD_GROUP}
+            parent = group["SYS-001"]
+            children = [r for r in group.values() if r["level"] == "子项"]
+            received = [r for r in children if r["verdict"] != "未测试"]
+            partial = parent.get("board_batch")
+            if (not partial or parent["verdict"] != "待复核" or not 0 < len(received) < len(BASIC_CHECKS)
+                    or any(r["verdict"] != "通过" or r.get("board_batch") != partial for r in received)):
+                raise ValueError("当前批次有异常、批次不明或没有缺项，不能切换到其他批次。")
+            # A newer full run (even a failed one) is a hard boundary. We only
+            # look past a single, independently saved positive check.
+            latest = self.board_snapshot(sn)
+            if not latest or not latest["board_batch"]:
+                raise ValueError("本机没有可核对的整轮原件，请在原工位查看或重新执行整轮。")
+            original = latest
+            if latest["executed"] == 1 and latest["board_batch"] == partial:
+                prior = self.db.execute("SELECT sha256 FROM board_assessments WHERE sn=? ORDER BY sequence DESC LIMIT 1 OFFSET 1",
+                                        (sn,)).fetchone()
+                if prior:
+                    original = self.board_snapshot(sn, assessment_hash=prior[0])
+            frozen = original["assessment"] or {}
+            if (not original["board_batch"] or original["board_batch"] == partial
+                    or original["executed"] != len(BASIC_CHECKS) or set(frozen["inputs"]) != set(BASIC_CHECKS)):
+                raise ValueError("本机没有可直接复核的完整同批 17 项原件。不能拼接快照，请重新执行整轮。")
+            stamp = datetime.fromisoformat(frozen["assessed_at"])
+            if (opened and stamp < datetime.fromisoformat(opened)) or (not opened and cycle != ledger_sync.core.cycle_id_for(sn, 1)):
+                raise ValueError("整轮原件不属于当前台账轮次，不能采用。")
+            if parent.get("source_kind") != original["source_kind"]:
+                raise ValueError("数据来源不一致，不能采用其他来源的整轮记录。")
+            if any(json.loads(row[0]).get("verdict") in {"不通过", "中断"} for row in self.db.execute(
+                    "SELECT fields FROM report_edits WHERE sn=? AND (row_key='SYS-001' OR row_key LIKE 'SYS-001/%')", (sn,))):
+                raise ValueError("存在人工异常结论，请核对复测历史，不能直接采用旧批次。")
+            heads = {c["id"]: c["latest"] for c in original["checks"]}
+            profile = BoardTestProfile.model_validate(self.board_profile())
+            effective = profile.effective(selected_image(heads))
+            if (not effective.bms_firmware_versions or not effective.imu_firmware_versions
+                    or effective.model_dump(mode="json") != frozen["profile"]):
+                raise ValueError("当前测试标准与整轮判定不一致或固件基准缺失，请先核对标准。")
+            for key, head in heads.items():
+                if (not head or head["robot_id"] != original["robot_id"] or head["source_kind"] != original["source_kind"]
+                        or frozen["checks"][key]["label"] != "通过"
+                        or factory_board_view(key, head, profile, heads).label != "通过"):
+                    raise ValueError(f"原批次 {key} 缺少有效的通过证据，不能采用。")
+            selection = dict(sn=sn, cycle=cycle, model=parent["model"], robot_id=original["robot_id"],
+                             source=original["source_kind"], original=original["board_batch"], partial=partial,
+                             original_time=frozen["assessed_at"], received=sorted(r["source_id"] for r in received),
+                             current=latest["board_batch"], partial_time=parent["board_assessed_at"])
+            if confirmed is None:
+                return selection
+            if selection != confirmed:
+                raise ValueError("复核期间 SN 或批次已变化，请重新查看。")
+            now = _now()
+            if datetime.fromisoformat(now) <= max(stamp, datetime.fromisoformat(selection["partial_time"])):
+                raise ValueError("电脑时间未晚于已保存的判定，请先核对两台工位的系统时钟。")
+            # A review changes the assessment identity, never the measurements,
+            # run ID, report timestamps, or original human decision.
+            assessment = dict(frozen, review_of=selection)
+            del assessment["assessed_at"]
+            digest = hashlib.sha256(_json(assessment).encode()).hexdigest()
+            assessment["assessed_at"] = now
+            self.db.execute("INSERT INTO board_assessments(sn,sha256,payload) VALUES(?,?,?)",
+                            (sn, digest, _json(assessment)))
+            return self.board_snapshot(sn)
+
+    def board_snapshot(self, sn, *, assessment_hash=None):
         sn = _sn(sn)
         with self.lock:
             binding = self.db.execute("SELECT robot_id,source_kind FROM board_snapshots WHERE sn=?", (sn,)).fetchone()
             if binding is None:
                 return None
-            saved = self.db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? ORDER BY sequence DESC LIMIT 1", (sn,)).fetchone()
+            if assessment_hash is None:
+                saved = self.db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? ORDER BY sequence DESC LIMIT 1", (sn,)).fetchone()
+            else:
+                saved = self.db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? AND sha256=?",
+                                        (sn, assessment_hash)).fetchone()
+                if not saved:
+                    raise ValueError("未找到本机原批次，请重新核对 SN。")
             assessment = json.loads(saved["payload"]) if saved else None
             if saved:
                 content = {k: v for k, v in assessment.items() if k != "assessed_at"}

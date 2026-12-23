@@ -546,6 +546,125 @@ def test_history_is_distinguished_from_missing_current_results(store):
     assert "16 项未测试" in message and "不通过" not in message
 
 
+def complete_then_partial(store, *, last="pass"):
+    store.save_board_profile(dict(store.board_profile(), image_profiles={}, bms_firmware_versions=["v1"],
+                                  imu_firmware_versions=["v1"]))
+    full = capture(store, reports(), str(uuid4()))
+    capture(store, {"BMS_RECOVERY": dict(reports()["BMS_RECOVERY"], result=last)}, str(uuid4()))
+    return full
+
+
+@pytest.mark.parametrize("blocker", ["fail", "error", "no_full", "cycle", "different_standard", "changed", "partial"])
+def test_cannot_reselect_unsafe_or_missing_originals(store, blocker):
+    if blocker == "no_full":
+        capture(store, {"BMS_RECOVERY": reports()["BMS_RECOVERY"]}, str(uuid4()))
+    else:
+        complete_then_partial(store, last=blocker if blocker in {"fail", "error"} else "pass")
+    if blocker == "cycle":
+        ledger_sync.ensure(store)
+        ledger_sync.remember_cycle(store, SN, core.cycle_id_for(SN, 2), "OPEN", "2099-01-01T00:00:00+00:00")
+    if blocker == "different_standard":
+        store.save_board_profile(dict(store.board_profile(), imu_firmware_versions=["v2"]))
+    choice = store.review_full_board(SN) if blocker == "changed" else None
+    if blocker in {"changed", "partial"}:
+        capture(store, {"RP001": reports()["RP001"]}, str(uuid4()))
+    before = store.board_snapshot(SN)["board_batch"]
+    with pytest.raises(ValueError):
+        store.review_full_board(SN, confirmed=choice)
+    assert store.board_snapshot(SN)["board_batch"] == before
+    assert rows(store)["SYS-001"]["verdict"] != "通过"
+
+
+def test_explicit_reselection_keeps_originals_and_requires_new_review(store):
+    full = complete_then_partial(store)
+    choice = store.review_full_board(SN)
+    assert choice["received"] == ["BMS_RECOVERY"]
+    assert store.board_snapshot(SN)["executed"] == 1
+    selected = store.review_full_board(SN, confirmed=choice)
+    assert selected["checks"] == full["checks"]
+    assert selected["assessment"]["batch_id"] == full["assessment"]["batch_id"]
+    assert selected["assessment"]["review_of"]["original"] == full["board_batch"]
+    assert len(selected["history"]) == 18
+    assert rows(store)["SYS-001"]["verdict"] == "待复核"
+    store.save_report_edits(SN, [decision(rows(store)["SYS-001"])])
+    assert rows(store)["SYS-001"]["verdict"] == "通过"
+    ledger_sync.record_local(store, SN)
+    assert ledger_sync.status(store, SN)["board_batch"] == selected["board_batch"]
+
+
+def test_robot_only_bms_can_be_reviewed_against_complete_local_run(store, tmp_path, monkeypatch):
+    import time
+
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from rp1_monitor.desktop_factory import FactoryPanel
+
+    app = QApplication.instance() or QApplication([])
+    store.save_board_profile(dict(store.board_profile(), image_profiles={}, bms_firmware_versions=["v1"],
+                                  imu_firmware_versions=["v1"]))
+    full = capture(store, reports(), str(uuid4()))
+    with closing(factory_store.FactoryStore(tmp_path / "other")) as second:
+        second.set_model_dof(SN, 24)
+        capture(second, {"BMS_RECOVERY": reports()["BMS_RECOVERY"]}, str(uuid4()))
+        entries = {e["row_key"]: e for e in robot_result_sync._entries(second, SN, "RP-1")}
+    with store.db:
+        robot_result_sync._remember(store, SN, entries)
+    panel = FactoryPanel(lambda: None, tmp_path)
+    try:
+        panel.activate_sn(SN)
+        panel.show()
+        wb = panel.workbench
+        assert wb.select_case("SYS-001")
+        app.processEvents()
+        button = wb.review_buttons["SYS-001"]["通过"]
+        assert "机器人" in wb.status_labels["SYS-001"].text()
+        assert wb.recover_board.isVisible() and not button.isEnabled()
+        panel.board_in_progress = lambda: True
+        wb.recover_board.click()
+        assert "等待自检" in panel.notice.text()
+        panel.board_in_progress = lambda: False
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Cancel)
+        wb.recover_board.click()
+        assert not panel.busy and not button.isEnabled()
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+        wb.recover_board.click()
+        deadline = time.monotonic() + 5
+        while panel.busy and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(.01)
+        assert button.isEnabled() and not wb.recover_board.isVisible(), panel.notice.text()
+        assert "待复核" in wb.status_labels["SYS-001"].text()
+        assert store.board_snapshot(SN)["checks"] == full["checks"]
+        with store.db:
+            robot_result_sync._remember(store, SN, entries)
+        assert all(rows(store)[k]["verdict"] == "通过" for k in core.BOARD_ROWS)
+    finally:
+        panel.shutdown()
+        panel.close()
+        app.processEvents()
+
+
+def test_last_callback_saves_the_whole_matched_batch_only():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rp1_monitor.app_shell import AppMonitorWindow
+
+    data, batch = reports(), str(uuid4())
+    board = SimpleNamespace(round_reports=data, batch_id=batch, batch_context=("RP-1", "ros2", SN),
+                            factory_save_note=Mock())
+    save = Mock()
+    shell = SimpleNamespace(factory_board_runs={}, operations_panel=SimpleNamespace(board_panel=board),
+                            factory_panel=SimpleNamespace(sync_board_snapshot=save))
+    last = {"BMS_RECOVERY": data["BMS_RECOVERY"]}
+    for identity, expected in [(batch, data), (str(uuid4()), last)]:
+        shell.factory_board_runs["token"] = dict(sn=SN, robot_id="RP-1", source_kind="ros2",
+                                                batch_id=identity, profile={})
+        AppMonitorWindow.factory_board_report_ready(shell, dict(token="token", robot_id="RP-1",
+                                                              source_kind="ros2", reports=last))
+        assert save.call_args.args[3] == expected
+
+
 def test_workbench_and_diagnostics_share_parent_until_and_after_review(store, tmp_path, monkeypatch):
     import time
     from types import SimpleNamespace
