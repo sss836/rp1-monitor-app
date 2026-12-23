@@ -327,6 +327,32 @@ def test_two_desktops_union_through_the_robot_and_restore_after_reimage(tmp_path
         assert sorted(ids(robot.lines())) == sorted(ids(first + second))
 
 
+def test_single_26_hour_run_reconnects_and_round_trips_all_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.setattr(mtbf_sync, "ROBOT_PAGE", 75)
+    monkeypatch.setattr(mtbf_sync, "PLATFORM_PAGE", 80)
+    robot, platform = Robot(tmp_path / "robot"), Platform(PLAN)
+    events = run_events(SEGMENT, minutes=26 * 60 + 1, end="normal", sn="SN-" + PLAN)
+    raw = {"bytes": (3 << 30) + 37, "sha256": "a" * 64}
+    last = events[-1]
+    events[-1] = core.make_event(**identity(SEGMENT, sn="SN-" + PLAN), kind="ended", sequence=last["sequence"],
+                                 at=last["at"], elapsed_seconds=last["elapsed_seconds"], data=dict(last["data"], raw=raw))
+    with closing(FactoryStore(tmp_path / "a")) as first, closing(FactoryStore(tmp_path / "b")) as second:
+        robot.observe(*events[:121])
+        assert mtbf_sync.sync_robot(first, CONTEXT, exchange=robot.exchange)["read"] == 121
+        robot.observe(*events[121:])
+        assert mtbf_sync.sync_robot(first, CONTEXT, exchange=robot.exchange)["read"] == len(events) - 121
+        assert mtbf_sync.sync_robot(first, CONTEXT, exchange=robot.exchange)["read"] == 0
+        assert mtbf_sync.sync_backend(first, platform, robot_ids=[ROBOT])["pushed"] == len(events)
+        assert mtbf_sync.sync_backend(second, platform, robot_ids=[ROBOT], upload=False)["pulled"] == len(events)
+        assert sorted(ids(mtbf_sync.local_events(second))) == sorted(ids(events))
+        view = mtbf_sync.view(second, robot_id=ROBOT, plan_code=PLAN)
+        assert view["latest"]["raw"] == raw
+        assert view["latest"]["duration_seconds"] == 26 * 3600 + 60
+        assert [p["seconds"] for p in view["checkpoint_series"][SEGMENT]] == [
+            e["elapsed_seconds"] for e in events[1:]
+        ]
+
+
 def test_platform_pull_pages_upload_and_refusals(tmp_path, monkeypatch):
     monkeypatch.setattr(mtbf_sync, "PLATFORM_PAGE", 2)
     platform = Platform(PLAN)
@@ -513,6 +539,7 @@ def test_robot_client_checks_identity_and_passes_observer_reasons():
             state["active"] = {**json.loads(request.content), "state": "recording", "ended_at": None}
             return httpx.Response(200, json=state["active"])
         if path.endswith("/end"):
+            assert request.extensions["timeout"]["read"] == mtbf_sync.SEAL_TIMEOUT
             if not state["active"] or path.split("/")[-2] != state["active"]["segment_id"]:
                 return httpx.Response(404, json={"detail": "not found"})
             run = {**state["active"], "state": "interrupted", "ended_at": "2026-12-11T12:00:00Z"}
@@ -559,6 +586,8 @@ def test_native_save_requires_matching_robot_and_digest(tmp_path, kind):
     assert not list(destination.iterdir())
     remote = client.save_copy(ROBOT, identifier, kind, digest, len(payload), destination)
     assert remote == client.save_copy(ROBOT, identifier, kind, digest, len(payload), destination)
+    with pytest.raises(ValueError, match="原件长度"):
+        client.save_copy(ROBOT, identifier, kind, digest, len(payload) + 1, destination)
     local, = destination.iterdir()
     assert local.read_bytes() == payload and not local.stat().st_mode & 0o077
 

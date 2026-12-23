@@ -36,6 +36,9 @@ from uuid import UUID, uuid4
 
 MAX_CSV_BYTES = 4 * 1024**2
 MAX_CSV_ROWS = 1000
+MAX_MOTOR_FIELD_CHARS = 2 * 1024**2
+# The CSV preview, frozen trace and upload all use the same stdlib parser.
+csv.field_size_limit(max(csv.field_size_limit(), MAX_MOTOR_FIELD_CHARS))
 MAX_RESPONSE_BYTES = 2 * 1024**2
 MAX_RESPONSE_BUDGET_BYTES = 64 * 1024**2
 CSV_COLUMNS = (
@@ -652,7 +655,11 @@ def read_result_csv(path):
             raise BridgeError("invalid_17_column_csv")
         rows = []
         for row in reader:
-            if len(rows) >= MAX_CSV_ROWS or len(row) != 17 or any(len(value) > 65536 for value in row):
+            if len(rows) >= MAX_CSV_ROWS or len(row) != 17:
+                raise BridgeError("invalid_17_column_csv")
+            motor = row[7] in {"SYS-003", "SYS-004"}
+            if any(len(value) > (MAX_MOTOR_FIELD_CHARS if motor and i in (13, 14, 16) else 65536)
+                   for i, value in enumerate(row)):
                 raise BridgeError("invalid_17_column_csv")
             rows.append(row)
     except (UnicodeError, csv.Error):

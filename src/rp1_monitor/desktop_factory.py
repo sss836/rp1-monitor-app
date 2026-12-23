@@ -595,16 +595,27 @@ class FactoryPanel(QScrollArea):
         self.curve_note = _text("选择已导入片段查看曲线；缺失值留空，图上断开。")
         body.addWidget(self.curve_note)
         self.local_table.itemSelectionChanged.connect(self.select_local)
-        self.work_tabs.addTab(evidence, "测试数据")
+        self.work_tabs.addTab(evidence, "日志与曲线")
 
-        results = QGroupBox("本SN整机测试报告 · 当前最终版与原始证据")
+        results = QGroupBox()
         self.results_box = results
         body = QVBoxLayout(results)
         self.result_summary = ResultSummaryPanel(self.store, self)
         self.result_summary.busy_changed.connect(self._summary_busy_changed)
+        self.result_summary.results_changed.connect(self._saved_results_changed)
         self.result_summary.exported.connect(lambda path: self.notice.setText(f"当前最终版CSV已导出：{path}"))
         body.addWidget(self.result_summary)
-        body.addWidget(_text("以下五项登记测试阶段是否完成。上传使用上方各 SYS 项目及子项已保存的最终结论。"))
+        self.stage_details = QWidget()
+        self.stage_button = QPushButton("阶段登记与原始附件")
+        self.stage_button.setCheckable(True)
+        self.stage_button.setObjectName("secondary")
+        self.stage_button.toggled.connect(self.stage_details.setVisible)
+        self.stage_button.toggled.connect(self.notice.setVisible)
+        body.addWidget(self.stage_button)
+        body.addWidget(self.stage_details)
+        self.stage_details.hide()
+        body = QVBoxLayout(self.stage_details)
+        body.addWidget(_text("这里只登记五个阶段的完成情况。上传使用上方各 SYS 项目及子项的结论。"))
         self.result_table = _table(["测试项", "已完成", "人工结论", "证据 / 备注"])
         self.result_table.setItemDelegateForColumn(1, _CompletionDelegate(self.result_table))
         self.result_table.setMinimumHeight(210)
@@ -618,7 +629,7 @@ class FactoryPanel(QScrollArea):
         body.addWidget(self.completion_notice)
         pairing_results = QGroupBox(f"{ESTOP_PAIRING_CASE_CODE} · 远程急停开关对频测试")
         pairing_results_layout = QVBoxLayout(pairing_results)
-        self.estop_pairing_history = _table(["确认时间", "是否通过（人工）"])
+        self.estop_pairing_history = _table(["确认时间", "原始现场结论"])
         self.estop_pairing_history.setMinimumHeight(120)
         self.estop_pairing_history.setMaximumHeight(220)
         pairing_results_layout.addWidget(self.estop_pairing_history)
@@ -626,7 +637,7 @@ class FactoryPanel(QScrollArea):
         self.functional_result_box = QGroupBox("整机功能 · 远程急停 / 热换电与SOC证据")
         function_results = QVBoxLayout(self.functional_result_box)
         function_results.addWidget(_text("以下是人工现场结论；遥测仅作证据，不自动判断急停生效或换电成功。人工记录时间不等于实际操作时间，操作时间请写入备注。"))
-        self.functional_result_table = _table(["功能", "人工结论", "记录时间", "关联日志 / 现场观察"])
+        self.functional_result_table = _table(["功能", "原始现场结论", "记录时间", "关联日志 / 现场观察"])
         function_results.addWidget(self.functional_result_table)
         self.soc_table = _table(["编号 / 记录时间", "电池阶段 / SOC", "机器人 / 来源", "连续性"])
         function_results.addWidget(self.soc_table)
@@ -688,18 +699,33 @@ class FactoryPanel(QScrollArea):
             repair.clicked.connect(self.repair_motor_receipt)
             body.addWidget(repair)
         self.item.currentIndexChanged.connect(self.select_item)
-        self.work_tabs.addTab(results, "临时结果" if free_test else "测试结果与报告")
+        self.work_tabs.addTab(results, "临时结果" if free_test else "结果与提交")
         if not free_test:
             from .desktop_local_records import LocalRecordsPage
 
             self.local_records = LocalRecordsPage(self)
-            self.work_tabs.addTab(self.local_records, "本机测试记录")
+            self.work_tabs.addTab(self.local_records, "本机历史")
+            summary = self.result_summary
+            summary.upload_button = QPushButton("按项目上传")
+            summary.upload_button.setObjectName("secondary")
+            summary.upload_button.setToolTip("保存修改，选择单项或多项单独归档。同步台账无需先上传项目。")
+            summary.upload_button.clicked.connect(self.local_records.submit_current)
+            summary.actions.insertWidget(2, summary.upload_button)
+            summary.final_button = QPushButton("提交整机报告至飞书")
+            summary.final_button.setObjectName("secondary")
+            summary.final_button.setToolTip("保存当前 SN 的修改，同步台账并核对整机报告。确认后才会提交。")
+            summary.final_button.clicked.connect(self.submit_report)
+            summary.actions.insertWidget(3, summary.final_button)
             from .desktop_robot_results import RobotResultsPanel
 
             self.robot_results = RobotResultsPanel(self)
             identity_strip.addWidget(self.robot_results.status, 2)
             self.robot_results.status.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.work_tabs.addTab(self.robot_results, "机器人最新结果")
+            self.work_tabs.addTab(self.robot_results, "机器人原始摘要")
+            self.more_data = QCheckBox("显示日志与机器人摘要")
+            self.work_tabs.setCornerWidget(self.more_data)
+            self.more_data.toggled.connect(self._show_data_tabs)
+            self._show_data_tabs(False)
             self.duration_timer.timeout.connect(self.robot_results.poll)
         layout.addWidget(self.notice)
         self.storage_path = _text(f"自由测试临时目录：{self.store.directory}" if free_test else
@@ -720,9 +746,22 @@ class FactoryPanel(QScrollArea):
 
     def _fit_tab(self, index):
         # Workbench views already show the current notice next to the action.
-        self.notice.setVisible(index != 0)
-        self.storage_path.setVisible(index != 0)
+        self.notice.setVisible(index in (1, 4) or (index == 2 and self.stage_button.isChecked()))
+        self.storage_path.setVisible(index in (1, 4))
         self.verticalScrollBar().setValue(0)
+
+    def _show_data_tabs(self, visible):
+        if not visible and self.work_tabs.currentIndex() in (1, 4):
+            self.work_tabs.setCurrentIndex(0)
+        for index in (1, 4):
+            self.work_tabs.setTabVisible(index, visible)
+
+    def submit_report(self):
+        window = self.window()
+        if hasattr(window, "submit_current_report"):
+            window.submit_current_report()
+        else:
+            self.result_summary.notice.setText("请在量产上位机中登录后提交整机报告。")
 
     def build_workflow(self, record):
         from .desktop_factory_workbench import FactoryWorkbench
@@ -771,6 +810,7 @@ class FactoryPanel(QScrollArea):
         draft = deepcopy(summary._drafts.get(self.sn, {}).get(key))
         if not draft:
             return verdict, {}
+        summary.reconcile_draft(draft, row)
         if (draft["source_token"], draft["edit_token"]) != (row["source_token"], row["edit_token"]):
             selected = summary._review_drafts(self.sn, [draft], {
                 key: (row, "草稿对应的证据或已保存结果已更新，请核对最新记录。", True)
@@ -1050,7 +1090,7 @@ class FactoryPanel(QScrollArea):
     def _open_checked_sn(self, sn, model):
         remote = getattr(self, "robot_results", None)
         if remote and remote.sample and sn != remote.sample and remote._connection()[0] == remote.key:
-            self.notice.setText(f"已连接机器人登记的样品 SN 为 {remote.sample}，请在本机测试记录中查看其他样品。")
+            self.notice.setText(f"已连接机器人登记的样品 SN 为 {remote.sample}，请在本机历史中查看其他样品。")
             return
         try:
             if sn not in self.store.sample_ids():
@@ -1157,9 +1197,6 @@ class FactoryPanel(QScrollArea):
         self.workbench.update_zero_review()
         pairing = self.result_rows[0]["estop_pairing"]
         labels = {"pass": "通过（人工）", "fail": "不通过（人工）", "incomplete": "未测试"}
-        latest_pairing = pairing["latest"] or {}
-        self.estop_pairing_note.setText(f"当前SN：{self.sn} · {labels[pairing['status']]}"
-            + (f" · {latest_pairing['observed_at']} · 共{len(pairing['history'])}次记录" if latest_pairing else ""))
         self.estop_pairing_history.setRowCount(len(pairing["history"]))
         for index, entry in enumerate(pairing["history"]):
             self._fill(self.estop_pairing_history, index, [entry["observed_at"], labels[entry["status"]]])
@@ -1203,7 +1240,7 @@ class FactoryPanel(QScrollArea):
         lights = self.result_rows[0]["lights"]
         if lights:
             last = lights[-1]
-            light_summary = f"灯板人工确认：{'亮了' if last['lit'] else '没亮'} · {last['observed_at']}"
+            light_summary = f"灯板原始观察 · {'亮了' if last['lit'] else '没亮'} · {last['observed_at']}"
             self.light_stage_note.setText(light_summary)
             self.board_evidence_note.setText(self.board_evidence_note.text() + "\n" + light_summary)
             self.result_table.item(0, 3).setText(self.result_table.item(0, 3).text() + "；" + light_summary)
@@ -1262,9 +1299,20 @@ class FactoryPanel(QScrollArea):
             self.result_summary.refresh()
         self.refresh_case_status()
 
+    def _saved_results_changed(self, sn):
+        if sn != self.sn or self.closing:
+            return
+        self.refresh_case_status()
+        self.notice.setText(f"{sn} · 已刷新本机结论。原始记录保留。")
+        if hasattr(self, "local_records") and self.local_records.isVisible():
+            QTimer.singleShot(0, self.local_records.refresh_local)
+
     def refresh_case_status(self):
         rows = self.result_summary._rows
         self.workbench.refresh_status(rows)
+        pairing = next((r for r in rows if r["row_key"] == ESTOP_PAIRING_CASE_CODE), None)
+        if pairing:
+            self.estop_pairing_note.setText(f"当前结论 · {pairing['verdict']}　历次现场记录见「阶段登记与原始附件」。")
         if self.result_table.rowCount() and self.result_rows and self.result_summary.sn == self.sn:
             board = next((r for r in rows if r["row_key"] == "SYS-001"), {})
             notes = (self.result_rows[0]["latest"] or {}).get("notes", "")
@@ -2021,7 +2069,6 @@ class FactoryPanel(QScrollArea):
         self.functional_result_box.setVisible(self.item.currentData() == 4)
         self.attachment_note.setText("可附现有工具导出的报告、标定记录和照片。")
         if self.sn:
-            self.results_box.setTitle(f"SN：{self.sn} · 整机测试结果与报告 · 当前最终版与原始证据")
             row = self.store.results(self.sn)[self.item.currentData()-1]
             self.status.setCurrentIndex(self.status.findData(row["status"]))
             self.completed.setChecked(row["completed"])
@@ -2219,7 +2266,7 @@ class FactoryPanel(QScrollArea):
 
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             marker = path.with_suffix(".unlinked")
-            hint = "可从「测试结果与报告」修复。"
+            hint = "可从「结果与提交」下方的「阶段登记与原始附件」修复。"
             try:
                 with marker.open("x") as stream:
                     os.chmod(marker, 0o600)

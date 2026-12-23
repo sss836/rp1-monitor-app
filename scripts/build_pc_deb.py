@@ -63,17 +63,17 @@ cd "$monitor_home"
 case "$mode" in
     desktop)
         exec env -u PYTHONPATH -u PYTHONHOME /opt/rp1-monitor-app/venv/bin/python \
-            -m rp1_monitor.pc_cli desktop --quick-connect \
+            -I -m rp1_monitor.pc_cli desktop --quick-connect \
             --factory-dir "$monitor_home/factory" --station-dir "$monitor_home/station"
         ;;
     factory)
         exec env -u PYTHONPATH -u PYTHONHOME /opt/rp1-monitor-app/venv/bin/python \
-            -m rp1_monitor.pc_cli desktop --factory \
+            -I -m rp1_monitor.pc_cli desktop --factory \
             --factory-dir "$monitor_home/factory" --station-dir "$monitor_home/station"
         ;;
     web)
         exec env -u PYTHONPATH -u PYTHONHOME /opt/rp1-monitor-app/venv/bin/python \
-            -m rp1_monitor.pc_cli station --state-dir "$monitor_home/station" \
+            -I -m rp1_monitor.pc_cli station --state-dir "$monitor_home/station" \
             --port 18980 --background --open-browser
         ;;
 esac

@@ -11,6 +11,22 @@ from rp1_monitor import ledger_sync
 from rp1_monitor.factory_store import FactoryStore
 
 
+def test_older_backup_cannot_replace_newer_pairing_or_manual_result(tmp_path):
+    sn = "SYNTHETIC-RESTORE"
+    with closing(FactoryStore(tmp_path / "old")) as old, closing(FactoryStore(tmp_path / "new")) as current:
+        old.save_estop_pairing(sn, "fail")
+        backup = evidence.items(old, sn)
+        current.save_estop_pairing(sn, "pass")
+        first = next(r for r in current.report_rows(sn) if r["row_key"] == "SYS-012")
+        current.save_report_edits(sn, [dict(row_key="SYS-012", source_token=first["source_token"],
+                                             edit_token=first["edit_token"], fields={"notes": "本机复核"})])
+        with pytest.raises(ValueError, match="SYS-012"):
+            evidence.merge(current, sn, [backup], {})
+        after = next(r for r in current.report_rows(sn) if r["row_key"] == "SYS-012")
+        assert after["verdict"] == "通过" and after["notes"] == "本机复核"
+        assert len(current.estop_pairing(sn)["history"]) == 1
+
+
 @pytest.mark.parametrize("corrupt", [False, True])
 def test_resume_rechecks_saved_blocks_and_publishes_only_complete_files(tmp_path, monkeypatch, corrupt):
     monkeypatch.setattr(evidence, "BLOCK", 4)

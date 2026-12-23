@@ -550,6 +550,30 @@ _LATEST_DIRECTORY = ".local/share/rp1-factory-results"
 _LATEST_BYTES = 8 * 1024**2
 _LATEST_SOURCES = {"ros2", "human", "hardware", "socketcan", "version_bound_encoder_observation",
                    "version_bound_zero_reference_observation"}
+MOTOR_RESULT_KEYS = {"SYS-003", "SYS-004"}
+MAX_MOTOR_SUMMARY_BYTES = 2 * 1024**2
+
+
+def legacy_summary_fields(fields):
+    """Reproduce the original field projection, including its exact truncation marker."""
+    data = dict(fields)
+    for key, value in fields.items():
+        limit = 4000 if key in {"actual_result", "criterion", "notes", "soc_summary"} else 256
+        if isinstance(value, str) and len(value) > limit:
+            data[key] = value[:limit - 10] + "…（摘要已截短）"
+    return data
+
+
+def prefer_latest(entry, order, previous, previous_order):
+    """A full motor receipt wins over its own legacy projection at the same test time."""
+    if order[0] == previous_order[0] and entry["row_key"] in MOTOR_RESULT_KEYS:
+        row, old = entry["row"], previous["row"]
+        if row != old:
+            if legacy_summary_fields(row) == old:
+                return True
+            if legacy_summary_fields(old) == row:
+                return False
+    return order > previous_order
 
 
 def _latest_bytes(value):
@@ -570,8 +594,9 @@ def _latest_order(entry, sn, robot_id):
     if not isinstance(stamp, str) or len(stamp) > 64:
         raise ValueError("测试结果缺少实测或判定的原始时间")
     observed = datetime.fromisoformat(stamp.removesuffix("Z") + ("+00:00" if stamp.endswith("Z") else ""))
-    if observed.tzinfo is None or len(_latest_bytes(entry)) > 128 * 1024:
-        raise ValueError("测试结果需要带时区时间，并且单项摘要不得超过128 KiB")
+    limit = MAX_MOTOR_SUMMARY_BYTES if key in MOTOR_RESULT_KEYS else 128 * 1024
+    if observed.tzinfo is None or len(_latest_bytes(entry)) > limit:
+        raise ValueError(f"测试结果需要带时区时间，并且单项摘要不得超过{limit // 1024} KiB")
     return observed, record_id
 
 
@@ -665,7 +690,7 @@ def _merge_latest(home, robot_id, sn, incoming):
         previous = heads.get(entry["row_key"])
         if previous and previous[1]["record_id"] == entry["record_id"] and previous[1] != entry:
             raise ValueError("同一条测试记录携带不同内容，请重新读取原始结果")
-        if previous is None or order > previous[0]:
+        if previous is None or prefer_latest(entry, order, previous[1], previous[0]):
             heads[entry["row_key"]] = (order, entry)
             changed = True
     entries = [heads[key][1] for key in sorted(heads)]
@@ -729,7 +754,8 @@ def _ledger_event(raw, sn):
     summary = raw.get("summary")
     if summary is not None:
         body = _ledger_canonical(summary)
-        if len(body) > _LEDGER_SUMMARY or hashlib.sha256(body).hexdigest() != raw["summary_sha256"]:
+        limit = MAX_MOTOR_SUMMARY_BYTES if raw["row_key"] in MOTOR_RESULT_KEYS else _LEDGER_SUMMARY
+        if len(body) > limit or hashlib.sha256(body).hexdigest() != raw["summary_sha256"]:
             raise ValueError("测试事件摘要与哈希不符或过大")
     return {key: raw.get(key) for key in sorted(_LEDGER_KEYS)}
 

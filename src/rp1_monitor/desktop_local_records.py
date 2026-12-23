@@ -334,6 +334,8 @@ class BatchVerification(QDialog):
             self.reason.setPlaceholderText("统一提交说明（每个 SN 分别保存）")
         layout.addWidget(self.reason)
         self.report_uploader = QLineEdit()
+        if valid_report_uploader(reviewer.strip()):
+            self.report_uploader.setText(reviewer.strip())
         self.report_uploader.setAccessibleName("报告上传人")
         self.report_uploader.setPlaceholderText("本人中文姓名")
         self.report_uploader.setToolTip(UPLOADER_HINT)
@@ -572,7 +574,7 @@ class LocalRecordsPage(QTabWidget):
         for key, caption, values in (
             ("system", "测试性质", ["MFG", "RD"]),
             ("model", "机型", ["24轴", "28轴"]),
-            ("upload_state", "上传状态", STATES),
+            ("upload_state", "单独归档状态", STATES),
             ("review_state", "审核状态", ["pending_review", "approved", "rejected"]),
         ):
             w = QComboBox()
@@ -592,15 +594,17 @@ class LocalRecordsPage(QTabWidget):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         for caption, slot in (
             ("刷新", self.refresh),
-            ("打开结果页", self.open_result),
+            ("修改结论", self.open_result),
             ("导出", self.export),
-            ("上传结果", self.submit_one),
+            ("保存并上传", self.submit_one),
             ("批量核实上传", self.batch),
             ("重试证据上传", self.retry_evidence),
             ("在平台中打开", self.open_platform),
             ("修改测试性质", self.set_domain),
         ):
             b = QPushButton(caption)
+            if slot != self.submit_one:
+                b.setObjectName("secondary")
             b.clicked.connect(slot)
             actions.addWidget(b)
             if slot == self.set_domain:
@@ -618,13 +622,19 @@ class LocalRecordsPage(QTabWidget):
                 "项目进度",
                 "本地已编辑",
                 "最近导出",
-                "上传状态",
+                "单独归档状态",
                 "审核状态",
                 "上传系统 / 账号",
                 "最近提交时间",
             ]
         )
         self.grid.itemSelectionChanged.connect(self.selection)
+        self.grid.horizontalHeaderItem(8).setToolTip("仅指按项目上传的归档。整机台账同步及飞书回执单独显示。")
+        self.grid.cellDoubleClicked.connect(lambda *_: self.open_result())
+        # Keep identity, progress and delivery visible even on a narrow workbench.
+        header = self.grid.horizontalHeader()
+        for target, column in enumerate((0, 3, 5, 8, 9)):
+            header.moveSection(header.visualIndex(column), target)
         layout.addWidget(self.grid)
         layout.addWidget(self.status)
         self.addTab(local, "整机结果")
@@ -694,6 +704,9 @@ class LocalRecordsPage(QTabWidget):
             self.session_changed()
 
     def refresh_local(self, *_):
+        if self.panel.result_summary.busy and self.isVisible():
+            self.status.setText("正在保存，完成后自动刷新本机历史。")
+            return
         filters = {
             k: (v.currentData() if isinstance(v, QComboBox) else v.text().strip())
             for k, v in self.filters.items()
@@ -818,17 +831,55 @@ class LocalRecordsPage(QTabWidget):
 
     def submit_one(self):
         if row := self.single():
+            if self.panel.result_summary.pending_count(row.sn):
+                self.open_result()
+                if self.panel.result_summary.sn == row.sn:
+                    self.submit_current()
+                return
             self.submit_rows([row])
+
+    def submit_current(self):
+        """Use the active sample, independent of the history table's selection and filters."""
+        summary = self.panel.result_summary
+        sn = summary.sn
+        if not sn or self.panel.busy or summary.busy or self.panel.closing:
+            return
+        win = self.window()
+        session = getattr(win, "session", {})
+        generation = session.get("generation")
+
+        def saved():
+            if self.panel.sn != sn or summary.sn != sn or summary.pending_count(sn):
+                summary.notice.setText("样品或草稿已变化，请重新核对后上传。")
+                return
+            current = getattr(win, "session", {})
+            if not current.get("can_submit_factory") or current.get("system") == "RD":
+                summary.notice.setText("本机修改已保存。请登录有上传权限的量产账号后重试。")
+                if hasattr(win, "open_account"):
+                    win.open_account()
+                return
+            if generation != current.get("generation"):
+                summary.notice.setText("登录账号已变化，请重新核对后上传。")
+                return
+            self.submit_rows([], current_sn=sn)
+
+        summary.save_then(saved)
 
     def batch(self):
         self.submit_rows(self.selected())
 
-    def submit_rows(self, rows):
+    def submit_rows(self, rows, *, current_sn=None):
         win = self.window()
-        if not rows or not getattr(win, "session", {}).get("can_submit_factory"):
+        if (not rows and not current_sn) or not getattr(win, "session", {}).get("can_submit_factory"):
             self.status.setText("请选择记录并登录具备提交权限的平台账号")
             return
         summary = self.panel.result_summary
+
+        def notify(message):
+            self.status.setText(message)
+            if current_sn and current_sn == summary.sn:
+                summary.notice.setText(message)
+
         if summary.busy and any(r.sn == summary.sn for r in rows):
             self.status.setText("所选记录正在保存，请在保存完成后上传。")
             return
@@ -842,7 +893,7 @@ class LocalRecordsPage(QTabWidget):
             choice.setDefaultButton(back)
             choice.exec()
             if choice.clickedButton() != saved:
-                self.status.setText("请到「测试结果与报告」保存本项复核或当前最终版，再上传。")
+                self.status.setText("请到「结果与提交」保存修改后再上传。")
                 return
         generation = win.session.get("generation")
         dest = self.panel.result_summary.export_directory
@@ -855,7 +906,14 @@ class LocalRecordsPage(QTabWidget):
 
             store = self.panel.store
             entries, errors = [], []
-            for r in rows:
+            selected = rows
+            if current_sn:
+                index = LocalRecordIndex(store, UploadLedger(store.directory))
+                index.refresh()
+                selected = [record for record in index.list({"sn": current_sn}) if record.sn == current_sn]
+                if len(selected) != 1:
+                    return [], [f"{current_sn} 尚无可上传的本机记录，请核对 SN 和已保存项目。"]
+            for r in selected:
                 stage = "核对机器人与运动记录"
                 try:
                     recovery_notice = ""
@@ -907,7 +965,7 @@ class LocalRecordsPage(QTabWidget):
                         "records.batch_preview_failed", extra={"sn": r.sn, "incident": incident, "code": code, "detail": stage}
                     )
                     if code == "invalid_source_id":
-                        hint = "上位机编号为空或格式无效。请在「测试结果与报告」核对本工位编号，点「保存编号」后重新上传。"
+                        hint = "请在「结果与提交」的「人员与设置」中核对上位机编号，保存后重试。"
                     elif isinstance(exc, BridgeError):
                         from .platform_client import NativePlatformError
 
@@ -922,13 +980,17 @@ class LocalRecordsPage(QTabWidget):
         def confirm(result):
             entries, errors = result
             if not entries:
-                self.status.setText("\n".join(errors))
+                notify("\n".join(errors))
+                return
+            if (generation != win.session.get("generation") or not win.session.get("can_submit_factory")
+                    or current_sn and (current_sn != summary.sn or summary.pending_count(current_sn))):
+                notify("账号、样品或修改已变化，请重新核对后上传。")
                 return
             user = win.session.get("user") or {}
             dialog = BatchVerification(entries, self, reviewer=user.get("display_name") or user.get("name") or user.get("username") or "")
             try:
                 if dialog.exec() != QDialog.DialogCode.Accepted:
-                    self.status.setText("\n".join(errors) or "已取消")
+                    notify("\n".join(errors) or ("修改已保存，已取消上传。" if current_sn else "已取消"))
                     return
                 payloads = dialog.payloads()
                 reviews = {r.sn: selected for r, _ in entries if (selected := dialog.reviews_for(r.sn))}
@@ -936,6 +998,11 @@ class LocalRecordsPage(QTabWidget):
                 standing_reviews = {sn: review for sn in reviews if (review := dialog.standing_review_for(sn))}
             finally:
                 dialog.deleteLater()
+
+            if (generation != win.session.get("generation") or not win.session.get("can_submit_factory")
+                    or current_sn and (current_sn != summary.sn or summary.pending_count(current_sn))):
+                notify("账号、样品或修改已变化，本次未提交。请重新核对。")
+                return
 
             def send():
                 messages = list(errors)
@@ -977,9 +1044,9 @@ class LocalRecordsPage(QTabWidget):
                 return {"summary": "\n".join(messages), "failed": failed}
 
             def finished(value):
-                self.status.setText(value["summary"])
                 if self.panel.sn in reviews:
                     self.panel.refresh_local()
+                notify(value["summary"])
                 if value["failed"]:
                     notice = QMessageBox(QMessageBox.Icon.Warning, "上传结果需要处理", value["summary"],
                                          QMessageBox.StandardButton.Ok, self)
@@ -994,9 +1061,11 @@ class LocalRecordsPage(QTabWidget):
                 local_operation=send,
             )
             if started is False:
-                self.status.setText("平台正忙，待当前任务结束后再上传。")
+                notify("平台正忙，待当前任务结束后再上传。")
+            elif current_sn:
+                summary.notice.setText(f"{current_sn} 已保存，正在上传…")
 
-        self.status.setText("正在核对运动片段并准备上传复核…")
+        notify("正在核对运动片段并准备上传复核…")
         self.panel._job(prepare, confirm)
 
     def load_research(self):

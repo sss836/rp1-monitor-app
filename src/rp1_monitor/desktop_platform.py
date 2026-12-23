@@ -509,7 +509,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.mtbf_flush_timer = QTimer(self)
         self.mtbf_flush_timer.setSingleShot(True)
         self.mtbf_flush_timer.timeout.connect(self._flush_mtbf)
-        self.setWindowTitle("RP1 整机测试工作台")
+        self.setWindowTitle(f"RP1 整机测试工作台  ·  {__version__}")
         self.setMinimumSize(1080, 720)
         self.resize(1366, 768)
         from .desktop_presentation import STATION_STYLE
@@ -534,7 +534,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
         layout.addWidget(self.platform_notice)
         self.display_notice = text("", "cardHint")
         self.display_notice.hide()
-        layout.addWidget(self.display_notice)
+        presence = QHBoxLayout()
+        self.share_status = button("立即同步大屏状态", self._share_display_now)
+        self.share_status.setToolTip("只更新机器人在线与运行状态。测试结果请到「结果与提交」上传。")
+        self.share_status.hide()
+        presence.addWidget(self.display_notice, 1)
+        presence.addWidget(self.share_status)
+        layout.addLayout(presence)
         self.platform_stack = CurrentPageStack()
         self.login_page = self._build_login()
         self.account_dialog = QDialog(self)
@@ -560,6 +566,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_ready = True
         self.platform_stack.setCurrentWidget(self.local_workbench)
         summary = getattr(self.factory_panel, "result_summary", None)
+        self._ledger_summary = summary if summary and self.workstation_type == "MFG" and not summary.store.free_test else None
+        self._syncing_sn = None
+        if self._ledger_summary:
+            summary.enable_ledger(lambda: self._sync_current_results(final=False), self._recover_records)
+            summary.results_changed.connect(self._results_changed)
         if summary:
             summary.exported.connect(self._report_exported)
         if hasattr(self.factory_panel, "sn_changed"):
@@ -784,10 +795,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
         from .desktop_ledger import LedgerPanel
 
         ledger, ledger_layout = card("整机测试台账", "")
-        self.ledger_panel = LedgerPanel(self.request, lambda: getattr(self.factory_panel, "sn", ""), ledger)
+        self.ledger_panel = LedgerPanel(self._ledger_request, lambda: getattr(self.factory_panel, "sn", ""), ledger)
         self.ledger_panel.on_recovered = self._activate_recovered
+        self.ledger_panel.before_sync = self._save_before_ledger
+        self.ledger_panel.edit_result.clicked.connect(self._edit_ledger_result)
         ledger_layout.addWidget(self.ledger_panel, 1)
-        self.ledger_tab_index = self.workspace_tabs.addTab(ledger, "整机测试台账")
+        self.ledger_tab_index = self.workspace_tabs.addTab(ledger, "整机台账与飞书")
         from .desktop_mtbf import MtbfPanel
 
         mtbf, self.mtbf_tab_layout = card("MTBF 运行", "")
@@ -1303,6 +1316,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if not isinstance(value, dict):
             return
         old_identity = self._session_identity(self.session)
+        if self._ledger_summary and (old_identity != self._session_identity(value)
+                or self.session.get("generation") != value.get("generation") or not value.get("can_submit_factory")):
+            self._ledger_summary.clear_ledger()
         was_authenticated = self.session.get("authenticated")
         self.session = deepcopy(value)
         if was_authenticated and not value.get("authenticated"):
@@ -1443,6 +1459,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.research_submit_button.setEnabled(idle and valid and bool(self.session.get("can_submit_research")))
         self.ledger_panel.set_available(idle and valid and self.session.get("system") == "MFG"
                                         and bool(self.session.get("can_submit_factory")))
+        if self._ledger_summary:
+            self._ledger_summary.set_platform_idle(idle)
         self.workspace_tabs.setTabVisible(self.ledger_tab_index, self.domain == "FACTORY")
         self.mtbf_panel.set_available(idle)
         site = self._mtbf_site()
@@ -1493,6 +1511,43 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.retry_task_button.setEnabled(idle and valid and bool(self.session.get("can_submit_factory") or self.session.get("can_submit_research")))
         self.cancel_button.setEnabled(not idle and not self._cancel_requested and not self._platform_closing)
 
+    def _results_changed(self, sn):
+        book = self.ledger_panel
+        if book.ledger and book.ledger["sn"] == sn and "history_path" not in book.ledger:
+            book.clear_review(keep_sn=True)
+            book.status.setText("本机结果已更新，请重新同步记录。")
+
+    def _recover_records(self):
+        if not self._valid_session() or self.session.get("system") != "MFG" or not self.session.get("can_submit_factory"):
+            self.open_account()
+            return
+        self.ledger_panel.sn.setText(self.factory_panel.sn)
+        self.ledger_panel.find_backup()
+
+    def _ledger_request(self, action, payload, callback):
+        # A selection dialog may return before the previous worker's finished signal.
+        generation = self.session.get("generation")
+        epoch = self._source_epoch
+        owner = self._session_identity(self.session)
+        summary = self._ledger_summary
+
+        def start():
+            if (not self._valid_session() or not self.session.get("can_submit_factory")
+                    or self.session.get("system") != "MFG" or generation != self.session.get("generation")
+                    or epoch != self._source_epoch or owner != self._session_identity(self.session)):
+                self.platform_notice.setText("账号或样品已变化，请重新核对。")
+                return
+            if action in {"ledger_recover", "ledger_final_submit"} and summary:
+                if summary.busy or summary.pending_count(payload["sn"]) or self.factory_panel.busy:
+                    self.platform_notice.setText("请先保存当前修改，再取回记录或提交报告。草稿已保留。")
+                    return
+            self.request(action, payload, callback)
+
+        if self.platform_worker and action in {"ledger_recover", "ledger_final_submit"}:
+            self._deferred_platform_action = start
+        else:
+            start()
+
     def _activate_recovered(self, sn):
         if self.factory_panel and not self.factory_panel.store.free_test:
             self.factory_panel.activate_sn(sn)
@@ -1517,6 +1572,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
         frozen = deepcopy(payload)
         if action == "ledger_sync" and self.factory_panel:
             panel = self.factory_panel
+            if self._ledger_summary and frozen.get("sn") == self._ledger_summary.sn:
+                self._syncing_sn = frozen["sn"]
+                self._sync_generation = self.session.get("generation")
+                self._sync_revision = self._ledger_summary.revision
+                self._ledger_summary.clear_ledger("正在同步当前轮次的台账…")
             if getattr(panel, "sn", "") == frozen.get("sn") and hasattr(panel, "_motion_target"):
                 target = panel._motion_target()
                 if target and not panel.busy and not panel.closing and not panel.store.free_test:
@@ -1587,7 +1647,32 @@ class PlatformMonitorWindow(AppMonitorWindow):
         callback = self._result_callback
         if callback:
             try:
+                action = self._request_action
+                if action == "ledger_sync" and self._syncing_sn:
+                    ledger = value["ledger"]
+                    if self.session.get("generation") != self._sync_generation or not self.session.get("can_submit_factory"):
+                        self.platform_notice.setText("量产会话或提交权限已变化，请核对账号后重新同步。")
+                        return
+                    if (ledger["sn"] != self._syncing_sn or self._syncing_sn != self._ledger_summary.sn
+                            or self._ledger_summary.revision != self._sync_revision or self._ledger_summary.busy
+                            or self._ledger_summary.pending_count(self._syncing_sn)):
+                        self.platform_notice.setText("样品或本机记录已变化，请重新同步。")
+                        return
+                    self._ledger_summary.show_ledger(ledger)
+                    self._syncing_sn = None
+                    self.platform_notice.setText("已读取当前轮次台账，请核对未上传记录和冲突项。")
                 callback(value)
+                if action in {"ledger_find", "ledger_recover", "ledger_final_submit"}:
+                    lines = self.ledger_panel.status.text().splitlines()
+                    if lines:
+                        self.platform_notice.setText(lines[-1])
+                if action == "ledger_recover" and self._ledger_summary:
+                    restored = value["ledger"]
+                    if restored.get("history_report"):
+                        self.select_domain("FACTORY")
+                    elif restored["sn"] == self._ledger_summary.sn:
+                        self._ledger_summary.show_ledger(restored)
+                        self._ledger_summary.notice.setText(f"已取回并校验 {restored['recovered']} 份原件。")
             except (ValueError, TypeError, KeyError, AttributeError):
                 self.platform_notice.setText("平台响应无法完整显示，请刷新台账核对。已提交任务不会自动重复创建。")
         else:
@@ -1620,6 +1705,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
     @Slot()
     def _platform_finished(self):
+        if self._syncing_sn:
+            if self._ledger_summary.sn == self._syncing_sn:
+                self._ledger_summary.clear_ledger("未确认同步结果。请核对窗口上方提示后重新同步。")
+            self._syncing_sn = None
         self.platform_worker = None
         self._result_callback = None
         self._current_ticket = None
@@ -1773,6 +1862,27 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.display_timer.stop()
         self.display_publisher.stop()
         self.display_notice.hide()
+        self.share_status.hide()
+
+    def _share_display_now(self):
+        session = self.display_publisher.session
+        if not session or not self._valid_session() or not session.valid():
+            self._refresh_display_notice()
+            return
+        self.share_status.setEnabled(False)
+        self._tick_display_presence()
+
+        def refresh():
+            if self._platform_closing or session is not self.display_publisher.session:
+                return
+            worker = self.display_publisher.worker
+            if worker and worker.is_alive():
+                self.display_notice.setText("正在同步大屏状态…")
+                QTimer.singleShot(250, refresh)
+            else:
+                self._refresh_display_notice()
+
+        refresh()
 
     def _tick_display_presence(self):
         session = self.display_publisher.session
@@ -1807,7 +1917,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         session = self.display_publisher.session
         if session:
             label = "工厂大屏 · 每 5 分钟自动共享" if session.manufacturing else "大屏展示"
-            self.display_notice.setText(label + " · " + session.notice)
+            self.display_notice.setText(label + " · " + session.notice + " · 仅同步在线和运行状态")
+            self.share_status.setVisible(bool(session.manufacturing))
+            self.share_status.setEnabled(bool(session.valid()))
 
     def _check_session_expiry(self):
         self._refresh_display_notice()
@@ -1866,7 +1978,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._next_cursor = None
         rows_into(self.results_table, [])
         self.domain_heading.setText("研发测试" if domain == "RESEARCH" else "工厂平台")
-        self.domain_description.setText("从已有记录建立可追溯的测试结果" if domain == "RESEARCH" else "查看已归档的测试结果、待传任务，或导入已有 CSV")
+        self.domain_description.setText("从已有记录建立可追溯的测试结果" if domain == "RESEARCH" else "查报告回执、取回历史原件或补传证据。日常修改和同步请在「结果与提交」操作。")
         self.workspace_tabs.setTabText(0, "本次测试" if domain == "RESEARCH" else "导入结果 CSV")
         self.domain_forms.setCurrentIndex(0 if domain == "RESEARCH" else 1)
         self.platform_stack.setCurrentWidget(self.workspace)
@@ -1874,6 +1986,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.workspace_tabs.setCurrentIndex(0 if domain == "RESEARCH" and self.session.get(permission) else 1)
         self._prefill_factory_identity()
         self._update_platform_actions()
+        if domain == "FACTORY" and self.session.get("system") == "MFG" and self.session.get(permission):
+            self.workspace_tabs.setCurrentIndex(self.ledger_tab_index)
 
     def open_local_workbench(self, index=None):
         self.account_dialog.hide()
@@ -1894,6 +2008,94 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if getattr(self, "platform_ready", False):
             self.platform_stack.setCurrentWidget(self.local_workbench)
             self._update_platform_actions()
+
+    def _edit_ledger_result(self):
+        ledger, panel = self.ledger_panel, self.factory_panel
+        index = ledger.table.currentRow()
+        if not ledger.ledger or ledger.selected_sn() != ledger.ledger["sn"] or not 0 <= index < len(ledger._rows):
+            ledger.status.setText("请先同步当前 SN 并选中要修改的项目。")
+            return
+        if not hasattr(panel, "result_summary") or panel.busy or panel.result_summary.busy:
+            ledger.status.setText("本机工作台暂不可用，请核对保存状态。")
+            return
+        sn, key = ledger.ledger["sn"], ledger._rows[index]["row_key"]
+        if sn != panel.sn:
+            ledger.status.setText(f"请先在本机历史中打开 {sn}，再核对所选项目。")
+            return
+        self.open_local_workbench(9)
+        panel.work_tabs.setCurrentIndex(2)
+        summary = panel.result_summary
+        summary.show_children.setChecked("/" in key)
+        for index, row in enumerate(summary._visible_rows):
+            if row["row_key"] == key:
+                summary.table.setCurrentCell(index, 0)
+                summary.notice.setText(f"请核对 {key} 的实测与原始证据。修改后可直接重新提交整机报告。")
+                return
+        summary.notice.setText(f"本机缺少 {key}，请先核对原始记录和机型。")
+
+    def _save_before_ledger(self, sn, continue_sync):
+        panel = self.factory_panel
+        if not hasattr(panel, "result_summary"):
+            self.ledger_panel.status.setText("本机记录暂不可用，请先核对数据目录。")
+            return
+        summary = panel.result_summary
+        if summary.busy or panel.busy:
+            self.ledger_panel.status.setText("正在保存本机数据，请稍后重试。")
+            return
+        if not summary.pending_count(sn):
+            if summary.sn != sn or summary.refresh():
+                continue_sync()
+            return
+        self.open_local_workbench(9)
+        if summary.sn != sn:
+            panel.activate_sn(sn)
+        panel.work_tabs.setCurrentIndex(2)
+        generation = self.session.get("generation")
+
+        def saved():
+            if generation != self.session.get("generation") or not self._valid_session() or self.platform_worker:
+                summary.notice.setText("修改已保存在本机。请确认登录账号和平台状态后再提交。")
+                return
+            self.select_domain("FACTORY")
+            self.workspace_tabs.setCurrentIndex(self.ledger_tab_index)
+            if self.ledger_panel.selected_sn() == sn:
+                continue_sync()
+
+        if summary.sn == sn:
+            summary.save_then(saved)
+
+    def submit_current_report(self):
+        self._sync_current_results(final=True)
+
+    def _sync_current_results(self, *, final):
+        panel = self.factory_panel
+        summary = panel.result_summary
+        sn = summary.sn
+        if not sn or sn != panel.sn or panel.busy or summary.busy:
+            return
+        generation = self.session.get("generation")
+        identity = self._session_identity(self.session)
+
+        def saved():
+            if not self._valid_session() or self.session.get("system") != "MFG" or not self.session.get("can_submit_factory"):
+                summary.notice.setText("修改已保存在本机。请登录有提交权限的量产账号后再同步台账。")
+                self.open_account()
+                return
+            if (self.platform_worker or self._platform_closing or generation != self.session.get("generation")
+                    or identity != self._session_identity(self.session) or panel.busy or panel.closing
+                    or sn != panel.sn or sn != summary.sn or summary.pending_count(sn)):
+                summary.notice.setText("修改已保存在本机。请核对当前账号、样品和任务后再同步。")
+                return
+            self.ledger_panel.clear_review()
+            self.ledger_panel.sn.setText(sn)
+            if final:
+                self.select_domain("FACTORY")
+                self.workspace_tabs.setCurrentIndex(self.ledger_tab_index)
+                self.ledger_panel.finish()
+            else:
+                self.ledger_panel.sync()
+
+        summary.save_then(saved)
 
     def open_bigscreen(self):
         if self._valid_session():
@@ -2028,7 +2230,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
     @Slot(str)
     def _report_exported(self, path):
         if self.session.get("system") == "MFG":
-            self.factory_panel.notice.setText(f"已导出 {Path(path).name}。可在「本机测试记录」选择 SN 上传。")
+            self.factory_panel.notice.setText(f"已导出 {Path(path).name}。可在「结果与提交」直接上传。")
             return
         self._local_exported(path)
 
@@ -2219,7 +2421,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self.platform_notice.setText(UPLOADER_HINT)
             return
         if issue := submission_verdict_blocker(self._factory_preview.get("rows", ()), {}):
-            self.platform_notice.setText(issue + " 请到本机测试记录复核后再提交。")
+            self.platform_notice.setText(issue + " 请到本机历史复核后再提交。")
             return
         if not self.factory_verified.isChecked() or not self.factory_completed.isChecked():
             self.platform_notice.setText("须先核对工厂结果并明确确认本次测试已结束。")

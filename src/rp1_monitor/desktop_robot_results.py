@@ -31,7 +31,7 @@ class RobotResultsPanel(QWidget):
         self.status.setWordWrap(True)
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["项目 / 子项", "测试内容", "最新结论", "记录时间", "来源"])
+        self.table.setHorizontalHeaderLabels(["项目 / 子项", "测试内容", "机器人端记录", "记录时间", "来源"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -41,6 +41,7 @@ class RobotResultsPanel(QWidget):
         self.detail.setReadOnly(True)
         self.detail.setPlaceholderText("选择项目查看机器人保存的结果、测试人员和备注。")
         layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("这里显示上次从机器人读到的记录。本机修改和台账同步状态请看「结果与提交」。"))
         layout.addWidget(self.table, 2)
         layout.addWidget(self.detail, 1)
         self.table.currentCellChanged.connect(self._show_detail)
@@ -128,7 +129,7 @@ class RobotResultsPanel(QWidget):
             self.status.setText("SIMULATED · 模拟结果仅保存在本机。")
             return
         pending = sn and is_pending(self.host.store, sn)
-        self.status.setText(f"SN {sn} · 本机结果待同步。请在设备设置接回登记此 SN 的机器人。"
+        self.status.setText(f"SN {sn} · 待同步到机器人。请在设备设置接回登记此 SN 的机器人。"
                             if pending else "连接机器人后读取已登记的样品 SN 和最新测试结果。")
 
     def poll(self):

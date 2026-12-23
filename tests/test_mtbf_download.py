@@ -73,7 +73,8 @@ def test_directory_page_checks_identity_and_offset():
         client.incident_page("OTHER", 50)
 
 
-def test_network_failure_can_continue_from_flushed_bytes(tmp_path):
+@pytest.mark.parametrize("interruptions", [1, 3])
+def test_network_failure_can_continue_from_flushed_bytes(tmp_path, interruptions):
     content = b"x"*65536 + b"END"
     digest = hashlib.sha256(content).hexdigest()
     identifier = str(uuid4())
@@ -84,27 +85,57 @@ def test_network_failure_can_continue_from_flushed_bytes(tmp_path):
             yield content[:65536]
             raise httpx.ReadTimeout("synthetic")
 
+    ranges = []
+
     def respond(request):
         if request.url.path == "/api/v1/state":
             return httpx.Response(200, json=IDENTITY)
+        ranges.append(request.headers.get("Range"))
+        if 1 < len(ranges) <= interruptions:
+            raise httpx.ReadTimeout("synthetic")
         if request.headers.get("Range") == "bytes=65536-":
             return httpx.Response(206, content=b"END", headers={"Content-Range":"bytes 65536-65538/65539"})
         return httpx.Response(200, stream=Broken())
 
     client = RobotMtbfClient("http://127.0.0.1:1", transport=httpx.MockTransport(respond))
     args = ("DEMO-1", identifier, "run", digest, len(content), directory)
-    with pytest.raises(ValueError, match="连接中断"):
-        client.save_copy(*args)
-    assert not list(directory.glob("*.sqlite"))
+    if interruptions == 3:
+        with pytest.raises(ValueError, match="连接中断"):
+            client.save_copy(*args)
+        assert not list(directory.glob("*.sqlite"))
     assert client.save_copy(*args)["sha256"] == digest
+    assert ranges == [None] + ["bytes=65536-"] * interruptions
     assert next(directory.iterdir()).read_bytes() == content
+
+
+def test_short_run_response_resumes_only_after_fresh_identity_check(tmp_path):
+    content = b"sample-1" + b"sample-2"
+    probes = []
+    offsets = []
+
+    def respond(request):
+        if request.url.path == "/api/v1/state":
+            probes.append(True)
+            return httpx.Response(200, json=IDENTITY)
+        offsets.append(request.headers.get("Range"))
+        assert len(probes) == len(offsets)
+        if len(offsets) == 1:
+            return httpx.Response(200, content=content[:8])
+        return httpx.Response(206, content=content[8:], headers={"Content-Range": "bytes 8-15/16"})
+
+    client = RobotMtbfClient("http://127.0.0.1:1", transport=httpx.MockTransport(respond))
+    copy = client.save_copy("DEMO-1", str(uuid4()), "run", hashlib.sha256(content).hexdigest(), len(content),
+                            tmp_path / "copies")
+    assert offsets == [None, "bytes=8-"]
+    assert copy["bytes"] == len(content)
 
 
 def test_offscreen_evidence_pages_and_pending_size(tmp_path):
     pytest.importorskip("PySide6")
     from PySide6.QtWidgets import QApplication
-    from rp1_monitor.desktop_mtbf import MtbfPanel
     from test_mtbf_sync import CONTEXT
+
+    from rp1_monitor.desktop_mtbf import MtbfPanel
 
     app = QApplication.instance() or QApplication([])
     context = {**CONTEXT, "station_token_file":str(tmp_path / "viewer-token.txt")}

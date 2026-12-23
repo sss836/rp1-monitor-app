@@ -232,7 +232,9 @@ class DisplayPublisher:
                 if row["robot_id"] in session.assets else row for row in rows]
         try:
             if session.send(rows):
-                session.notice = session.binding_warning or ("最近共享 " + datetime.now().strftime("%H:%M:%S"))
+                count = sum(1 for row in rows if row.get("online"))
+                session.notice = session.binding_warning or (
+                    "最近共享 " + datetime.now().strftime("%H:%M:%S") + f" · {count} 台在线")
         except BridgeError as exc:
             if exc.status == 403 and exc.code == "whole_machine_asset_unavailable" and any("asset_id" in row for row in rows):
                 session.assets = {}

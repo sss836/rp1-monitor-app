@@ -1,10 +1,11 @@
 """Editable current factory summary, using only the local factory store."""
 
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -18,6 +19,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -74,6 +76,7 @@ class ResultSummaryPanel(QWidget):
     """
 
     saved = Signal()
+    results_changed = Signal(str)
     exported = Signal(str)
     busy_changed = Signal(bool)
 
@@ -90,12 +93,26 @@ class ResultSummaryPanel(QWidget):
         self._drafts = {}
         self._review_error = None
         self._selected_key = None
+        self.sync_button = None
+        self._platform_idle = True
+        self._ledger_verdicts = {}
+        self._conflicts = {}
+        self.revision = 0
         self.export_directory = Path(store.directory) / "reports"
         self.last_export = ""
         self._station_saved = str(store.report_settings().get("station_id", ""))
 
         layout = QVBoxLayout(self)
-        layout.addWidget(_label("整机结果汇总 · 逐项核对规则与实际结果，编辑当前最终版后即可导出。原始记录与已有测试历史保留在原页面。"))
+        self.actions = QHBoxLayout()
+        self.sn_label = _label("请先选择样品 SN")
+        self.actions.addWidget(self.sn_label, 1)
+        self.save_button = QPushButton("保存修改")
+        self.save_button.clicked.connect(self.save)
+        self.actions.addWidget(self.save_button)
+        layout.addLayout(self.actions)
+        self.notice = _label("选择项目修改结论。可一次保存多项，原始记录和改判历史都会保留。")
+        self.notice.setAccessibleName("汇总保存与导出状态")
+        layout.addWidget(self.notice)
         station = QHBoxLayout()
         station.addWidget(QLabel("上位机编号（选填）"))
         self.station_edit = QComboBox()
@@ -111,9 +128,10 @@ class ResultSummaryPanel(QWidget):
         self.station_save_button.clicked.connect(self.save_station)
         station.addWidget(self.station_save_button)
         station.addStretch()
-        self.sn_label = _label("当前SN：未选择")
-        station.addWidget(self.sn_label)
-        layout.addLayout(station)
+        self.options = QWidget()
+        options = QVBoxLayout(self.options)
+        options.setContentsMargins(0, 0, 0, 0)
+        options.addLayout(station)
 
         toolbar = QHBoxLayout()
         toolbar.addWidget(QLabel("统一填写测试人员"))
@@ -131,8 +149,9 @@ class ResultSummaryPanel(QWidget):
         self.show_children = QCheckBox("显示子项")
         self.show_children.setToolTip("展开17项基础自检及行走 / 跑步原始子项；隐藏不会丢弃修改。")
         self.show_children.toggled.connect(self._render_rows)
-        toolbar.addWidget(self.show_children)
-        layout.addLayout(toolbar)
+        options.addLayout(toolbar)
+        layout.addWidget(self.options)
+        self.options.hide()
         self.source_notice = _label()
         self.source_notice.setAccessibleName("结果汇总数据来源提示")
         layout.addWidget(self.source_notice)
@@ -148,14 +167,25 @@ class ResultSummaryPanel(QWidget):
         self.hand_verdict_label = _label("")
         review.addWidget(self.hand_verdict_label)
         self.mark_tested_button = QPushButton("标记已测待复核")
-        self.mark_tested_button.setToolTip("登记本项已在现场做完，验收结论保留待复核。点击「保存本项复核」后生效。")
+        self.mark_tested_button.setToolTip("登记本项已在现场做完，保留待复核结论。点击保存后生效。")
         self.mark_tested_button.clicked.connect(self.mark_tested)
         review.addWidget(self.mark_tested_button)
-        self.save_row_button = QPushButton("保存本项复核")
+        self.save_row_button = QPushButton("仅保存本项")
         self.save_row_button.clicked.connect(self.save_selected)
         review.addWidget(self.save_row_button)
         review.addStretch()
+        self.options_button = options_button = QPushButton("人员与设置")
+        options_button.setCheckable(True)
+        options_button.toggled.connect(self.options.setVisible)
+        review.addWidget(options_button)
+        review.addWidget(self.show_children)
         layout.addLayout(review)
+        self.reason_edit = QLineEdit()
+        self.reason_edit.setMaxLength(2000)
+        self.reason_edit.setPlaceholderText("改判原因（必填） · 填写复测或更正依据，然后点保存或上传")
+        self.reason_edit.setAccessibleName("本项改判原因")
+        self.reason_edit.textChanged.connect(self._reason_changed)
+        layout.addWidget(self.reason_edit)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.table = QTableWidget(0, 5)
@@ -217,51 +247,238 @@ class ResultSummaryPanel(QWidget):
         splitter.setSizes([560, 660])
         layout.addWidget(splitter, 1)
 
-        actions = QHBoxLayout()
-        self.save_button = QPushButton("保存当前最终版")
-        self.save_button.clicked.connect(self.save)
-        actions.addWidget(self.save_button)
-        self.export_button = QPushButton("一键保存并导出CSV")
+        self.export_button = QPushButton("导出 CSV")
         self.export_button.clicked.connect(self.export)
-        actions.addWidget(self.export_button)
         self.pdf_button = QPushButton("导出 PDF 报告")
         self.pdf_button.setToolTip("保存当前结果并直接生成 PDF，含运动曲线和换电记录")
         self.pdf_button.clicked.connect(lambda: self._start_job(export=True, report_format="pdf"))
-        self.pdf_button.setVisible(not self.store.free_test)
-        actions.addWidget(self.pdf_button)
         self.report_button = QPushButton("导出 HTML 报告")
         self.report_button.setToolTip("保存当前结果，生成含运动曲线与换电记录的离线 HTML 报告")
         self.report_button.clicked.connect(lambda: self._start_job(export=True, report_format="html"))
-        self.report_button.setVisible(not self.store.free_test)
-        actions.addWidget(self.report_button)
         self.choose_directory_button = QPushButton("选择导出目录")
         self.choose_directory_button.clicked.connect(self.choose_export_directory)
-        actions.addWidget(self.choose_directory_button)
         self.open_directory_button = QPushButton("打开导出目录")
         self.open_directory_button.clicked.connect(self.open_export_directory)
-        actions.addWidget(self.open_directory_button)
-        actions.addStretch()
-        layout.addLayout(actions)
+        self.export_menu = QPushButton("导出")
+        menu = QMenu(self.export_menu)
+        self.export_menu.setMenu(menu)
+        for item in (self.export_button, self.pdf_button, self.report_button,
+                     self.choose_directory_button, self.open_directory_button):
+            item.setParent(self)
+            item.hide()
+            menu.addAction(item.text(), item.click)
+        menu.aboutToShow.connect(self._update_actions)
+        self.export_menu.setVisible(not self.store.free_test)
+        for item in (self.save_button, self.mark_tested_button, self.save_row_button, options_button, self.export_menu):
+            item.setObjectName("secondary")
+        self.actions.addWidget(self.export_menu)
         self.directory_label = _label(f"导出目录：{self.export_directory}")
-        layout.addWidget(self.directory_label)
-        self.notice = _label("打开整机SN后显示本地测试规则与已有结果；可逐项修改后导出。")
-        self.notice.setAccessibleName("汇总保存与导出状态")
-        layout.addWidget(self.notice)
+        options.addWidget(self.directory_label)
         self._update_actions()
+
+    def enable_ledger(self, sync, recover):
+        """The manufacturing window supplies the existing authenticated sync action."""
+        self.sync_button = QPushButton("同步台账")
+        self.sync_button.setObjectName("primary")
+        self.sync_button.setToolTip("保存当前样品的修改，补传本机记录并取回其他工位已上传的结论。不会发送飞书。")
+        self.sync_button.clicked.connect(sync)
+        self.sync_button.setAccessibleName("保存修改并同步台账")
+        self.recover_button = QPushButton("取回记录…")
+        self.recover_button.setObjectName("secondary")
+        self.recover_button.setToolTip("按 SN 或机器人编号查找原始日志、曲线和附件。已关闭轮次单独查看。")
+        self.recover_button.clicked.connect(recover)
+        self.final_button.setText("提交报告至飞书…")
+        self.reason_edit.setPlaceholderText("改判原因（必填） · 填写复测或更正依据")
+        self.sn_label.setStyleSheet("font-size:16px;font-weight:600;color:#182f52")
+        self.actions.setSpacing(10)
+        self.actions.insertWidget(1, self.sync_button)
+        self.actions.insertWidget(2, self.recover_button)
+        self.more_button = QPushButton("更多")
+        self.more_button.setObjectName("secondary")
+        self.actions.addWidget(self.more_button)
+        menu = QMenu(self.more_button)
+        self.more_button.setMenu(menu)
+        self.save_button.setText("仅保存本机")
+        for widget in (self.save_button, self.upload_button, self.options_button):
+            widget.hide()
+            action = menu.addAction(widget.text(), widget.click)
+            menu.aboutToShow.connect(lambda w=widget, a=action: a.setEnabled(w.isEnabled()))
+        self.export_menu.hide()
+        self.export_menu.menu().setTitle("导出报告")
+        menu.addMenu(self.export_menu.menu())
+
+        # The right-hand editor already includes the source for the selected row.
+        self.table.setHorizontalHeaderLabels(["编号 / 来源ID", "测试项目", "本机结论", "编辑状态", "台账结论"])
+        self.table.setColumnHidden(3, True)
+        self.table.verticalHeader().setDefaultSectionSize(36)
+        self.table.setStyleSheet("""
+            QTableWidget {border:1px solid #dce5f1; gridline-color:#edf2f9;}
+            QTableWidget::item {padding:4px 7px;}
+            QHeaderView::section {padding:8px 7px; color:#456080; font-weight:600; background:#f2f6fc; border:none;}
+        """)
+        bar = QHBoxLayout()
+        self.ledger_status = _label()
+        self.ledger_status.setAccessibleName("当前样品台账同步状态")
+        self.ledger_status.setStyleSheet("color:#435d80; padding:6px 0;")
+        bar.addWidget(self.ledger_status, 1)
+        self.next_conflict = QPushButton("定位冲突")
+        self.next_conflict.setObjectName("secondary")
+        self.next_conflict.clicked.connect(self._locate_conflict)
+        bar.addWidget(self.next_conflict)
+        bar.addWidget(self.show_children)
+        self.layout().insertLayout(1, bar)
+        self.layout().setContentsMargins(8, 6, 8, 6)
+        self.layout().setSpacing(6)
+
+        splitter = self.editor.parentWidget()
+        side = QWidget()
+        side.setObjectName("decision")
+        side.setStyleSheet("QWidget#decision {background:#f6f9fe; border-radius:8px; border:1px solid #dce5f1;}")
+        pane = QVBoxLayout(side)
+        pane.setContentsMargins(15, 12, 15, 12)
+        pane.setSpacing(10)
+        title = QHBoxLayout()
+        self.review_label.setWordWrap(True)
+        self.review_label.setStyleSheet("font-size:15px; font-weight:600; color:#19345b;")
+        title.addWidget(self.review_label, 1)
+        title.addWidget(QLabel("结论"))
+        title.addWidget(self.fields["verdict"])
+        title.addWidget(self.hand_verdict_label)
+        pane.addLayout(title)
+        self.conflict_detail = QPlainTextEdit(readOnly=True)
+        self.conflict_detail.setAccessibleName("所选项目的台账冲突记录")
+        self.conflict_detail.setMaximumHeight(128)
+        pane.addWidget(self.conflict_detail)
+        pane.addWidget(self.reason_edit)
+        self.notice.setStyleSheet("color:#526786; font-size:13px;")
+        pane.addWidget(self.notice)
+        form = self.editor.widget().layout()
+        for i, key in enumerate(("actual_result", "notes", "operator", "criterion", "test_name")):
+            field = self.fields[key]
+            label = form.labelForField(field)
+            form.takeRow(field)
+            form.insertRow(i, label, field)
+        form.insertRow(2, self.mark_tested_button, self.save_row_button)
+        form.setContentsMargins(0, 0, 10, 0)
+        self.editor.setStyleSheet("QScrollArea{border:0;} QScrollArea>QWidget>QWidget{background:transparent;}")
+        pane.addWidget(self.editor)
+        splitter.addWidget(side)
+        splitter.setSizes([550, 540])
+        self.clear_ledger()
+        self._update_actions()
+
+    def set_platform_idle(self, idle):
+        if self._platform_idle != idle:
+            self._platform_idle = idle
+            self._update_upload_actions()
+
+    def clear_ledger(self, message="尚未同步台账。同步后可对照本机和各工位的结论。"):
+        self._ledger_verdicts.clear()
+        self._conflicts.clear()
+        self.ledger_status.setText(message)
+        self.ledger_status.setToolTip("")
+        self._render_ledger()
+
+    def show_ledger(self, ledger):
+        if ledger["sn"] != self.sn or "history_path" in ledger:
+            return
+        rows = ledger["rows"]
+        self._ledger_verdicts = {r["row_key"]: r["original"] if r["applicable"] else "不适用" for r in rows}
+        self._ledger_verdicts.update(ledger.get("subitem_verdicts", {}))
+        # Some robot-only subitems (e.g. each hand) have no separate local editor.
+        # Keep their conflicts visible under the parent, without changing its verdict.
+        conflicts = ledger.get("conflicts", [])
+        local_keys = {r["row_key"] for r in self._rows}
+        self._conflicts = {}
+        for c in conflicts:
+            key = c["row_key"]
+            self._ledger_verdicts[key] = "冲突"
+            target = key if key in local_keys else key.split("/")[0]
+            self._conflicts.setdefault(target, []).append(c)
+        applicable = [r for r in rows if r["applicable"]]
+        passed = sum(r["original"] == "通过" for r in applicable)
+        parts = [f"上次读取 {datetime.now():%H:%M:%S}", f"第 {ledger['cycle_id'].rsplit('#', 1)[-1]} 轮",
+                 f"台账通过 {passed}/{len(applicable)}", f"未上传 {ledger['unsent']} 条"]
+        if conflicts:
+            parts.append(f"冲突 {len(conflicts)} 项（含子项）")
+        different = [r["row_key"] for r in self._rows if r.get("edited")
+                     and self._ledger_verdicts.get(r["row_key"]) not in (r["verdict"], "冲突")]
+        if different:
+            parts.append(f"{len(different)} 项与本机修改不同，请核对")
+        if ledger["cycle_state"] == "CLOSED":
+            parts.append("本轮已关闭")
+        if ledger.get("upload_allowed") is False:
+            parts.append("仅查看，请更新软件后补传")
+        parts.extend(ledger.get("problems", []))
+        if ledger.get("summary_issue"):
+            parts.append(ledger["summary_issue"])
+        backup = ledger.get("backup") or {}
+        if backup.get("complete") is False:
+            parts.append("原件备份不完整，请重试同步")
+        self.ledger_status.setToolTip("\n".join(backup.get("missing", [])))
+        self.ledger_status.setText("  ·  ".join(parts))
+        self._render_ledger()
+        if conflicts:
+            self.notice.setText("点「定位冲突」核对各工位的实测记录，确认后再同步。")
+        elif different:
+            self.notice.setText("本机修改与台账有差异，请先核对两列结论。")
+        elif (not ledger["unsent"] and ledger.get("upload_allowed") and not ledger.get("problems")
+              and ledger["cycle_state"] != "CLOSED" and backup.get("complete") is not False):
+            self.notice.setText("本轮记录已同步。提交报告至飞书需另行确认。")
+
+    def _render_ledger(self):
+        colors = {"通过": "#087955", "不通过": "#b7353c", "冲突": "#a75900", "未测试": "#697f99"}
+        for index, row in enumerate(self._visible_rows):
+            item = self.table.item(index, 4)
+            verdict = self._ledger_verdicts.get(row["row_key"], "—")
+            item.setText(verdict)
+            item.setToolTip("上次同步的台账结论 · " + verdict)
+            for column in (2, 4):
+                cell = self.table.item(index, column)
+                cell.setForeground(QColor(colors.get(cell.text(), "#466483")))
+        self.next_conflict.setVisible(bool(self._conflicts))
+        self._show_conflict()
+
+    def _locate_conflict(self):
+        keys = list(self._conflicts)
+        if not keys:
+            return
+        key = keys[(keys.index(self._selected_key) + 1) % len(keys)] if self._selected_key in keys else keys[0]
+        if "/" in key:
+            self.show_children.setChecked(True)
+        for index, row in enumerate(self._visible_rows):
+            if row["row_key"] == key:
+                self.table.setCurrentCell(index, 0)
+                self.editor.verticalScrollBar().setValue(0)
+                return
+        self.notice.setText(f"{key} 没有独立的本机编辑项，请在「工厂平台」核对原件或复测。")
+
+    def _show_conflict(self):
+        from .desktop_ledger import conflict_details
+
+        items = self._conflicts.get(self._selected_key, [])
+        self.conflict_detail.setVisible(bool(items))
+        self.conflict_detail.setPlainText("\n\n".join(
+            f"{item['row_key']} · {item['reason']}\n{conflict_details(item)}" for item in items))
 
     def set_sn(self, sn):
         """Return false if an in-flight job prevents changing the selected SN."""
         if self.busy or self.closing:
             return False
-        self.sn = str(sn or "").strip()
+        sn = str(sn or "").strip()
+        if self.sync_button and self.sn != sn:
+            self.clear_ledger()
+        self.sn = sn
         self._selected_key = None
-        self.sn_label.setText(f"当前SN：{self.sn or '未选择'}")
+        self.sn_label.setText(f"SN  {self.sn}" if self.sn else "请先在上方选择或打开样品 SN")
         self.refresh()
         return True
 
     def refresh(self):
         if self.busy or self.closing:
-            return
+            return False
+        previous = {r["row_key"]: (r["source_token"], r["edit_token"], r["verdict"])
+                    for r in self._rows if r.get("sample_id") == self.sn}
         try:
             self._rows = self.store.report_rows(self.sn) if self.sn else []
         except Exception as exc:
@@ -269,10 +486,28 @@ class ResultSummaryPanel(QWidget):
             self._rows = []
             self._render_rows()
             self.notice.setText(f"读取本地汇总失败：{exc}。未保存编辑已保留。")
-            return
+            return False
+        changes = [r["row_key"] for r in self._rows if r["row_key"] in previous
+                   and previous[r["row_key"]] != (r["source_token"], r["edit_token"], r["verdict"])]
+        if changes:
+            self.revision += 1
+            if self.sync_button:
+                self._ledger_verdicts.update(dict.fromkeys(changes, "待同步"))
+                self.ledger_status.setText("本机记录已更新，待同步。同步前会自动读取本轮最新记录。")
+            self.results_changed.emit(self.sn)
         self._render_rows()
         pending = len(self._drafts.get(self.sn, {}))
-        self.notice.setText(f"已载入 {len(self._rows)} 项结果；{pending} 项未保存编辑已保留。" if pending else f"已载入 {len(self._rows)} 项结果，可逐项编辑。")
+        if pending:
+            self.notice.setText(f"还有 {pending} 项修改未保存。")
+        elif self.store.free_test:
+            self.notice.setText("选择要修改的项目。自由测试结果只保存在本机。")
+        elif self.sn and self.sync_button:
+            self.notice.setText("修改后点「保存并同步」。发送飞书前会请你确认。")
+        elif self.sn:
+            self.notice.setText("上传结果可选单项或多项。全部测完后，可直接提交整机报告，确认后发往飞书。")
+        else:
+            self.notice.setText("也可以在「本机历史」双击记录打开。")
+        return True
 
     def _row(self):
         return next((row for row in self._rows if row["row_key"] == self._selected_key), None)
@@ -294,6 +529,8 @@ class ResultSummaryPanel(QWidget):
             edited = "未保存" if pending else ("已编辑" if row.get("edited") else "机器人摘要" if row.get("robot_summary") else "来源结果")
             code = row.get("source_id") if row.get("level") == "子项" else row.get("case_code")
             name = ("    " if row.get("level") == "子项" else "") + str(row.get("test_name", ""))
+            if pending and self.sync_button:
+                name += "  · 未保存"
             for column, value in enumerate((code, name, row.get("verdict"), edited, row.get("source_kind"))):
                 item = QTableWidgetItem(str(value or ""))
                 item.setToolTip(str(value or ""))
@@ -305,6 +542,9 @@ class ResultSummaryPanel(QWidget):
         font = self.source_notice.font()
         font.setBold(simulated)
         self.source_notice.setFont(font)
+        self.source_notice.setVisible(simulated or not self.sync_button)
+        if self.sync_button:
+            self._render_ledger()
         if self._visible_rows:
             self.table.selectRow(selected)
             self._selected_key = self._visible_rows[selected]["row_key"]
@@ -325,6 +565,8 @@ class ResultSummaryPanel(QWidget):
 
     def _load_editor(self):
         source = self._row()
+        if self.sync_button:
+            self._show_conflict()
         self._loading = True
         row = self._effective(source) if source else {}
         if source:
@@ -347,7 +589,8 @@ class ResultSummaryPanel(QWidget):
         self.zero_reference_summary.setPlainText(zero_summary)
         self.zero_reference_summary.setVisible(bool(zero_summary))
         verdict = self.fields["verdict"]
-        self.review_label.setText(f"{row['row_key']} · {row['test_name']} · 最终结论" if source else "所选行的最终结论")
+        suffix = "" if self.sync_button else " · 最终结论"
+        self.review_label.setText(f"{row['row_key']} · {row['test_name']}{suffix}" if source else "请先选择项目")
         if self._selected_key == "SYS-009":
             self.identity_label.setText(
                 self.identity_label.text()
@@ -357,7 +600,7 @@ class ResultSummaryPanel(QWidget):
             self.identity_label.setText(self.identity_label.text() + "\n当前无跑步策略且尚未测试时，可将跑步登记为「不适用」。")
         if row.get("child_summary"):
             self.identity_label.setText(self.identity_label.text() + "\n" + row["child_summary"])
-        self.actual_result_label.setText("父项记录（可编辑）" if row.get("child_summary") else "实际测试结果")
+        self.actual_result_label.setText("父项记录（可编辑）" if row.get("child_summary") else "实测记录" if self.sync_button else "实际测试结果")
         hand = row.get("case_code") == "SYS-013"
         verdict.setVisible(not hand)
         self.hand_verdict_label.setVisible(hand)
@@ -385,7 +628,10 @@ class ResultSummaryPanel(QWidget):
         if key == "verdict" and self._not_applicable(row):
             value = "不适用"
         drafts = self._drafts.setdefault(self.sn, {})
-        draft = drafts.setdefault(row["row_key"], {"row_key": row["row_key"], "source_token": row.get("source_token", ""), "edit_token": row.get("edit_token", 0), "fields": {}})
+        draft = drafts.setdefault(row["row_key"], {"row_key": row["row_key"], "source_token": row.get("source_token", ""),
+            "edit_token": row.get("edit_token", 0), "fields": {}, "_base": {k: row.get(k) for k in EDITABLE_FIELDS}})
+        if key == "verdict":
+            draft.pop("reason", None)
         if value == str(row.get(key) or ""):
             draft["fields"].pop(key, None)
         else:
@@ -395,11 +641,31 @@ class ResultSummaryPanel(QWidget):
         index = next((index for index, visible in enumerate(self._visible_rows) if visible["row_key"] == row["row_key"]), -1)
         effective = self._effective(row)
         if index >= 0:
-            self.table.item(index, 1).setText(("    " if row.get("level") == "子项" else "") + str(effective.get("test_name", "")))
+            name = ("    " if row.get("level") == "子项" else "") + str(effective.get("test_name", ""))
+            self.table.item(index, 1).setText(name + ("  · 未保存" if self.sync_button and row["row_key"] in drafts else ""))
             self.table.item(index, 2).setText(str(effective.get("verdict", "")))
             self.table.item(index, 3).setText("未保存" if row["row_key"] in drafts else ("已编辑" if row.get("edited") else "机器人摘要" if row.get("robot_summary") else "来源结果"))
-        self.notice.setText(f"当前SN有 {len(drafts)} 项未保存编辑；原值与每次修改会自动留底。")
+        self.notice.setText(f"有 {len(drafts)} 项修改待保存，可一次保存多项。" if drafts else "没有待保存的修改。")
         self._update_actions()
+
+    def _reason_changed(self, value):
+        draft = self._drafts.get(self.sn, {}).get(self._selected_key)
+        if draft is not None and not self.busy:
+            draft["reason"] = value.strip()
+
+    @staticmethod
+    def reconcile_draft(draft, row):
+        """Rebase identical or independent metadata changes, never changed evidence."""
+        base = draft.pop("_base", None)
+        if not base or draft["source_token"] != row["source_token"] or draft["edit_token"] == row["edit_token"]:
+            return
+        fields = draft["fields"]
+        changed = {k for k, v in base.items() if row.get(k) != v}
+        pending = {k for k, v in fields.items() if row.get(k) != v}
+        if pending and (pending & changed or (changed - {"operator", "notes"} and pending - {"operator", "notes"})):
+            return
+        draft["edit_token"] = row["edit_token"]
+        draft["fields"] = {k: v for k, v in fields.items() if k in pending}
 
     def apply_operator(self):
         name = self.operator_edit.text().strip()
@@ -439,7 +705,7 @@ class ResultSummaryPanel(QWidget):
         note = self.fields["notes"]
         if COMPLETED_NOTE not in note.toPlainText().splitlines():
             note.appendPlainText(COMPLETED_NOTE)
-        self.notice.setText(f"{row['row_key']} 已标记现场测试完成，结论待复核。点击「保存本项复核」生效。")
+        self.notice.setText(f"{row['row_key']} 已标记现场测试完成，结论待复核。点击保存后生效。")
 
     def save_selected(self):
         draft = self._drafts.get(self.sn, {}).get(self._selected_key)
@@ -545,14 +811,23 @@ class ResultSummaryPanel(QWidget):
                     continue
                 row = issues[key][0]
                 draft = dict(draft, source_token=row["source_token"], edit_token=row["edit_token"])
-                if draft.pop("standing_review", None):
-                    draft.pop("reason", None)
+                draft.pop("standing_review", None)
+                draft.pop("reason", None)
                 if action == "latest":
                     draft["fields"] = {}
             selected.append(draft)
         return selected
 
-    def _start_job(self, *, export, station_only=False, report_format=None, selected_drafts=None):
+    def save_then(self, callback):
+        if self.busy or self.closing or not self.sn:
+            return
+        if not self.pending_count(self.sn) and self.station_edit.currentText().strip() == self._station_saved:
+            if self.refresh():
+                callback()
+        else:
+            self._start_job(export=False, after_save=callback)
+
+    def _start_job(self, *, export, station_only=False, report_format=None, selected_drafts=None, after_save=None):
         if self.busy or self.closing or (not self.sn and not station_only):
             return
         station = self.station_edit.currentText().strip()
@@ -562,8 +837,14 @@ class ResultSummaryPanel(QWidget):
             drafts = []
         self._saving_keys = {d["row_key"] for d in drafts}
         partial = not station_only and bool(self._drafts.get(sn, {}).keys() - self._saving_keys)
+        if drafts:
+            self.refresh()
         by_key = {row["row_key"]: row for row in self._rows}
         for draft in drafts:
+            if draft["row_key"] not in by_key:
+                self.notice.setText("找不到对应项目，已保留草稿。请核对样品 SN 和机型。")
+                return
+            self.reconcile_draft(draft, by_key[draft["row_key"]])
             if draft["row_key"] != "SYS-009" or draft.get("standing_review"):
                 continue
             row = by_key["SYS-009"]
@@ -583,7 +864,7 @@ class ResultSummaryPanel(QWidget):
                 draft["standing_review"] = approval
                 draft["reason"] = approval["reason"]
         rejudgments = [draft for draft in drafts if
-            not draft.get("standing_review")
+            not draft.get("standing_review") and not draft.get("reason")
             and by_key[draft["row_key"]].get("verdict") in {"通过", "不通过", "中断"}
             and "verdict" in draft["fields"]
             and draft["fields"]["verdict"] != by_key[draft["row_key"]]["verdict"]]
@@ -607,12 +888,12 @@ class ResultSummaryPanel(QWidget):
 
         job = _SummaryJob(operation)
         self._job = job
-        self._review_request = (sn, drafts, export, report_format)
+        self._review_request = (sn, drafts, export, report_format, after_save)
         self._review_error = None
         self._job_saved = False
         self.busy = True
         self.busy_changed.emit(True)
-        message = "正在保存并导出CSV，请稍候…" if export else "正在保存当前最终版…"
+        message = "正在保存并导出 CSV…" if export else "正在保存修改…"
         self.notice.setText(f"正在生成 {report_format.upper()} 报告及曲线…" if report_format else message)
         self._update_actions()
         job.persisted.connect(self._edits_saved)
@@ -640,7 +921,7 @@ class ResultSummaryPanel(QWidget):
             self.last_export = str(path)
             if not report_format:
                 self.exported.emit(self.last_export)
-        self._job_message = f"已导出：{path}" if path else ("上位机编号已保存。" if station_only else "当前最终版已保存。")
+        self._job_message = f"已导出：{path}" if path else ("上位机编号已保存。" if station_only else "修改已保存到本机。")
         if not station_only and (remaining := self._drafts.get(self.sn)):
             self._job_message = f"已处理 {len(self._saving_keys)} 项；仍有 {len(remaining)} 项草稿待核对，本次未导出。"
 
@@ -661,15 +942,18 @@ class ResultSummaryPanel(QWidget):
         self.notice.setText(getattr(self, "_job_message", "任务已结束。"))
         self._update_actions()
         self.busy_changed.emit(False)
+        sn, drafts, export, report_format, after_save = self._review_request
+        self._review_request = None
         if self._review_error is not None and not self.closing:
             error, self._review_error = self._review_error, None
-            sn, drafts, export, report_format = self._review_request
             if self.sn == sn:
                 selected = self._review_drafts(sn, drafts, error.issues)
                 if selected:
-                    self._start_job(export=export, report_format=report_format, selected_drafts=selected)
+                    self._start_job(export=export, report_format=report_format, selected_drafts=selected, after_save=after_save)
                 else:
                     self.notice.setText("本次未保存，全部待处理草稿仍在当前窗口。")
+        elif after_save and self._job_saved and not self.closing and self.sn == sn and not self.pending_count(sn):
+            after_save()
 
     def _update_actions(self, *_args):
         idle = not self.busy and not self.closing
@@ -683,18 +967,47 @@ class ResultSummaryPanel(QWidget):
         self.table.setEnabled(idle and has_sn)
         self.editor.setEnabled(idle and self._row() is not None)
         row = self._row()
+        draft = self._drafts.get(self.sn, {}).get(self._selected_key, {})
+        changed = draft.get("fields", {}).get("verdict")
+        self.reason_edit.setVisible(bool(row and row["verdict"] in {"通过", "不通过", "中断"} and changed and changed != row["verdict"]))
+        self.reason_edit.setEnabled(idle)
+        self.reason_edit.blockSignals(True)
+        self.reason_edit.setText(draft.get("reason", ""))
+        self.reason_edit.blockSignals(False)
         for key, field in self.fields.items():
             field.setEnabled(bool(idle and row and (row["case_code"] != "SYS-013" or key in {"notes", "operator"})))
         self.mark_tested_button.setEnabled(bool(idle and row and row["case_code"] != "SYS-013"
             and not self._not_applicable(row) and self._effective(row)["verdict"] in {"未测试", "待复核"}))
+        self.mark_tested_button.setVisible(self.mark_tested_button.isEnabled())
         self.save_row_button.setEnabled(idle and self._selected_key in self._drafts.get(self.sn, {}))
         self.discard_button.setEnabled(idle and self._selected_key in self._drafts.get(self.sn, {}))
+        pending = self.pending_count(self.sn)
+        self.save_row_button.setVisible(pending > 1 and self.save_row_button.isEnabled())
+        save_label = "仅保存本机" if self.sync_button else "保存修改"
+        self.save_button.setText(f"{save_label}（{pending}）" if pending else save_label)
         self.save_button.setEnabled(idle and has_sn)
         self.export_button.setEnabled(idle and has_sn)
         self.pdf_button.setEnabled(idle and has_sn and not self.store.free_test)
         self.report_button.setEnabled(idle and has_sn and not self.store.free_test)
         self.choose_directory_button.setEnabled(idle)
         self.open_directory_button.setEnabled(idle and self.export_directory.is_dir())
+        for action, item in zip(self.export_menu.menu().actions(), (self.export_button, self.pdf_button,
+                self.report_button, self.choose_directory_button, self.open_directory_button)):
+            action.setEnabled(item.isEnabled())
+        if self.sync_button:
+            self.sync_button.setText("保存并同步" if pending else "同步记录")
+            if row and not row.get("child_summary"):
+                self.actual_result_label.setText("原始实测" if self._effective(row)["verdict"] != row.get("original_verdict") else "实测记录")
+            self.next_conflict.setEnabled(idle)
+        self._update_upload_actions()
+
+    def _update_upload_actions(self):
+        enabled = bool(self.sn and not self.busy and not self.closing and self._platform_idle)
+        if self.sync_button:
+            self.recover_button.setEnabled(not self.busy and not self.closing and self._platform_idle)
+        for button in (self.sync_button, getattr(self, "upload_button", None), getattr(self, "final_button", None)):
+            if button is not None:
+                button.setEnabled(enabled)
 
     def choose_export_directory(self):
         if self.busy or self.closing:

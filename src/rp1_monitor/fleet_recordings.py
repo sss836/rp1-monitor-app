@@ -131,6 +131,7 @@ class FleetRecorder:
                 "selection_required": robot_id is None and len(entries) > 1,
                 "active_recordings": [s["active"] for s in states if s["active"]],
                 "total_pending_samples": sum(s["pending_samples"] for s in states),
+                "total_pending_stops": sum(s["pending_stops"] for s in states),
                 "legacy_pending_samples": self.legacy.state()["pending_samples"],
             }
 

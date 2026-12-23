@@ -436,6 +436,11 @@ def publish_file(path, target):
         os.link(path, target)
 
 
+def _saved_results(store, sn):
+    return {r["row_key"]: (r["source_token"], r["verdict"], r["edited"])
+            for r in store.report_rows(sn) if r["edited"] or r["verdict"] not in {"未测试", "不适用"}}
+
+
 def merge(store, sn, groups, files):
     from .factory_models import FactorySegmentManifest
     from .factory_store import _validate_database
@@ -486,6 +491,9 @@ def merge(store, sn, groups, files):
     with store.lock:
         with store.db:
             store.db.execute("BEGIN IMMEDIATE")
+            # Several source tables read by insertion order. An older backup must
+            # not become the active result just because it is inserted last.
+            before = _saved_results(store, sn)
             local = read_rows(store, sn)
             for t, group in rows.items():
                 columns = [
@@ -531,6 +539,11 @@ def merge(store, sn, groups, files):
                         f"INSERT INTO {t}({names}) VALUES({args})", [row[k] for k in columns]
                     )
             store.report_identity(sn)
+            if before:
+                after = _saved_results(store, sn)
+                changed = [key for key, value in before.items() if after.get(key) != value]
+                if changed:
+                    raise ValueError("取回记录会改变本机已有结果，已保留本机数据，未合并。请核对 " + "、".join(changed))
     return warnings
 
 

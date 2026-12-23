@@ -157,6 +157,7 @@ class CollectorManager:
     def request_over_ssh(transport, request):
         archive = request["action"] in {"factory-latest", "factory-ledger", "mtbf-journal"}
         limit = (9 if archive else 2) * 1024**2
+        reply_limit = 18 * 1024**2 if request["action"] == "factory-ledger" else limit
         body = json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         if len(body) > limit:
             raise ValueError("采集端管理请求超过上限")
@@ -176,7 +177,8 @@ class CollectorManager:
                     raw_out.extend(channel.recv(65536))
                 if channel.recv_stderr_ready():
                     raw_err.extend(channel.recv_stderr(65536))
-                if len(raw_out) + len(raw_err) > limit:
+                # Ledger replies can include both the event archive and its latest-row view.
+                if len(raw_out) + len(raw_err) > reply_limit:
                     raise ValueError("采集端管理响应超过上限，请检查机器人安装日志")
                 if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready():
                     break

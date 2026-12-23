@@ -117,7 +117,7 @@ def test_launcher_modes_use_user_data_and_pc_cli_without_installing(tmp_path, mo
     environment.pop("RP1_MONITOR_HOME", None)
     result = subprocess.run(["sh", str(script), *([] if mode is None else [mode])], env=environment, capture_output=True, text=True, check=True)
     arguments = result.stdout.splitlines()
-    assert arguments[:3] == ["-m", "rp1_monitor.pc_cli", command]
+    assert arguments[:4] == ["-I", "-m", "rp1_monitor.pc_cli", command]
     assert flag in arguments
     data = tmp_path / "user-data/rp1-monitor-app"
     if mode == "web":

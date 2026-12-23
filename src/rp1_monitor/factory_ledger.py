@@ -45,6 +45,7 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 SN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
 CYCLE = re.compile(r"^(?P<sn>[A-Za-z0-9][A-Za-z0-9_.\-]{0,63})#(?P<n>[1-9][0-9]{0,3})$")
 MAX_SUMMARY_BYTES = 64 * 1024
+MAX_MOTOR_SUMMARY_BYTES = 2 * 1024**2
 MAX_PARENTS = 32
 MAX_EVIDENCE = 64
 MAX_TEXT = 128
@@ -156,7 +157,8 @@ def normalize(raw) -> dict:
         if not isinstance(summary, dict):
             raise LedgerError("ledger_invalid_event", "事件摘要必须是对象")
         body = canonical(summary)
-        if len(body) > MAX_SUMMARY_BYTES or sha256_hex(body) != event["summary_sha256"]:
+        limit = MAX_MOTOR_SUMMARY_BYTES if event["row_key"] in {"SYS-003", "SYS-004"} else MAX_SUMMARY_BYTES
+        if len(body) > limit or sha256_hex(body) != event["summary_sha256"]:
             raise LedgerError("ledger_summary_mismatch", "事件摘要与哈希不符或过大")
     event["event_id"] = compute_id(event)
     if raw.get("event_id") != event["event_id"]:

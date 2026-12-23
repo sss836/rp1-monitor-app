@@ -28,6 +28,11 @@ def test_read_only_blockers_and_idle(monkeypatch, tmp_path):
     execution._running = lambda: False
     win.motor_maintenance_panel.busy = False
     assert preflight(win) == []
+    win.mtbf_panel = Obj(view={"current": {"state": "running"}})
+    assert "MTBF" in preflight(win)[0].reason
+    win.mtbf_panel.view.clear()
+    factory.result_summary._drafts = {"SN": {"SYS-001": {}}}
+    assert "未保存" in preflight(win)[0].reason
 
 
 def test_station_busy_endpoint_reads_maintenance_lock(tmp_path):

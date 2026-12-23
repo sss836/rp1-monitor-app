@@ -42,7 +42,7 @@ class SoftwareUpdateDialog(QDialog):
         updates.addWidget(self.progress)
         for label, method, name in (("检查更新", self.check, "check_button"), ("下载", self.download, "download_button"),
                                     ("取消下载", self.cancel, "cancel_button"), ("安装前检查", self.inspect, "inspect_button"),
-                                    ("复制安装命令", self.copy_command, "copy_button"), ("打开下载目录", self.open_folder, "folder_button")):
+                                    ("复制升级并重开命令", self.copy_command, "copy_button"), ("打开下载目录", self.open_folder, "folder_button")):
             widget = QPushButton(label)
             widget.clicked.connect(method)
             updates.addWidget(widget)
@@ -156,12 +156,14 @@ class SoftwareUpdateDialog(QDialog):
         blockers = preflight(self.window)
         self.copy_button.setEnabled(bool(self.cached and not blockers))
         self.status.setText("\n".join(b.reason + " · " + b.action for b in blockers)
-                            or "关闭上位机 → 在终端粘贴安装命令 → 安装完成后重新打开。")
+                            or "请复制命令，保存并关闭所有工作台，再在桌面终端执行。安装校验成功后会自动打开新版。")
         return not blockers
 
     def copy_command(self):
         if self.cached and self.inspect():
-            QApplication.clipboard().setText(install_command(self.cached))
+            args = getattr(self.window, "_desktop_args", None)
+            QApplication.clipboard().setText(install_command(self.cached, factory=getattr(args, "factory", False)))
+            self.status.setText("命令已复制。请先粘贴到终端，保存并关闭所有工作台后再按回车。安装成功后会自动打开新版。")
 
     def open_folder(self):
         if self.cached:

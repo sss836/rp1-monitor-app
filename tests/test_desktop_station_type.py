@@ -133,6 +133,256 @@ def test_mfg_station_logs_in_to_manufacturing_only_and_shares_every_300_seconds(
         assert values["headers"]["X-RP1-System"] == "MFG"
         assert payload["sharing_interval_seconds"] == 300 and payload["workstation_type"] == "MFG"
         assert payload["source_id"] == "SYNTHETIC-PC" and payload["robots"] == []
+        assert window.share_status.isVisible()
+        window.share_status.click()
+        wait_for(app, lambda: len(service.requests) == 2 and window.share_status.isEnabled())
+        assert service.requests[-1][1] == CENTRAL_PATH + display.installation
+        assert "0 台在线" in window.display_notice.text()
+    finally:
+        close(app, window)
+
+
+def test_current_sn_report_saves_before_review_and_never_switches_owner(app, tmp_path, station_file):  # noqa: F811
+    from test_desktop_ledger import PENDING, ledger
+
+    station_file('workstation_type = "MFG"\nplatform_url = "https://mfg.invalid"\n')
+    service = MockPlatform()
+    service.login_session = {**session(), "system": "MFG", "mfg_roles": ["MFG_OPERATOR"],
+                             "can_submit_factory": True, "can_submit_research": False, "can_review_factory": False}
+    window = open_window(tmp_path, service)
+    try:
+        sign_in(app, window)
+        window.open_local_workbench(9)
+        host = window.factory_panel
+        host.store.set_model_dof("RP1-0001", 24)
+        host.activate_sn("RP1-0001")
+        host.work_tabs.setCurrentIndex(2)
+        summary = host.result_summary
+        book = window.ledger_panel
+        assert [host.work_tabs.isTabVisible(i) for i in range(5)] == [True, False, True, True, False]
+        host.more_data.click()
+        assert all(host.work_tabs.isTabVisible(i) for i in range(5))
+        book.sn.setText("WRONG-SN")
+        calls = []
+
+        def request(action, payload, callback):
+            calls.append((action, payload["sn"], summary.pending_count(payload["sn"])))
+            callback(ledger([PENDING]))
+
+        book._request = request
+        book._ask = lambda _: None
+        summary.fields["notes"].setPlainText("同步前保存")
+        summary.final_button.click()
+        wait_for(app, lambda: not summary.busy)
+        assert calls == [("ledger_sync", "RP1-0001", 0)]
+        assert "未生成报告" in book.status.text()
+        book.table.setCurrentCell(1, 0)
+        book.edit_result.click()
+        assert summary._row()["row_key"] == "SYS-007" and host.work_tabs.currentIndex() == 2
+        summary.fields["notes"].setPlainText("保存在本机")
+        summary.final_button.click()
+        window.session["generation"] += 1
+        wait_for(app, lambda: not summary.busy)
+        assert len(calls) == 1 and "本机" in summary.notice.text()
+    finally:
+        close(app, window)
+
+
+def test_edit_and_sync_in_place_preserves_history_and_isolates_sn(app, tmp_path, station_file):  # noqa: F811
+    from fakes.fake_ledger import LedgerPlatform
+    from test_robot_result_sync import Robot
+
+    from rp1_monitor import ledger_sync
+
+    station_file('workstation_type = "MFG"\nplatform_url = "https://mfg.invalid"\n')
+    service = MockPlatform()
+    service.login_session = {**session(), "system": "MFG", "can_submit_factory": True}
+    window = open_window(tmp_path, service)
+    try:
+        sign_in(app, window)
+        window.open_local_workbench(9)
+        host, sn = window.factory_panel, "SYNTHETIC-28"
+        summary = host.result_summary
+        host.store.set_model_dof(sn, 28)
+        Robot(sn).sync(host.store)
+        host.store.save_estop_pairing(sn, "fail")
+        host.activate_sn(sn)
+        host.work_tabs.setCurrentIndex(2)
+        window.ledger_panel.sn.setText("OTHER-SN")
+        fake = LedgerPlatform()
+        operation = service.operation
+
+        def run(action, payload):
+            if action != "ledger_sync":
+                return operation(action, payload)
+            service.calls.append((action, payload))
+            ledger_sync.record_local(host.store, payload["sn"])
+            return {"ledger": ledger_sync.sync_backend(host.store, fake, payload["sn"])}
+
+        service.operation = run
+        index = next(i for i, row in enumerate(summary._visible_rows) if row["row_key"] == "SYS-012")
+        summary.table.setCurrentCell(index, 0)
+        assert summary.sync_button.isVisible()
+        summary.sync_button.click()
+        wait_for(app, lambda: window.platform_worker is None)
+        assert summary.table.item(index, 4).text() == "不通过"
+        summary.fields["verdict"].setCurrentText("通过")
+        summary.reason_edit.setText("模拟复测改判")
+        assert summary.sync_button.text() == "保存并同步"
+        assert summary.table.item(index, 4).text() == "不通过"
+        summary.sync_button.click()
+        wait_for(app, lambda: not summary.busy and window.platform_worker is None)
+        assert window.platform_stack.currentWidget() is window.local_workbench
+        assert host.work_tabs.currentIndex() == 2 and summary.table.currentRow() == index
+        assert not summary.pending_count(sn)
+        assert summary.table.item(index, 4).text() == "通过"
+        assert host.workbench.case_items["SYS-012"].text(1).startswith("通过")
+        assert "当前结论 · 通过" in host.estop_pairing_note.text()
+        assert "不通过" in host.estop_pairing_history.item(0, 1).text()
+        assert "原始实测" in summary.actual_result_label.text()
+        assert "未上传 0 条" in summary.ledger_status.text()
+        assert [e["verdict"] for e in fake.events.values() if e["row_key"] == "SYS-012"] == ["不通过", "通过"]
+        assert [(a, p["sn"]) for a, p in service.calls if a.startswith("ledger_")] == [("ledger_sync", sn)] * 2
+        summary.fields["verdict"].setCurrentText("不通过")
+        summary.reason_edit.setText("再次复核")
+        summary.save_button.click()
+        wait_for(app, lambda: not summary.busy)
+        assert summary.table.item(index, 4).text() == "待同步"
+        assert window.ledger_panel.ledger is None and "已更新" in window.ledger_panel.status.text()
+        host.work_tabs.setCurrentWidget(host.local_records)
+        wait_for(app, lambda: not host.busy and bool(host.local_records.data))
+        assert "不通过 1" in host.local_records.grid.item(0, 5).text()
+        host.activate_sn("OTHER-SN")
+        assert summary.table.item(index, 4).text() == "—" and "尚未同步" in summary.ledger_status.text()
+    finally:
+        close(app, window)
+
+
+def test_inline_sync_shows_child_conflict_and_drops_stale_responses(app, tmp_path, station_file):  # noqa: F811
+    from test_desktop_ledger import ledger
+
+    station_file('workstation_type = "MFG"\nplatform_url = "https://mfg.invalid"\n')
+    service = MockPlatform()
+    service.login_session = {**session(), "system": "MFG", "can_submit_factory": True}
+    window = open_window(tmp_path, service)
+    try:
+        sign_in(app, window)
+        window.open_local_workbench(9)
+        host = window.factory_panel
+        host.activate_sn("RP1-0001")
+        host.work_tabs.setCurrentIndex(2)
+        summary = host.result_summary
+        key = "SYS-001/RP003"
+        blocker = {"row_key": key, "reason": "请核对各工位记录"}
+        data = ledger(blockers=[blocker])
+        data["ledger"]["conflicts"] = [dict(blocker, heads=[
+            dict(origin="PC-01", event_id="a", operator="", verdict="不通过", actual_result="复测前"),
+            dict(origin="PC-02", event_id="b", operator="", verdict="通过", actual_result="复测后"),
+        ])]
+        service.replies["ledger_sync"] = data
+        summary.sync_button.click()
+        wait_for(app, lambda: window.platform_worker is None)
+        assert "冲突 1 项" in summary.ledger_status.text()
+        summary.next_conflict.click()
+        assert summary._selected_key == key and summary.show_children.isChecked()
+        assert summary.table.item(summary.table.currentRow(), 4).text() == "冲突"
+        assert all(s in summary.conflict_detail.toPlainText() for s in ("PC-01", "PC-02", "复测前", "复测后"))
+        assert not summary.pending_count(host.sn)
+
+        service.replies["ledger_sync"] = NativePlatformError("network_error")
+        summary.sync_button.click()
+        wait_for(app, lambda: window.platform_worker is None)
+        assert "未确认同步" in summary.ledger_status.text() and not summary.conflict_detail.toPlainText()
+        assert summary.sync_button.isEnabled()
+
+        service.replies["ledger_sync"] = data
+        service.block_action = "ledger_sync"
+        summary.sync_button.click()
+        assert not summary.sync_button.isEnabled()
+        wait_for(app, service.entered.is_set)
+        host.activate_sn("RP1-0002")
+        service.release.set()
+        wait_for(app, lambda: window.platform_worker is None)
+        assert "尚未同步" in summary.ledger_status.text() and summary.next_conflict.isHidden()
+        assert not summary.conflict_detail.toPlainText()
+        assert not any(a == "ledger_final_submit" for a, _ in service.calls)
+    finally:
+        close(app, window)
+
+
+def test_inline_sync_requires_saved_decision_and_same_login(app, tmp_path, station_file, monkeypatch):  # noqa: F811
+    from PySide6.QtWidgets import QInputDialog
+    from test_desktop_ledger import ledger
+
+    station_file('workstation_type = "MFG"\nplatform_url = "https://mfg.invalid"\n')
+    service = MockPlatform()
+    service.login_session = {**session(), "system": "MFG", "can_submit_factory": True}
+    window = open_window(tmp_path, service)
+    try:
+        sign_in(app, window)
+        window.open_local_workbench(9)
+        host, sn = window.factory_panel, "RP1-0001"
+        host.store.save_estop_pairing(sn, "fail")
+        host.activate_sn(sn)
+        host.work_tabs.setCurrentIndex(2)
+        summary = host.result_summary
+        index = next(i for i, row in enumerate(summary._visible_rows) if row["row_key"] == "SYS-012")
+        summary.table.setCurrentCell(index, 0)
+        summary.fields["verdict"].setCurrentText("通过")
+        monkeypatch.setattr(QInputDialog, "getText", lambda *_: ("", False))
+        summary.sync_button.click()
+        assert summary.pending_count(sn) == 1 and "请填写原因" in summary.notice.text()
+        assert not any(a == "ledger_sync" for a, _ in service.calls)
+        summary.reason_edit.setText("模拟复测")
+        service.replies["ledger_sync"] = ledger()
+        service.block_action = "ledger_sync"
+        app.processEvents()
+        wait_for(app, lambda: window.platform_worker is None)
+        summary.sync_button.click()
+        wait_for(app, service.entered.is_set)
+        service.current_session["generation"] += 1
+        service.release.set()
+        wait_for(app, lambda: not summary.busy and window.platform_worker is None)
+        assert not summary.pending_count(sn) and summary._row()["verdict"] == "通过"
+        assert "未确认同步" in summary.ledger_status.text()
+        assert window.ledger_panel.ledger is None and summary.table.item(index, 4).text() == "—"
+    finally:
+        close(app, window)
+
+
+def test_inline_recovery_and_explicit_final_confirmation(app, tmp_path, station_file, monkeypatch):  # noqa: F811
+    from PySide6.QtWidgets import QInputDialog
+    from test_desktop_ledger import ledger
+
+    station_file('workstation_type = "MFG"\nplatform_url = "https://mfg.invalid"\n')
+    service = MockPlatform()
+    service.login_session = {**session(), "system": "MFG", "can_submit_factory": True}
+    window = open_window(tmp_path, service)
+    try:
+        sign_in(app, window)
+        window.open_local_workbench(9)
+        host, sn = window.factory_panel, "RP1-0001"
+        host.activate_sn(sn)
+        host.work_tabs.setCurrentIndex(2)
+        summary = host.result_summary
+        service.replies["ledger_find"] = {"items": [dict(sn=sn, n=1, backups=1, state="OPEN")]}
+        service.replies["ledger_recover"] = ledger()
+        service.replies["ledger_recover"]["ledger"].update(recovered=2)
+        monkeypatch.setattr(QInputDialog, "getText", lambda *a, **kw: (kw["text"], True))
+        monkeypatch.setattr(QInputDialog, "getItem", lambda *a: (a[3][0], True))
+        app.processEvents()
+        wait_for(app, lambda: window.platform_worker is None)
+        summary.recover_button.click()
+        wait_for(app, lambda: "已取回并校验" in summary.notice.text() and window.platform_worker is None)
+        assert window.platform_stack.currentWidget() is window.local_workbench
+        assert host.sn == sn and not summary.pending_count(sn)
+        service.replies["ledger_sync"] = ledger()
+        service.replies["ledger_final_submit"] = {"receipt": {"revision": 1, "overall": "通过"}}
+        window.ledger_panel._ask = lambda _: ([], "")
+        summary.final_button.click()
+        wait_for(app, lambda: "已受理" in window.ledger_panel.status.text() and window.platform_worker is None)
+        assert [a for a, _ in service.calls if a.startswith("ledger_")] == [
+            "ledger_find", "ledger_recover", "ledger_sync", "ledger_final_submit"]
     finally:
         close(app, window)
 
@@ -151,6 +401,7 @@ def test_rd_station_logs_in_to_research_only_with_research_nav_and_10_second_pre
     window = open_window(tmp_path, service)
     try:
         assert window.workstation_type == "RD" and window.factory_panel.store.workstation_type == "RD"
+        assert window.factory_panel.result_summary.sync_button is None
         assert_no_station_switch(window)
         assert window.station_label.text().startswith("研发工位（RD）· 登录研发可靠性平台 · 由 ")
         assert window.username_edit.placeholderText() == "研发账号"

@@ -1147,6 +1147,16 @@ def _apply_report_edits(store, sn, edits, *, current=None):
         # Keep a full append-only before/after audit in the same transaction.
         merged = {field: current[key][field] for field in EDITABLE_FIELDS}
         merged.update(fields)
+        if changed_verdict:
+            # Only replace the exact generated confirmation. Operator prose and the
+            # immutable before/after audit must retain the original observations.
+            markers = {"本项人工确认：通过。", "本项人工确认：不通过。"}
+            lines = merged["notes"].splitlines()
+            if any(line in markers for line in lines):
+                lines = [line for line in lines if line not in markers]
+                if merged["verdict"] in {"通过", "不通过"}:
+                    lines.append(f"本项人工确认：{merged['verdict']}。")
+                merged["notes"] = "\n".join(lines)
         if key == "SYS-010/running":
             previous = current[key]
             if merged["verdict"] == "不适用":

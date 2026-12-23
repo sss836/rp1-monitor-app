@@ -38,6 +38,7 @@ FAULT_TEXT = 300
 ROBOT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MAX_DATA_BYTES = 16 * 1024
+MAX_COPY_BYTES = (1 << 63) - 1  # File offsets and SQLite receipt lengths are signed int64.
 STALE_AFTER = timedelta(minutes=15)
 
 

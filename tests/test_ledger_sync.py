@@ -68,6 +68,40 @@ def verdicts(store):
     return {row["row_key"]: row["original"] for row in ledger_sync.status(store, SN)["rows"]}
 
 
+def test_stale_local_entry_never_replaces_a_newer_result_and_unseen_heads_conflict(desks):
+    a, b = desks
+    platform = Platform()
+    new = entry("SYS-007", "new", "通过", "2026-12-10T13:40:00+08:00")
+    stale = entry("SYS-007", "stale", "不通过")
+    ledger_sync.record_entries(a, SN, [new], origin="A", operator="")
+    assert not ledger_sync.record_entries(a, SN, [stale], origin="A", operator="")
+    assert verdicts(a)["SYS-007"] == "通过"
+    ledger_sync.sync_backend(a, platform, SN)
+    ledger_sync.sync_backend(b, platform, SN, upload=False)
+    # Even when only the remote hash is available, reading it at upload time is not consent.
+    saved = ledger_sync.record_entries(b, SN, [stale], origin="B", operator="", seen_ids=set())
+    assert not saved[0]["parents"]
+    assert ledger_sync.sync_backend(b, platform, SN)["conflicts"][0]["row_key"] == "SYS-007"
+
+
+def test_correction_missing_from_platform_blocks_report_even_after_review(desks):
+    a, _ = desks
+    platform = Platform()
+    a.save_estop_pairing(SN, "fail")
+    ledger_sync.record_entries(a, SN, [entry("SYS-012", "first", "不通过")], origin="A", operator="")
+    before = ledger_sync.sync_backend(a, platform, SN)
+    assert not ledger_sync.local_review_issue(a, before)
+    row = next(r for r in a.report_rows(SN) if r["row_key"] == "SYS-012")
+    a.save_report_edits(SN, [dict(row_key="SYS-012", source_token=row["source_token"],
+                                  fields={"verdict": "通过"}, reason="模拟复核")])
+    with pytest.raises(ledger_sync.LedgerSyncError, match="SYS-012 本机改判"):
+        ledger_sync.final_submit(a, platform, SN, expected=ledger_sync.review_basis(before), acknowledged=[])
+    assert not platform.submissions
+    correction = entry("SYS-012", "second", "通过", "2026-12-10T13:40:00+08:00")
+    ledger_sync.record_entries(a, SN, [correction], origin="A", operator="")
+    assert not ledger_sync.local_review_issue(a, ledger_sync.sync_backend(a, platform, SN))
+
+
 def test_any_desktop_reads_the_robot_and_retests_extend_history(tmp_path, monkeypatch, desks):
     a, b = desks
     robot = Robot(tmp_path / "robot", monkeypatch)
@@ -317,13 +351,16 @@ def test_concurrent_measurements_including_subitems_require_a_causal_retest(desk
         ledger_sync.sync_backend(desk, platform, SN)
     state = ledger_sync.sync_backend(a, platform, SN)
     assert [r["row_key"] for r in state["conflicts"]] == ["SYS-009", "SYS-001/RP003"]
+    assert state["subitem_verdicts"]["SYS-001/RP003"] == "冲突"
     assert {r["verdict"] for r in state["conflicts"][0]["heads"]} == {"不通过", "通过"}
     assert {r["row_key"]: r for r in state["rows"]}["SYS-009"]["display"] == "待裁决"
     with pytest.raises(ledger_sync.LedgerSyncError, match="冲突"):
         ledger_sync.final_submit(a, platform, SN, acknowledged=[])
     ledger_sync.record_entries(a, SN, [entry("SYS-009", "resolve", "通过", kind="ros2"),
                                        entry("SYS-001/RP003", "resolve-x", "通过")], origin="A", operator="")
-    assert not ledger_sync.sync_backend(a, platform, SN)["conflicts"]
+    resolved = ledger_sync.sync_backend(a, platform, SN)
+    assert not resolved["conflicts"]
+    assert resolved["subitem_verdicts"]["SYS-001/RP003"] == "通过"
 
 
 def test_incomplete_ack_does_not_mark_sent_and_recovery_locks_domain(desks, monkeypatch):
@@ -376,7 +413,8 @@ def test_conflict_fetch_is_selective_read_only_and_keeps_both_heads(desks):
     a, b = desks
     platform = Platform()
     pending = entry("SYS-004", "pending", "待复核", kind="ros2")
-    pending["row"]["notes"] = "核对参数"
+    pending["row"]["notes"] = "核对参数" * 1100
+    pending["row"]["actual_result"] = "电机参数" * 2800 + "末台 PnE7A=93"
     ledger_sync.record_entries(a, SN, [pending, entry("SYS-002", "other", "通过")], origin="A", operator="")
     ledger_sync.sync_backend(a, platform, SN)
     ledger_sync.record_entries(b, SN, [entry("SYS-004", "pass", "通过", kind="ros2")], origin="B", operator="")
@@ -392,7 +430,8 @@ def test_conflict_fetch_is_selective_read_only_and_keeps_both_heads(desks):
     assert restored["readiness"]["hard_blockers"] == state["readiness"]["hard_blockers"]
     heads = restored["conflicts"][0]["heads"]
     assert {head["verdict"] for head in heads} == {"待复核", "通过"}
-    assert {head["notes"] for head in heads} == {"核对参数", ""}
+    assert {head["notes"] for head in heads} == {pending["row"]["notes"], ""}
+    assert {head["actual_result"] for head in heads} == {pending["row"]["actual_result"], "记录"}
     assert all(head["observed_at"] == pending["observed_at"] and not head["needs_summary"] for head in heads)
     assert ledger_sync.restore_conflict_summaries(b, platform, restored) == restored
     assert len(platform.calls) == 1 and platform.calls[0][0] == "GET"
@@ -536,6 +575,131 @@ def sync_desk(store, robot, exchange=None):
         return remote.main(dict(request, action="factory-latest", robot_id=context["robot_id"]), _home=robot.home)
 
     return synchronize(store, CONTEXT, exchange=latest, ledger_exchange=exchange or robot.exchange)[0]
+
+
+@pytest.mark.parametrize("dof", [24, 28])
+def test_motor_details_round_trip_through_robot_ledger_and_export(tmp_path, monkeypatch, desks, dof):
+    import csv
+    import io
+    import json
+    from uuid import uuid4
+
+    from test_motor_profile import MockMotor
+
+    from rp1_monitor import motor_parameters_remote as params
+    from rp1_monitor.factory_result_summary import build_result_csv
+    from rp1_monitor.robot_result_sync import _entries
+
+    first, second = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    for desk in desks:
+        desk.set_model_dof(SN, dof)
+    sync_desk(first, robot)
+    monkeypatch.setattr(params, "guard_processes", lambda: None)
+    profile = params.default_profile()
+    targets = [dict(address=f"can{i // 7}/{i % 7 + 1}", model=1, motor_id=i % 7 + 1, interface=f"can{i // 7}")
+               for i in range(dof)]
+    bus = MockMotor(params.model_defaults(1))
+    result = params.read_all(targets, "a" * 64, "b" * 64, bus, extended=True, profile=profile)
+    assert not bus.writes
+    identity = dict(robot_id=CONTEXT["robot_id"], dof=dof, request_id=str(uuid4()))
+    request = dict(identity, operation="check", selected=[], expected_digest="", profile=profile)
+    result.update(identity, state="checked", observed_at="2026-12-20T12:00:00Z")
+    receipt = tmp_path / f"{identity['request_id']}-{uuid4()}.json"
+    receipt.write_text(json.dumps(dict(sn=SN, request=request, result=result)))
+    first.add_attachment(SN, 1, receipt)
+    expected = {r["row_key"]: r for r in first.report_rows(SN)}
+    actual = expected["SYS-004"]["actual_result"]
+    assert len(actual) > 8000 and actual.count("CAN_TIMEOUT ") == dof
+    assert actual.count("扩展项实测") == actual.count("PnE7A=") == dof
+    assert len(expected["SYS-004"]["criterion_source"]) > 256
+
+    # Seed the old schema-1 view and both caches with a cut copy that sorts *after* the full ID.
+    full = next(e for e in _entries(first, SN, "RP-1") if e["row_key"] == "SYS-004")
+    legacy = dict(full, record_id="f" * 64, row=dict(full["row"],
+                  actual_result=actual[:3990] + "…（摘要已截短）",
+                  criterion_source=expected["SYS-004"]["criterion_source"][:246] + "…（摘要已截短）"))
+    remote.main(dict(action="factory-latest", robot_id="RP-1", sn=SN, entries=[legacy]), _home=robot.home)
+    sync_desk(second, robot)
+    assert next(r for r in second.report_rows(SN) if r["row_key"] == "SYS-004")["actual_result"].endswith("摘要已截短）")
+    sync_desk(first, robot)
+    # An old workstation retry must not downgrade the full row.
+    latest = remote.main(dict(action="factory-latest", robot_id="RP-1", sn=SN, entries=[legacy]), _home=robot.home)
+    assert next(e for e in latest["entries"] if e["row_key"] == "SYS-004") == full
+    sync_desk(second, robot)
+    imported = {r["row_key"]: r for r in second.report_rows(SN)}
+    csv_rows = list(csv.reader(io.StringIO(build_result_csv(second, SN).decode("utf-8-sig"))))
+    for key in ("SYS-003", "SYS-004"):
+        for field in ("actual_result", "criterion", "criterion_source", "notes", "verdict"):
+            assert imported[key][field] == expected[key][field]
+        assert expected[key]["actual_result"] in next(r for r in csv_rows if key in r)
+    from pathlib import Path
+
+    html = Path(second.export_test_report(SN, tmp_path / "reports")).read_text()
+    assert html.count("扩展项实测") == dof and f"{targets[-1]['address']} 扩展项实测" in html
+    assert "摘要已截短" not in html
+    ledger = ledger_sync.status(second, SN)
+    assert next(r for r in ledger["rows"] if r["row_key"] == "SYS-004")["actual_result"] == actual
+    platform = Platform()
+    ledger_sync.sync_backend(second, platform, SN)
+    assert any((e.get("summary") or {}).get("entry") == full for e in platform.events.values())
+    assert any((e.get("summary") or {}).get("entry") == legacy for e in platform.events.values())
+    before = len(ledger_sync.local_events(first, SN))
+    sync_desk(first, robot)
+    assert len(ledger_sync.local_events(first, SN)) == before
+
+
+@pytest.mark.parametrize("retested", [False, True])
+def test_motor_backfill_only_replaces_the_matching_live_receipt(desks, retested):
+    from rp1_monitor.robot_result_sync import legacy_motor_id
+
+    first, second = desks
+    full = entry("SYS-004", "new", "通过", kind="ros2")
+    full["row"]["actual_result"] = "逐台参数" * 2800
+    old = dict(full, record_id=legacy_motor_id(full), row=remote.legacy_summary_fields(full["row"]))
+    assert old["record_id"] and old["row"]["actual_result"].endswith("摘要已截短）")
+    original, = ledger_sync.record_entries(first, SN, [old], origin="PC-01", operator="")
+    other, = ledger_sync.record_entries(first if retested else second, SN, [
+        entry("SYS-004", "other", "不通过", "2026-12-10T09:00:00+08:00", kind="ros2")
+    ], origin="PC-02", operator="")
+    if not retested:
+        ledger_sync.save_events(first, [other])
+    created = ledger_sync.record_entries(first, SN, [full], origin="PC-01", operator="")
+    if retested:
+        assert not created
+        assert verdicts(first)["SYS-004"] == "不通过"
+    else:
+        assert created[0]["parents"] == [original["event_id"]]
+        heads = ledger_sync.status(first, SN)["conflicts"][0]["heads"]
+        assert {h["event_id"] for h in heads} == {created[0]["event_id"], other["event_id"]}
+
+
+def test_long_motor_record_survives_legacy_limits_and_byte_budget_is_checked(tmp_path, monkeypatch, desks):
+    from rp1_monitor.factory_bridge import read_result_csv
+    from rp1_monitor.robot_result_sync import is_pending
+
+    first, second = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    sync_desk(first, robot)
+    current = next(r for r in first.report_rows(SN) if r["row_key"] == "SYS-003")
+    detail = "固件结果" * 50000 + "最后一台"
+    first.save_report_edits(SN, [dict(row_key="SYS-003", source_token=current["source_token"],
+                                      fields={"actual_result": detail, "verdict": "待复核"})])
+    sync_desk(first, robot)
+    sync_desk(second, robot)
+    assert next(r for r in second.report_rows(SN) if r["row_key"] == "SYS-003")["actual_result"] == detail
+    assert next(r for r in ledger_sync.status(second, SN)["rows"] if r["row_key"] == "SYS-003")["actual_result"] == detail
+    _, _, rows = read_result_csv(second.export_result_summary(SN, tmp_path / "export"))
+    assert next(row for row in rows if row[7] == "SYS-003")[13] == detail
+    previous = ledger_sync.local_events(first, SN)
+    detail = "固件结果" * 180000 + "最后一台"
+    first.save_report_edits(SN, [dict(row_key="SYS-003", source_token=current["source_token"],
+                                      fields={"actual_result": detail})])
+    with pytest.raises(ValueError, match="SYS-003.*2 MiB.*未同步"):
+        sync_desk(first, robot)
+    assert is_pending(first, SN)
+    assert next(r for r in first.report_rows(SN) if r["row_key"] == "SYS-003")["actual_result"] == detail
+    assert ledger_sync.local_events(first, SN) == previous
 
 
 def test_wireless_history_round_trip_and_reimage(tmp_path, monkeypatch, desks):

@@ -86,7 +86,7 @@ class NativePlatformError(BridgeError):
             "factory_final_verdict_required": "请在本机核对所选项目及子项。适用项须填写通过或不通过，机型不适用项须标明不适用，再重新提交。",
             "factory_csv_changed_since_preview": "结果CSV与核实预览时的SHA256不同；未创建上传任务，请重新预览核实。",
             "csv_file_required": "请选择原17列整机结果CSV文件，文件名须以.csv结尾。",
-            "invalid_17_column_csv": "结果文件须保持原17列顺序，最多1000行数据，每字段不超过65536字符；未上传。",
+            "invalid_17_column_csv": "请核对原17列顺序和长度。最多1000行，电机实测、标准和备注每栏最多2097152字符，其他栏最多65536字符。未上传。",
             "invalid_utf8_csv": "无法按UTF-8读取原CSV，或CSV引号格式无效；请重新用原导出功能生成文件。",
             "csv_single_sn_required": "一个结果CSV须对应一个非空、明确且一致的样品SN；未上传。",
             "csv_single_model_required": "一个结果CSV须对应同一实际24轴或28轴机型；未上传。",

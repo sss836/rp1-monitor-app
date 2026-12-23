@@ -10,6 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 import httpx
 
 from . import factory_traceability as trace
+from .collector_runtime import MOTOR_RESULT_KEYS, legacy_summary_fields, prefer_latest
 from .deploy_policy import station_headers
 from .factory_client import FactoryClient, FactoryClientError, _local_url
 from .factory_result_summary import VERDICTS, report_rows
@@ -58,19 +59,30 @@ def _input_times(items, attachments):
                 yield attachments[item]
 
 
+def _record_id(timestamp, data):
+    identity = json.dumps([timestamp, data], sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+    return hashlib.sha256(identity).hexdigest()
+
+
+def legacy_motor_id(entry):
+    """Identify the old cut version of this exact measurement, even on a hash-only ledger."""
+    if entry["row_key"] in MOTOR_RESULT_KEYS:
+        previous = legacy_summary_fields(entry["row"])
+        if previous != entry["row"]:
+            return _record_id(entry["observed_at"], previous)
+    return None
+
+
 def _entry(sn, robot_id, dof, row, stamp):
     if not stamp or row["source_kind"] not in _SOURCES or row["verdict"] == "未测试":
         return None
     data = {key: row[key] for key in _FIELDS if key in row}
-    for key in _FIELDS:
-        limit = 4000 if key in {"actual_result", "criterion", "notes", "soc_summary"} else 256
-        if key in data and len(data[key]) > limit:
-            data[key] = data[key][:limit - 10] + "…（摘要已截短）"
+    if row["row_key"] not in MOTOR_RESULT_KEYS:
+        data = legacy_summary_fields(data)
     data.update(sample_id=sn, robot_id=robot_id, model_dof=dof, row_key=row["row_key"])
     timestamp = stamp.isoformat()
-    identity = json.dumps([timestamp, data], sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
     return dict(row_key=row["row_key"], observed_at=timestamp,
-                record_id=hashlib.sha256(identity).hexdigest(), row=data)
+                record_id=_record_id(timestamp, data), row=data)
 
 
 def source_clocks(store, sn):
@@ -151,7 +163,7 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
     motion = _motion_matches(row, inputs, remote) if remote else []
     same_observation = (motion and local and not row["edited"]
                         and max(times) == _utc(remote["row"].get("ended_at")))
-    if remote and (not local or _rank(remote) > _rank(local) or same_observation):
+    if remote and (not local or _newer(remote, local) or same_observation):
         prior_token = _remote_source(store, sn, row, remote, motion)
         local = None
         if edit and edit["source_token"] in {row["source_token"], prior_token} and last_edit:
@@ -163,13 +175,14 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
 
 
 def _remember(store, sn, remote):
+    cached = dict(store.db.execute("SELECT row_key,payload FROM robot_result_cache WHERE sn=?", (sn,)))
     for key, entry in remote.items():
+        if key in cached and not _newer(entry, json.loads(cached[key])):
+            continue
         stamp, record_id = _rank(entry)
         store.db.execute("""INSERT INTO robot_result_cache VALUES (?,?,?,?,?)
             ON CONFLICT(sn,row_key) DO UPDATE SET observed_at=excluded.observed_at,
-            record_id=excluded.record_id,payload=excluded.payload
-            WHERE (excluded.observed_at,excluded.record_id) >
-                  (robot_result_cache.observed_at,robot_result_cache.record_id)""",
+            record_id=excluded.record_id,payload=excluded.payload""",
             (sn, key, stamp.isoformat(), record_id, trace.encoded(entry)))
 
 
@@ -242,6 +255,14 @@ def _entries(store, sn, robot_id):
             entry = _entry(sn, robot_id, dof, child, _utc(zero["saved_at"]))
             if entry:
                 entries.append(entry)
+    # The ledger limits the whole UTF-8 envelope. Never mark a cut motor record as synced.
+    from .factory_ledger import MAX_MOTOR_SUMMARY_BYTES, canonical
+
+    for entry in entries:
+        if (entry["row_key"] in MOTOR_RESULT_KEYS
+                and len(canonical({"entry": entry})) > MAX_MOTOR_SUMMARY_BYTES):
+            raise ValueError(f"{entry['row_key']} 电机记录超过台账单项 {MAX_MOTOR_SUMMARY_BYTES // 1024**2} MiB 上限，"
+                             "本次未同步。完整记录保留在本机，请导出原件核对。")
     return entries
 
 
@@ -322,6 +343,10 @@ def _rank(entry):
     return stamp, entry["record_id"]
 
 
+def _newer(entry, previous):
+    return prefer_latest(entry, _rank(entry), previous, _rank(previous))
+
+
 def _validate(result, robot_id, expected_sn=None):
     if not isinstance(result, dict) or result.get("robot_id") != robot_id or "sn" not in result:
         raise ValueError("机器人最新记录回执身份不符")
@@ -377,12 +402,12 @@ def synchronize(store, context, *, exchange=station_exchange, ledger_exchange=No
     # changes pending until the robot and collector agree on the same sample again.
     if ledger["state"] in {"identity_conflict", "needs_identity", "cycle_behind"}:
         return dict(result, ledger=ledger), version
-    changes = [e for e in local if e["row_key"] not in remote or _rank(e) > _rank(remote[e["row_key"]])]
+    changes = [e for e in local if e["row_key"] not in remote or _newer(e, remote[e["row_key"]])]
     if changes:
         result = exchange(context, sn=sn, entries=changes)
         remote = _validate(result, robot_id, sn)
         for e in changes:
-            if e["row_key"] not in remote or _rank(remote[e["row_key"]]) < _rank(e):
+            if e["row_key"] not in remote or _newer(e, remote[e["row_key"]]):
                 raise ValueError("机器人尚未确认最新记录，等待重试")
     with store.lock, store.db:
         store.db.execute("BEGIN IMMEDIATE")

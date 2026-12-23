@@ -727,7 +727,9 @@ class FactoryWorkbench(QWidget):
                 bucket = {"通过":"passed", "不通过":"failed", "未测试":"missing"}.get(verdict, "review")
                 counts["simulated" if simulated else bucket] += 1
             text = "未测" if verdict == "未测试" else verdict
-            if row.get("robot_summary"):
+            if row.get("edited") and verdict != row.get("original_verdict"):
+                text += " · 改判"
+            elif row.get("robot_summary"):
                 text += " · 机器人"
             if simulated:
                 text += " · 模拟"
@@ -744,12 +746,12 @@ class FactoryWorkbench(QWidget):
                 self.motor_confirmation_labels[code].setText(f"已保存人工结论：{verdict}。" if confirmed else "人工复核：尚未确认。")
             if code in self.evidence_labels:
                 summary = actual or "尚未记录结果。"
-                if code in ("SYS-005", "SYS-001") and verdict in {"通过", "不通过"} and row.get("edited"):
-                    summary = f"本次人工结论 · {verdict}\n原始记录 · {summary}"
+                if row.get("edited") and verdict != row.get("original_verdict"):
+                    summary = f"本次人工结论 · {verdict}\n实测记录（保留改判前的观察）\n{summary}"
                 if code == "SYS-005" and row.get("robot_summary"):
                     self.host.calibration_confirmation_note.setText(
                         "机器人已记录标定流程完成，请按现场验收结果选择结论。" if row.get("calibration_completed") and verdict == "待复核"
-                        else "机器人标定记录 · " + verdict)
+                        else "当前标定结论 · " + verdict)
                 if row.get("soc_summary"):
                     summary = row["soc_summary"] + "\n" + summary
                 if code == "SYS-013" and not self.host.sn:

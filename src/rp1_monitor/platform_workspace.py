@@ -431,14 +431,18 @@ class NativePlatformService:
                     restored = ledger_sync.restore_summaries(store, self.client, sn, review["basis"]["cycle_id"])
                     return {"restored": restored, "ledger": ledger_sync.status(store, sn)}
                 observer_issues = []
-                if action == "ledger_sync" and p.get("observer"):
+                cycle = ledger_sync.current_cycle(store, sn)[0]
+                seen = {e["event_id"] for e in ledger_sync.local_events(store, sn, cycle)}
+                # A read failure stops the operation before converting or sending local rows.
+                latest = ledger_sync.sync_backend(store, self.client, sn, owner=owner, upload=False)
+                if action == "ledger_sync" and p.get("observer") and latest["cycle_state"] != "CLOSED":
                     try:
-                        ledger_sync.sync_backend(store, self.client, sn, owner=owner, upload=False)
                         ledger_evidence.guard_cycle(store, sn, ledger_sync.current_cycle(store, sn)[0])
                         observer_issues = ledger_evidence.collect_robot(store, sn, p["observer"])
                     except (ValueError, OSError):
                         observer_issues = [ledger_evidence.incident("未核对机器人记录，请确认采集连接和样品身份")]
-                ledger_sync.record_local(store, sn)
+                if latest["cycle_state"] != "CLOSED":
+                    ledger_sync.record_local(store, sn, seen_ids=seen)
                 if action == "ledger_sync":
                     self._ledger_review = None
                     allowed = not self.upload_refused and (not self.update_check or self.update_check.upload_allowed)
@@ -471,6 +475,10 @@ class NativePlatformService:
                         ledger_sync.remember_status(store, sn, "backup", backup)
                         state["backup"] = backup
                     state["last_sync"] = ledger_sync.last_status(store, sn)
+                    if not state["problems"] and not state["readiness"]["hard_blockers"]:
+                        issue = ledger_sync.local_review_issue(store, state)
+                        if issue:
+                            state["problems"].append(issue)
                     state["upload_allowed"] = bool(allowed)
                     state["archives"] = ledger_sync.local_archives(store, sn, owner, self.client.base_url)
                     state["review_token"] = uuid4().hex

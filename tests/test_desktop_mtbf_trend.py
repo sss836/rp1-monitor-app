@@ -1,4 +1,4 @@
-"""Chart payloads are bounded and scoped to validated, visible MTBF segments."""
+"""Chart payloads include all checkpoints of validated, visible MTBF segments."""
 
 from contextlib import closing
 
@@ -22,12 +22,12 @@ def test_trend_shows_real_checkpoints_only(tmp_path):
         assert not sync._checkpoint_series(store, [dict(row, event_digest="outdated")])[SEGMENT]
 
 
-def test_trend_bounds_large_histories_without_losing_total(tmp_path):
+def test_trend_keeps_start_of_runs_longer_than_ten_hours(tmp_path):
     with closing(FactoryStore(tmp_path)) as store:
         sync.ensure(store)
         sync.save_events(store, run_events(SEGMENT, minutes=625))
         view = sync.view(store, robot_id=ROBOT)
         points = view["checkpoint_series"][SEGMENT]
-        assert len(points) == 120
-        assert points[0]["seconds"] == 6 * 300
+        assert len(points) == 125
+        assert points[0]["seconds"] == 300
         assert points[-1]["seconds"] == view["latest"]["duration_seconds"] == 625 * 60

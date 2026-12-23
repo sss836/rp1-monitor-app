@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS mtbf_status (
 BATCH = 256
 ROBOT_PAGE = 2000
 PLATFORM_PAGE = 1000
+# Sealing a long run includes checkpointing SQLite and hashing the complete file on the robot.
+SEAL_TIMEOUT = 600
 RUNS_PATH = "/api/v1/mtbf/runs"
 BASE = "/api/v1/mtbf-runs"
 RUN_FIELDS = ("segment_id", "robot_id", "source_kind", "sn", "plan_code", "action", "scene", "operator", "station")
@@ -181,8 +183,8 @@ class RobotMtbfClient(FactoryClient):
         identifier = str(UUID(str(identifier)))
         if kind not in {"incident", "run"} or not core.HEX64.fullmatch(expected or ""):
             raise ValueError("缺少取证编号或摘要")
-        if type(length) is not int or not 0 < length <= 2 << 30:
-            raise ValueError("只支持不超过 2 GiB 的单个文件")
+        if type(length) is not int or not 0 < length <= core.MAX_COPY_BYTES:
+            raise ValueError("文件清单长度无效")
         incident = kind == "incident"
         directory.mkdir(mode=0o700, exist_ok=True)
         if (directory.is_symlink() or directory.stat().st_mode & 0o077
@@ -196,6 +198,8 @@ class RobotMtbfClient(FactoryClient):
         if target.exists():
             check = hashlib.sha256()
             with target.open("rb") as local:
+                if os.fstat(local.fileno()).st_size != length:
+                    raise ValueError("本地原件长度与设备清单不一致，已保留原文件")
                 for block in iter(lambda: local.read(262144), b""):
                     check.update(block)
             if check.hexdigest() == expected:
@@ -226,13 +230,17 @@ class RobotMtbfClient(FactoryClient):
                 digest = hashlib.sha256()
                 for block in iter(lambda: stream.read(262144), b""):
                     digest.update(block)
-                headers = {"Accept-Encoding": "identity"}
-                if size:
-                    headers["Range"] = f"bytes={size}-"
-                deadline = time.monotonic() + 110
-                if size < length:
+                # Bound idle reads, not total elapsed time. Re-probe before resuming a broken stream.
+                for attempt in range(3):
+                    if size == length:
+                        break
+                    if attempt:
+                        self._probe(client)
+                    headers = {"Accept-Encoding": "identity"}
+                    if size:
+                        headers["Range"] = f"bytes={size}-"
                     try:
-                        with client.stream("GET", url, headers=headers) as response:
+                        with client.stream("GET", url, headers=headers, timeout=httpx.Timeout(10, read=60)) as response:
                             self._status(response)
                             if response.status_code == 206:
                                 if response.headers.get("Content-Range") != f"bytes {size}-{length-1}/{length}":
@@ -247,13 +255,14 @@ class RobotMtbfClient(FactoryClient):
                             for block in response.iter_bytes(65536):
                                 if size + len(block) > length:
                                     raise ValueError("设备文件超出清单大小，未保存")
-                                if time.monotonic() > deadline:
-                                    raise ValueError("本次传输已超时，请再次点击下载以续传")
                                 stream.write(block)
                                 digest.update(block)
                                 size += len(block)
+                        if size == length or incident:
+                            break
                     except httpx.HTTPError as exc:
-                        raise ValueError("连接中断，已保留未核验片段，请连接原机器人后重试") from exc
+                        if attempt == 2:
+                            raise ValueError("连接中断，已保留未核验片段，请连接原机器人后重试") from exc
                     finally:
                         stream.flush()
                         os.fsync(fd)
@@ -286,7 +295,7 @@ class RobotMtbfClient(FactoryClient):
                 self._check_identity(item)
                 if (str(UUID(str(item.get("incident_id")))) != item["incident_id"]
                         or not core.HEX64.fullmatch(item.get("sha256") or "")
-                        or type(item.get("bytes")) is not int or not 0 < item["bytes"] <= 2 << 30):
+                        or type(item.get("bytes")) is not int or not 0 < item["bytes"] <= core.MAX_COPY_BYTES):
                     raise FactoryClientError("取证目录缺少身份或完整性信息")
             return {"robot_id":robot_id, "items":data["items"], "offset":offset, "total":data["total"]}
 
@@ -330,7 +339,8 @@ class RobotMtbfClient(FactoryClient):
                 except MtbfSyncError as error:
                     raise FactoryClientError(error.message, 409) from None
             path = f"{RUNS_PATH}/{identifier}/end"
-            result = self._run(self._json(client, "POST", path, json={"reason": reason}), identifier)
+            result = self._run(self._json(client, "POST", path, json={"reason": reason},
+                                          timeout=httpx.Timeout(10, read=SEAL_TIMEOUT)), identifier)
             if result["state"] == "recording" or result.get("ended_at") is None:
                 raise FactoryClientError("采集端尚未确认运行段结束；请同步后核对", 409)
             return result
@@ -380,7 +390,13 @@ def station_journal(context, body):
 
 
 def station_runs(context, body):
-    return _station(context, "/api/v1/station/mtbf-runs", body, 130 if body.get("op") == "save" else 20)
+    # The local station responds only after streaming, hashing and fsync of the entire file.
+    timeout = 20
+    if body.get("op") == "save":
+        timeout = httpx.Timeout(20, read=None)
+    elif body.get("op") == "end":
+        timeout = SEAL_TIMEOUT + 60
+    return _station(context, "/api/v1/station/mtbf-runs", body, timeout)
 
 
 def ensure(store):
@@ -883,7 +899,7 @@ def remember_copy(store, robot_id, request, receipt):
 
 
 def _checkpoint_series(store, rows):
-    """Read the latest 120 real summaries per visible segment, outside the GUI.
+    """Read all saved checkpoints of each visible segment in sequence, outside the GUI.
 
     A changed or invalidated projection is not joined to newer measurements.
     Existing records, sync payloads and calculations remain unchanged.
@@ -900,9 +916,9 @@ def _checkpoint_series(store, rows):
                 "WHERE e.segment_id=? AND e.robot_id=? AND e.plan_code=? "
                 "AND json_extract(p.summary,'$.event_digest')=? "
                 "AND json_extract(e.payload,'$.kind') IN ('checkpoint','ended') "
-                "ORDER BY json_extract(e.payload,'$.sequence') DESC LIMIT 120",
-                (segment, row["robot_id"], row["plan_code"], row["event_digest"])).fetchall()
-            series[segment] = [{"seconds": elapsed, **json.loads(key)} for elapsed, key in reversed(samples)]
+                "ORDER BY json_extract(e.payload,'$.sequence')",
+                (segment, row["robot_id"], row["plan_code"], row["event_digest"]))
+            series[segment] = [{"seconds": elapsed, **json.loads(key)} for elapsed, key in samples]
     return series
 
 

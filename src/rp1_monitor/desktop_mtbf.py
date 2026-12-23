@@ -1202,7 +1202,7 @@ class MtbfPanel(QWidget):
         self.chart.reset(points)
         self.chart.setVisible(bool(points))
         self.trend_mode.setEnabled(bool(points))
-        self.chart_caption.setText("按已记录时长显示累计检查点（时:分） · 最多显示最近 120 点"
+        self.chart_caption.setText(f"本段全部趋势点（时:分） · 共 {len(points)} 点"
                                    if points else "暂无可用检查点。同步后选择运行段查看。")
         self.trend_heading.setText(("所选运行段" if selected else "最新运行段") + "趋势" +
                                    ("  ·  " + segment[:8] if segment else ""))

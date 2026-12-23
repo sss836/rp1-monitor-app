@@ -27,6 +27,8 @@ def test_update_controls_and_clipboard(ui, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr("rp1_monitor.update_preflight.pending_desktop_workers", lambda: [])
     dialog.copy_command()
     assert str(path) in QApplication.clipboard().text()
+    assert "rp1_monitor.update_commands" in QApplication.clipboard().text()
+    assert "自动打开新版" in dialog.status.text()
 
 
 def test_second_workbench_process_blocks_copy_and_exit_restores_it(ui, tmp_path, monkeypatch):  # noqa: F811

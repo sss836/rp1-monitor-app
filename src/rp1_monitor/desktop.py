@@ -1036,6 +1036,10 @@ class MonitorWindow(QMainWindow):
             if not current():
                 return
             self.update_station_connections(state, preferred)
+            from . import __version__
+
+            if state.get("mode") == "local_station" and state.get("app_version") != __version__ and hasattr(self, "platform_notice"):
+                self.platform_notice.setText("工位后台版本与窗口不一致，已保留原有连接。请完成记录、断开后台连接并关闭全部工作台，再打开新版。")
             self.connect_button.setEnabled(True)
             if not attach:
                 self.connection_label.setText("后台连接列表已只读刷新；本窗口预览保持不变")

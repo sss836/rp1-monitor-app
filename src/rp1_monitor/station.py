@@ -6,6 +6,8 @@ import json
 import logging
 import os
 import secrets
+import select as io_select
+import signal
 import socket
 import subprocess
 import sys
@@ -24,10 +26,12 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import select
 
+from . import __version__
 from .backend import BackendSettings, create_app
 from .cli import private_write
 from .logging_setup import add_database_secret, configure, new_incident, registry, scrub
 from .models import DeviceRegistration, PreviewFrame, RobotId
+from .mtbf_events import MAX_COPY_BYTES
 from .relay import RelaySettings, create_relay_app, read_json
 from .ssh_transport import (
     HostKeyChanged,
@@ -133,7 +137,7 @@ class MtbfRunRequest(NativeRobotRequest):
     offset: int = Field(default=0, ge=0)
     copy_kind: Literal["incident", "run"] | None = None
     sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    length: int | None = Field(default=None, ge=1, le=2 << 30)
+    length: int | None = Field(default=None, ge=1, le=MAX_COPY_BYTES)
     run: dict | None = Field(default=None, max_length=9)
     segment_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
     reason: Literal["normal", "interrupted"] = "normal"
@@ -914,7 +918,7 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
 
     @app.get("/api/v1/station", dependencies=[Depends(reader)])
     def state(robot_id: RobotId | None = None):
-        return {**manager.status(robot_id), "recording": recorder.state(robot_id)}
+        return {**manager.status(robot_id), "recording": recorder.state(robot_id), "app_version": __version__}
 
     def failure(action, code, status, message, robot_id=""):
         incident = new_incident()
@@ -1106,33 +1110,90 @@ def rotate_startup_log(path, limit=20 * 1024 * 1024, backups=5):
                 source.replace(path.with_suffix(f".log.{index}"))
 
 
+def _station_lock_owner(directory):
+    lock = (directory / "station.lock").stat()
+    target = (os.major(lock.st_dev), os.minor(lock.st_dev), lock.st_ino)
+    for line in Path("/proc/locks").read_text().splitlines():
+        fields = line.split()
+        if fields[1:4] == ["FLOCK", "ADVISORY", "WRITE"]:
+            major, minor, inode = fields[5].split(":")
+            if (int(major, 16), int(minor, 16), int(inode)) == target:
+                return int(fields[4])
+    return None
+
+
+def _replace_idle_station(directory, port, probe):
+    """Graceful exit only for our own idle, lock-holding station, including pre-version builds."""
+    from .software_update import release_version
+    from .update_commands import station_idle
+    from .workbench_activity import legacy_desktop_is_open
+
+    pid = _station_lock_owner(directory)
+    if not pid or pid <= 1:
+        return False
+    process = Path("/proc") / str(pid)
+    handle = os.pidfd_open(pid)
+    try:
+        args = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        expected = [b"-m", b"rp1_monitor", b"station", b"--state-dir", os.fsencode(directory),
+                    b"--port", str(port).encode()]
+        interpreter = os.fsencode(sys.executable)
+        if (process.stat().st_uid != os.getuid() or not (process / "exe").samefile(sys.executable)
+                or args not in ([interpreter, *expected], [interpreter, b"-I", *expected])
+                or _station_lock_owner(directory) != pid or legacy_desktop_is_open()):
+            return False
+        state = probe()
+        if not state or not station_idle(state):
+            return False
+        version = state.get("app_version")
+        if version is not None and release_version(version) >= release_version(__version__):
+            return False
+        if _station_lock_owner(directory) != pid:
+            return False
+        signal.pidfd_send_signal(handle, signal.SIGTERM)
+        return bool(io_select.select([handle], [], [], 8)[0])
+    finally:
+        os.close(handle)
+
+
 def ensure_station(directory, port=DEFAULT_PORT):
     directory = prepare_state(directory)
     url = f"http://127.0.0.1:{port}"
     viewer = (directory / "viewer-token.txt").read_text().strip()
 
-    def ready():
+    def probe():
         try:
             with httpx.Client(timeout=0.5, trust_env=False) as client:
                 response = client.get(url + "/api/v1/station", headers={"Authorization": f"Bearer {viewer}"})
                 if response.status_code != 200:
                     raise ValueError("快捷连接端口被其他服务占用，请指定空闲端口")
-                return response.json().get("mode") == "local_station"
+                state = response.json()
+                if state.get("mode") != "local_station":
+                    raise ValueError("快捷连接端口未返回本机工位状态")
+                return state
         except (httpx.ConnectError, httpx.TimeoutException):
-            return False
+            return None
 
-    if ready():
-        return url, directory / "viewer-token.txt"
+    state = probe()
+    if state:
+        if state.get("app_version") == __version__:
+            return url, directory / "viewer-token.txt"
+        from .update_commands import station_idle
+
+        # Preserve live sessions and their disconnect controls. The desktop shows the mismatch.
+        if not station_idle(state) or not _replace_idle_station(directory, port, probe):
+            logging.getLogger("rp1.station").warning("station.upgrade_pending")
+            return url, directory / "viewer-token.txt"
     rotate_startup_log(directory / "station.log")
     with (directory / "station.log").open("ab") as log:
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         process = subprocess.Popen(
-            [sys.executable, "-m", "rp1_monitor", "station", "--state-dir", str(directory), "--port", str(port)],
+            [sys.executable, "-I", "-m", "rp1_monitor", "station", "--state-dir", str(directory), "--port", str(port)],
             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, env=env,
             cwd=directory,
         )
     for _ in range(60):
-        if ready():
+        if (state := probe()) and state.get("app_version") == __version__:
             return url, directory / "viewer-token.txt"
         if process.poll() is not None:
             raise ValueError("快捷连接后台启动失败，请查看专用目录station.log")

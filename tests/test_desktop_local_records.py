@@ -60,6 +60,59 @@ def test_missing_station_uses_stable_desktop_id_without_changing_settings(tmp_pa
         app.processEvents()
 
 
+def test_save_change_and_upload_current_sample_without_selecting_history(tmp_path, monkeypatch):
+    import time
+    from contextlib import closing
+
+    from PySide6.QtWidgets import QDialog, QInputDialog
+
+    from rp1_monitor.desktop_result_summary import ResultSummaryPanel
+    from rp1_monitor.factory_store import FactoryStore
+
+    app = QApplication.instance() or QApplication([])
+    with closing(FactoryStore(tmp_path / "private")) as store:
+        sn = "SYNTHETIC-REVIEW"
+        store.set_model_dof(sn, 24)
+        store.save_estop_pairing(sn, "fail")
+        summary = ResultSummaryPanel(store)
+        summary.set_sn(sn)
+        host = Mock(store=store, sn=sn, result_summary=summary, busy=False, closing=False)
+        host.robot_results._connection.return_value = (None, None)
+        host._job.side_effect = lambda prepare, confirm: confirm(prepare())
+        page = LocalRecordsPage(host)
+        page.session = {"can_submit_factory": True, "generation": 3, "system": "MFG"}
+        page.request = Mock()
+        seen = []
+
+        def preview(dialog):
+            (record, item), = dialog.entries
+            row = next(r for r in item["rows"] if r["case_code"] == "SYS-012")
+            seen.append((record.sn, row["verdict"]))
+            return QDialog.DialogCode.Rejected
+
+        monkeypatch.setattr(BatchVerification, "exec", preview)
+        monkeypatch.setattr(QInputDialog, "getText", Mock(side_effect=AssertionError("no repeated reason prompt")))
+        i = next(i for i in range(summary.table.rowCount()) if summary.table.item(i, 0).text() == "SYS-012")
+        summary.table.setCurrentCell(i, 0)
+        summary.fields["verdict"].setCurrentText("通过")
+        assert not summary.reason_edit.isHidden()
+        summary.reason_edit.setText("人工更正依据")
+        page.submit_current()
+        deadline = time.monotonic() + 5
+        while summary.busy and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(.005)
+        assert seen == [(sn, "通过")]
+        assert summary.pending_count(sn) == 0 and "已取消上传" in summary.notice.text()
+        assert store.db.execute("SELECT reason FROM report_edit_history WHERE sn=?", (sn,)).fetchone()[0] == "人工更正依据"
+        page.submit_current()
+        assert seen == [(sn, "通过")] * 2
+        assert store.db.execute("SELECT COUNT(*) FROM report_edit_history WHERE sn=?", (sn,)).fetchone()[0] == 1
+        page.request.assert_not_called()
+        summary.close()
+        page.close()
+
+
 def test_upload_with_review_draft_requires_choice(monkeypatch):
     from PySide6.QtWidgets import QMessageBox
 

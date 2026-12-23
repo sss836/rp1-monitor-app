@@ -24,6 +24,45 @@ from rp1_monitor.desktop_result_summary import ResultSummaryPanel
 from rp1_monitor.factory_store import FactoryStore
 
 
+def test_independent_edits_merge_but_conflicting_notes_keep_draft_and_block_upload(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    sn = "SYNTHETIC-MERGE"
+    with closing(FactoryStore(tmp_path / "factory")) as store:
+        store.save_estop_pairing(sn, "fail")
+        panel = ResultSummaryPanel(store)
+        panel.set_sn(sn)
+        index = next(i for i in range(panel.table.rowCount()) if panel.table.item(i, 0).text() == "SYS-012")
+        panel.table.setCurrentCell(index, 0)
+        saved, conflicts = [], []
+        monkeypatch.setattr(panel, "_review_drafts", lambda sn, drafts, issues: conflicts.append(set(issues)))
+
+        def other_edit(**fields):
+            row = panel._row()
+            store.save_report_edits(sn, [dict(row_key=row["row_key"], source_token=row["source_token"],
+                                               edit_token=row["edit_token"], fields=fields)])
+            panel.save_then(lambda: saved.append(sn))
+            deadline = time.monotonic() + 5
+            while panel.busy and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(.005)
+            assert not panel.busy
+
+        panel.fields["notes"].setPlainText("保留我的备注")
+        other_edit(operator="其他窗口")
+        assert panel._row()["operator"] == "其他窗口" and panel._row()["notes"] == "保留我的备注"
+        assert saved == [sn] and conflicts == []
+        panel.fields["notes"].setPlainText("两个窗口一致")
+        other_edit(notes="两个窗口一致")
+        assert saved == [sn, sn] and conflicts == []
+        assert store.db.execute("SELECT count(*) FROM report_edit_history").fetchone()[0] == 3
+        panel.fields["notes"].setPlainText("我的草稿")
+        other_edit(notes="另一个修改")
+        assert saved == [sn, sn] and conflicts == [{"SYS-012"}]
+        assert panel.pending_count(sn) == 1 and panel.fields["notes"].toPlainText() == "我的草稿"
+        assert panel._row()["notes"] == "另一个修改"
+        panel.close()
+
+
 def test_save_final_version_includes_a_pending_legacy_zero_review(tmp_path):
     from uuid import uuid4
 

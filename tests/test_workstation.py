@@ -50,7 +50,11 @@ def test_pages_share_workspace_and_browser_cannot_connect_robot(tmp_path, path):
         assert client.get("/api/v1/station").status_code == 401
         response = client.get(path)
         assert response.status_code == 200
-        assert client.get("/api/v1/station").status_code == 200
+        from rp1_monitor import __version__
+        from rp1_monitor.update_commands import station_idle
+
+        state = client.get("/api/v1/station").json()
+        assert state["app_version"] == __version__ and station_idle(state)
         assert client.post("/api/v1/station/disconnect", headers={"Origin": "http://127.0.0.1:18980"}).status_code == 403
         markup = Markup()
         markup.feed(response.text)

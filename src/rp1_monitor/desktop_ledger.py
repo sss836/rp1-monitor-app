@@ -34,6 +34,21 @@ ROBOT_STATES = {
 }
 
 
+def conflict_details(conflict, *, can_restore=False):
+    lines = []
+    for e in conflict["heads"]:
+        lines.append(f"{e['origin']}  ·  {e['operator'] or '自动测量'}  ·  {e['verdict']}  ·  {e['event_id'][:16]}")
+        if e.get("observed_at"):
+            lines.append(f"原记录时间 {e['observed_at']}")
+        if e.get("needs_summary"):
+            lines.append("缺少实测摘要，可点「取回摘要」重试。" if can_restore else "实测摘要未取回，请联系原工位核对。")
+        if e.get("notes"):
+            lines.append(f"备注　{e['notes']}")
+        if e.get("actual_result"):
+            lines.append(e["actual_result"])
+    return "\n".join(lines)
+
+
 def _label(value, name="cardHint"):
     widget = QLabel(str(value))
     widget.setObjectName(name)
@@ -81,7 +96,7 @@ class LedgerReminderDialog(QDialog):
 
     def __init__(self, ledger, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("确认全部测试完成并上传")
+        self.setWindowTitle("核对整机报告并提交飞书")
         self.setModal(True)
         self.setMinimumWidth(560)
         pending = ledger["readiness"]["pending"]
@@ -110,7 +125,7 @@ class LedgerReminderDialog(QDialog):
             scroll.setWidget(options)
             layout.addWidget(scroll, 1)
             for item in pending:
-                check = QCheckBox(f"{item['row_key']} {item['name']}（本机结论：{item['verdict']}）")
+                check = QCheckBox(f"{item['row_key']} {item['name']}（台账结论：{item['verdict']}）")
                 check.toggled.connect(self._update)
                 self.checks[item["row_key"]] = check
                 choices.addWidget(check)
@@ -125,7 +140,7 @@ class LedgerReminderDialog(QDialog):
         layout.addWidget(self.note)
         buttons = QDialogButtonBox()
         self.back = buttons.addButton("返回复测" if pending else "返回", QDialogButtonBox.ButtonRole.RejectRole)
-        self.proceed = buttons.addButton("仍生成报告" if pending else "生成报告并发布飞书",
+        self.proceed = buttons.addButton("带未通过项生成报告并发布飞书" if pending else "生成报告并发布飞书",
                                          QDialogButtonBox.ButtonRole.AcceptRole)
         self.back.setDefault(True)
         self.back.setAutoDefault(True)
@@ -151,6 +166,7 @@ class LedgerPanel(QWidget):
     def __init__(self, request, current_sn, parent=None, *, ask=None):
         super().__init__(parent)
         self._request = request
+        self.before_sync = None
         self._current_sn = current_sn
         self._ask = ask or (lambda ledger: self._ask_dialog(ledger))
         self.ledger = None
@@ -159,7 +175,7 @@ class LedgerPanel(QWidget):
         self._available = True
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(_label("同步台账合并当前轮次的结论。取回原件用于恢复日志和附件。最终确认后才生成报告并发送飞书。"))
+        layout.addWidget(_label("同步记录会先读取本轮台账。取回记录可找回原件。提交报告至飞书前需确认。"))
         row = QHBoxLayout()
         self.sn = QLineEdit()
         self.sn.setAccessibleName("台账整机SN")
@@ -168,14 +184,16 @@ class LedgerPanel(QWidget):
         self.view_history = QPushButton("打开历史报告")
         self.view_history.clicked.connect(self.open_history)
         self.view_history.hide()
-        self.recover = QPushButton("取回原件")
+        self.recover = QPushButton("取回记录…")
         self.recover.setToolTip("按机器人编号或整机 SN 查找已备份的原始日志、曲线、附件和历史记录。")
         self.recover.clicked.connect(self.find_backup)
         self.on_recovered = None
-        self.sync_button = QPushButton("同步台账")
+        self.sync_button = QPushButton("同步记录")
+        self.sync_button.setObjectName("secondary")
+        self.recover.setObjectName("secondary")
         self.sync_button.setToolTip("拉取其他工位已上传的结论，补传当前 SN 待上传的记录，不发送飞书。")
         self.sync_button.clicked.connect(self.sync)
-        self.final_button = QPushButton("全部测试完成并上传")
+        self.final_button = QPushButton("提交报告至飞书…")
         self.final_button.setObjectName("primary")
         self.final_button.clicked.connect(self.finish)
         row.addWidget(self.sn, 1)
@@ -197,6 +215,9 @@ class LedgerPanel(QWidget):
         tools = QHBoxLayout()
         self.needs_attention = QCheckBox("只看待处理")
         self.needs_attention.toggled.connect(self._filter)
+        self.edit_result = QPushButton("返回修改所选项")
+        self.edit_result.setObjectName("secondary")
+        self.edit_result.hide()
         self.restore = QPushButton("取回摘要")
         self.restore.clicked.connect(self._restore)
         self.restore.hide()
@@ -206,12 +227,13 @@ class LedgerPanel(QWidget):
         tools.addWidget(self.needs_attention)
         tools.addWidget(self.view_history)
         tools.addStretch(1)
+        tools.addWidget(self.edit_result)
         tools.addWidget(self.restore)
         tools.addWidget(self.evidence)
         layout.addLayout(tools)
         self.table = QTableWidget(0, 4)
         self.table.setAccessibleName("整机测试台账")
-        self.table.setHorizontalHeaderLabels(("项目", "本机合并结论", "报告显示", "说明"))
+        self.table.setHorizontalHeaderLabels(("项目", "台账结论", "报告显示", "说明"))
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
@@ -229,7 +251,7 @@ class LedgerPanel(QWidget):
 
     def set_available(self, enabled):
         self._available = enabled
-        for widget in (self.sn, self.sync_button, self.recover, self.final_button, self.restore, self.evidence):
+        for widget in (self.sn, self.sync_button, self.recover, self.final_button, self.restore, self.evidence, self.edit_result):
             widget.setEnabled(enabled)
 
     def selected_sn(self):
@@ -257,13 +279,15 @@ class LedgerPanel(QWidget):
             return
         options = [f"{r['sn']} · {r.get('robot_id') or '编号未登记'} · 第 {r['n']} 轮 · "
                    f"{STATES.get(r['state'], r['state'])} · {r['backups']} 份备份" for r in rows]
-        label, ok = QInputDialog.getItem(self, "取回整机记录", "选择 SN 和轮次，已关闭轮次单独保存", options, 0, False)
+        label, ok = QInputDialog.getItem(self, "取回整机记录", "选择 SN 和轮次。已关闭轮次单独查看，保留本机已有结论。", options, 0, False)
         if not ok:
+            self.status.setText("已取消取回记录。")
             return
         row = rows[options.index(label)]
         if not row["backups"]:
             self.status.setText("本轮仅有台账摘要，请在原测试电脑同步原件。")
             return
+        self.status.setText(f"正在取回 {row['sn']} 第 {row['n']} 轮的原件…")
         self._request("ledger_recover", {"sn":row["sn"],"n":row["n"]}, self.recovered)
 
     def recovered(self, value):
@@ -279,18 +303,24 @@ class LedgerPanel(QWidget):
             "".join("\n"+n for n in result.get("recovery_notes",[])))
 
     def sync(self):
-        sn = self.selected_sn()
-        if not sn:
-            self.status.setText("请先填写整机 SN。")
-            return
-        self._request("ledger_sync", {"sn": sn}, self.show_ledger)
+        self._sync_for(self.show_ledger)
 
     def finish(self):
+        self._sync_for(self._review)
+
+    def _sync_for(self, done):
         sn = self.selected_sn()
         if not sn:
             self.status.setText("请先填写整机 SN。")
             return
-        self._request("ledger_sync", {"sn": sn}, self._review)
+        def start():
+            if self.selected_sn() == sn and self._available:
+                self.status.setText(f"正在同步 {sn}，请稍候…")
+                self._request("ledger_sync", {"sn": sn}, done)
+        if self.before_sync:
+            self.before_sync(sn, start)
+        else:
+            start()
 
     def _review(self, value):
         self.show_ledger(value)
@@ -354,6 +384,7 @@ class LedgerPanel(QWidget):
         self.view_history.hide()
         self._rows = []
         self.table.setRowCount(0)
+        self.edit_result.hide()
         self.inspection.clear()
         self.inspection.hide()
         self.details.clear()
@@ -443,17 +474,7 @@ class LedgerPanel(QWidget):
         line = self._rows[index]
         detail = [f"{line['row_key']}  ·  {line['name']}"]
         if line.get("conflict"):
-            for e in line["conflict"]["heads"]:
-                detail.append(f"{e['origin']}  ·  {e['operator'] or '自动测量'}  ·  {e['verdict']}  ·  {e['event_id'][:16]}")
-                if e.get("observed_at"):
-                    detail.append(f"原记录时间 {e['observed_at']}")
-                if e.get("needs_summary"):
-                    detail.append("实测摘要未取回，请联系原工位核对。" if self.restore.isHidden()
-                                  else "缺少实测摘要，可点「取回摘要」重试。")
-                if e.get("notes"):
-                    detail.append(f"备注　{e['notes']}")
-                if e.get("actual_result"):
-                    detail.append(e["actual_result"])
+            detail.append(conflict_details(line["conflict"], can_restore=not self.restore.isHidden()))
         elif line.get("head"):
             detail.append(f"来源 {line.get('source_station') or '—'}  ·  事件 {line['head'][:16]}")
             if line.get("actual_result"):
@@ -530,6 +551,7 @@ class LedgerPanel(QWidget):
         warnings = {item["row_key"]: item["warning"] for item in ledger.get("warnings", ())}
         conflicts = {item["row_key"]: item for item in ledger.get("conflicts", [])}
         self._rows = [dict(r) for r in ledger["rows"]]
+        self.edit_result.setVisible(bool(self._rows and ledger["cycle_state"] != "CLOSED" and "history_path" not in ledger))
         listed = {r["row_key"] for r in self._rows}
         self._rows.extend({"row_key": key, "name": "子项核对", "original": "冲突", "display": "待裁决", "applicable": True}
                           for key in conflicts if key not in listed)
