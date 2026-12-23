@@ -287,7 +287,10 @@ class ResultSummaryPanel(QWidget):
         self.recover_button.setObjectName("secondary")
         self.recover_button.setToolTip("按 SN 或机器人编号查找原始日志、曲线和附件。已关闭轮次单独查看。")
         self.recover_button.clicked.connect(recover)
-        self.final_button.setText("提交报告至飞书…")
+        self.final_button.setText("提交整机报告…")
+        self.final_button.setToolTip("先同步台账。确认后统一归档、送审、生成 PDF 并发送飞书。")
+        self.upload_button.hide()
+        self.upload_button.setEnabled(False)
         self.reason_edit.setPlaceholderText("改判原因（必填） · 填写复测或更正依据")
         self.sn_label.setStyleSheet("font-size:16px;font-weight:600;color:#182f52")
         self.actions.setSpacing(10)
@@ -299,7 +302,7 @@ class ResultSummaryPanel(QWidget):
         menu = QMenu(self.more_button)
         self.more_button.setMenu(menu)
         self.save_button.setText("仅保存本机")
-        for widget in (self.save_button, self.upload_button, self.options_button):
+        for widget in (self.save_button, self.options_button):
             widget.hide()
             action = menu.addAction(widget.text(), widget.click)
             menu.aboutToShow.connect(lambda w=widget, a=action: a.setEnabled(w.isEnabled()))
@@ -396,7 +399,7 @@ class ResultSummaryPanel(QWidget):
             target = key if key in local_keys else key.split("/")[0]
             self._conflicts.setdefault(target, []).append(c)
         applicable = [r for r in rows if r["applicable"]]
-        passed = sum(r["original"] == "通过" for r in applicable)
+        passed = sum(r.get("display", r["original"]) == "通过" for r in applicable)
         parts = [f"上次读取 {datetime.now():%H:%M:%S}", f"第 {ledger['cycle_id'].rsplit('#', 1)[-1]} 轮",
                  f"台账通过 {passed}/{len(applicable)}", f"未上传 {ledger['unsent']} 条"]
         if conflicts:
@@ -416,6 +419,10 @@ class ResultSummaryPanel(QWidget):
         if backup.get("complete") is False:
             parts.append("原件备份不完整，请重试同步")
         self.ledger_status.setToolTip("\n".join(backup.get("missing", [])))
+        if ledger.get("last_receipt"):
+            from .desktop_ledger import delivery_text
+
+            parts.append(delivery_text(ledger["last_receipt"], ledger.get("basis_digest")))
         self.ledger_status.setText("  ·  ".join(parts))
         self._render_ledger()
         if conflicts:
@@ -424,7 +431,7 @@ class ResultSummaryPanel(QWidget):
             self.notice.setText("本机修改与台账有差异，请先核对两列结论。")
         elif (not ledger["unsent"] and ledger.get("upload_allowed") and not ledger.get("problems")
               and ledger["cycle_state"] != "CLOSED" and backup.get("complete") is not False):
-            self.notice.setText("本轮记录已同步。提交报告至飞书需另行确认。")
+            self.notice.setText("本轮记录已同步。点击「提交整机报告」核对人员并送审。")
 
     def _render_ledger(self):
         colors = {"通过": "#087955", "不通过": "#b7353c", "冲突": "#a75900", "未测试": "#697f99"}
@@ -502,7 +509,7 @@ class ResultSummaryPanel(QWidget):
         elif self.store.free_test:
             self.notice.setText("选择要修改的项目。自由测试结果只保存在本机。")
         elif self.sn and self.sync_button:
-            self.notice.setText("修改后点「保存并同步」。发送飞书前会请你确认。")
+            self.notice.setText("修改后点「同步台账」。提交整机报告时需确认测试人和提交人。")
         elif self.sn:
             self.notice.setText("上传结果可选单项或多项。全部测完后，可直接提交整机报告，确认后发往飞书。")
         else:
@@ -608,6 +615,17 @@ class ResultSummaryPanel(QWidget):
             self.hand_verdict_label.setText(f"{row['verdict']}（自动判定）　可编辑测试人员和备注")
         verdict.clear()
         verdict.addItems(["不适用"] if self._not_applicable(row) else VERDICTS)
+        if self._selected_key == "SYS-001":
+            from .factory_ledger import board_issue
+
+            reason = board_issue({r["row_key"]: self._effective(r) for r in self._rows})
+            verdict.model().item(verdict.findText("不适用")).setEnabled(False)
+            if reason:
+                verdict.model().item(verdict.findText("通过")).setEnabled(False)
+                self.identity_label.setText(self.identity_label.text() + "\n" + reason)
+            elif row.get("verdict") == "待复核":
+                self.identity_label.setText(self.identity_label.text() +
+                    "\n同一批次的 17 项均已通过。请核对本轮证据并确认主项结论，无需重复测试。")
         if source and self._selected_key == "SYS-010/running" and source["verdict"] not in {"未测试", "不适用"}:
             verdict.model().item(verdict.findText("不适用")).setEnabled(False)
         for key, widget in self.fields.items():
@@ -1005,7 +1023,8 @@ class ResultSummaryPanel(QWidget):
         enabled = bool(self.sn and not self.busy and not self.closing and self._platform_idle)
         if self.sync_button:
             self.recover_button.setEnabled(not self.busy and not self.closing and self._platform_idle)
-        for button in (self.sync_button, getattr(self, "upload_button", None), getattr(self, "final_button", None)):
+        primary = self.sync_button if self.sync_button else getattr(self, "upload_button", None)
+        for button in (primary, getattr(self, "final_button", None)):
             if button is not None:
                 button.setEnabled(enabled)
 

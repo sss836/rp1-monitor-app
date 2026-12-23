@@ -10,7 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialogButtonBox  # noqa: E402
 
-from rp1_monitor.desktop_ledger import LedgerPanel, LedgerReminderDialog  # noqa: E402
+from rp1_monitor.desktop_ledger import LedgerPanel, LedgerReminderDialog, delivery_text  # noqa: E402
 
 
 def app():
@@ -36,6 +36,8 @@ def ledger(pending=(), blockers=(), unsent=0, state="OPEN"):
             {"row_key": "SYS-011", "name": "UFO特技", "applicable": False, "original": "未测试",
              "display": "通过（不适用）"}]
     return {"ledger": {"sn": "RP1-0001", "cycle_id": "RP1-0001#1", "cycle_state": state, "event_count": 3,
+                       "unified_submission_contract": 1, "backup_contract": 1, "review_contract": 1,
+                       "backup": {"complete": True, "missing": [], "fingerprint": "a" * 64}, "review_token": "review",
                        "unsent": unsent, "overall_if_submitted": "部分功能待测试" if pending else "通过",
                        "readiness": {"pending": list(pending), "hard_blockers": list(blockers)},
                        "rows": rows, "warnings": [], "last_sync": {"robot": {"state": "synced"}}}}
@@ -50,10 +52,18 @@ def test_reminder_defaults_to_retest_and_needs_every_item_acknowledged():
     assert dialog.back.text() == "返回复测" and dialog.back.isDefault()
     assert not dialog.proceed.isEnabled()
     dialog.checks["SYS-007"].setChecked(True)
+    assert not dialog.proceed.isEnabled()
+    dialog.tester.setText("张三")
+    dialog.uploader.setText("管理员")
+    assert not dialog.proceed.isEnabled()
+    dialog.uploader.setText("李四")
     assert dialog.proceed.isEnabled() and dialog.acknowledged() == ["SYS-007"]
     texts = " ".join(label.text() for label in dialog.findChildren(type(dialog.checks["SYS-007"])))
     assert "不通过" in texts  # the executor sees the original verdict; the report does not
     clean = LedgerReminderDialog(ledger()["ledger"])
+    assert not clean.proceed.isEnabled()
+    clean.tester.setText("张三")
+    clean.uploader.setText("张三")
     assert clean.proceed.isEnabled() and clean.acknowledged() == []
     assert clean.findChild(QDialogButtonBox) is not None
 
@@ -77,11 +87,12 @@ def test_panel_submits_only_after_the_executor_decides():
     panel.finish()  # executor chose to go back and retest
     assert [action for action, _ in calls] == ["ledger_sync", "ledger_sync"] and "未生成报告" in panel.status.text()
 
-    answers.append((["SYS-007"], "急停接收器待更换"))
+    answers.append((["SYS-007"], "急停接收器待更换", "张三", "李四"))
     replies["ledger_final_submit"] = {"receipt": {"revision": 1, "overall": "部分功能待测试"}}
     panel.finish()
     assert calls[-1] == ("ledger_final_submit", {"sn": "RP1-0001", "acknowledged_rows": ["SYS-007"],
-                                                 "note": "急停接收器待更换"})
+                                                 "note": "急停接收器待更换", "review_token": "review",
+                                                 "tester_name": "张三", "report_uploader": "李四"})
     assert "部分功能待测试" in panel.status.text()
 
     calls.clear()
@@ -110,7 +121,7 @@ def test_review_token_filter_and_delivery_are_explicit():
         if action == "ledger_sync":
             callback({"ledger": row})
 
-    panel = LedgerPanel(request, lambda: "RP1-0001", ask=lambda _: (["SYS-007"], ""))
+    panel = LedgerPanel(request, lambda: "RP1-0001", ask=lambda _: (["SYS-007"], "", "张三", "李四"))
     panel.finish()
     assert calls[-1][1]["review_token"] == "opaque"
     assert "PDF 可下载" in panel.delivery.text() and "飞书 发送失败" in panel.delivery.text()
@@ -180,3 +191,29 @@ def test_originals_select_round_and_restore_to_active_sample(monkeypatch):
     panel.show_ledger(value)
     assert "原始日志未封存" in panel.status.text() and "未完整备份" in panel.status.text()
     assert "曲线 2 份" in panel.status.text()
+
+@pytest.mark.parametrize("change,reason", [
+    ({"unified_submission_contract": None}, "升级"),
+    ({"backup": {"complete": False, "missing": ["缺少原件"]}}, "原件"),
+])
+def test_unified_submission_requires_platform_and_complete_backup(change, reason):
+    app()
+    value = ledger()
+    value["ledger"].update(change)
+    calls = []
+
+    def request(action, payload, callback):
+        calls.append(action)
+        callback(value)
+
+    panel = LedgerPanel(request, lambda: "RP1-0001", ask=lambda _: pytest.fail("must stop before review"))
+    panel.finish()
+    assert calls == ["ledger_sync"]
+    assert reason in panel.status.text()
+
+def test_unified_receipt_distinguishes_review_rendering_and_delivery():
+    text = delivery_text(dict(revision=2, archive_id="qa", archive_status="PENDING",
+                              tester_name="张三", report_uploader="李四", evidence_state="READY",
+                              notification={"state": "FAILED"}, report_state="RENDERED"))
+    for label in ("质检 待审核", "PDF 可下载", "证据 已核验", "飞书 发送失败", "测试人 张三", "提交人 李四"):
+        assert label in text

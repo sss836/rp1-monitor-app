@@ -180,7 +180,8 @@ def test_workbench_answers_robot_questions_without_saving_legacy_stage(tmp_path,
         for r in first.report_rows(robot.sn):
             if r["case_code"] == "SYS-001":
                 row = dict(r, source_kind="ros2", verdict="待复核" if r["level"] == "项目" else "通过",
-                           actual_result="isolated board result")
+                           actual_result="isolated board result", board_batch="a" * 64,
+                           board_assessed_at="2026-12-12T10:00:00+00:00")
                 robot.records[r["row_key"]] = _entry(robot.sn, robot.robot, 28, row, datetime.now(timezone.utc))
     relay.calls.clear()
     app = QApplication.instance() or QApplication([])

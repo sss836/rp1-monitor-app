@@ -25,6 +25,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from . import factory_ledger as core
+from .collector_runtime import board_rank
 from .deploy_policy import station_headers
 from .factory_client import _local_url
 
@@ -183,6 +184,12 @@ def tick(store, origin, observed=()):
     return [value[0], value[1], origin]
 
 
+def _board_ref(entry):
+    if entry["row_key"] in core.BOARD_GROUP and (rank := board_rank(entry["row"])):
+        return [rank[1]]
+    return []
+
+
 def from_v1(entry, cycle_id):
     """A schema 1 robot entry as a measurement event. Pure: every desktop derives the same id."""
     row = entry["row"]
@@ -190,7 +197,7 @@ def from_v1(entry, cycle_id):
     return core.make_event(
         sn=row["sample_id"], cycle_id=cycle_id, row_key=entry["row_key"], kind="measurement",
         verdict=row["verdict"], hlc=[_ms(entry["observed_at"]), 0, "v1:" + origin], origin=origin,
-        legacy_record_id=entry["record_id"], summary={"entry": entry})
+        legacy_record_id=entry["record_id"], evidence=_board_ref(entry), summary={"entry": entry})
 
 
 def _in_cycle(entry, opened_at):
@@ -229,18 +236,33 @@ def record_entries(store, sn, entries, *, origin, operator, seen_ids=None):
             # A new head discovered during upload has not been reviewed. A stale
             # source must not supersede a newer observation just by arriving last.
             heads = [e for e in events if e["event_id"] in parents]
-            observed = [((e.get("summary") or {}).get("entry") or {}).get("observed_at") for e in heads]
-            if any(t and _ms(t) > _ms(entry["observed_at"]) for t in observed):
+            prior = [(e.get("summary") or {}).get("entry") or {} for e in heads]
+            observed = [old.get("observed_at") for old in prior]
+            if entry["row_key"] in core.BOARD_GROUP and (batch := board_rank(row)):
+                # A new assessment can use older robot clocks. A different, unseen
+                # assessment remains concurrent until the operator has reviewed it.
+                ranks = [board_rank(old.get("row", {})) for old in prior]
+                if any(rank and rank > batch for rank in ranks):
+                    continue
+                if any(e["evidence"] and not rank for e, rank in zip(heads, ranks)):
+                    # Without the prior assessment time we cannot safely order two batches.
+                    continue
+                observed = [t if rank == batch else None for rank, t in zip(ranks, observed)]
+                if seen_ids is not None:
+                    parents = [e["event_id"] for e in heads if e["event_id"] in seen_ids]
+            elif entry["row_key"] in core.BOARD_GROUP and any(e["evidence"] for e in heads):
                 continue
-            if seen_ids is not None:
+            elif seen_ids is not None:
                 parents = [e["event_id"] for e, stamp in zip(heads, observed)
                            if e["event_id"] in seen_ids and (stamp or _ms(entry["observed_at"]) > e["hlc"][0])]
+            if any(t and _ms(t) > _ms(entry["observed_at"]) for t in observed):
+                continue
         event = core.make_event(
             sn=sn, cycle_id=cycle_id, row_key=entry["row_key"], kind="manual" if manual else "measurement",
             verdict=row["verdict"], hlc=tick(store, origin, events),
             parents=parents,
             origin=origin, operator=(row.get("operator") or operator or origin)[:128] if manual else "",
-            legacy_record_id=entry["record_id"], summary={"entry": entry})
+            legacy_record_id=entry["record_id"], evidence=_board_ref(entry), summary={"entry": entry})
         events.append(event)
         known.add(entry["record_id"])
         created.append(event)
@@ -305,7 +327,9 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
         _remember_archive(store, robot_id, sn, result)
         return {"state": "cycle_behind", "robot_cycle": core.cycle_id_for(sn, newer),
                 "message": f"机器人上已有第 {newer} 轮测试记录，请先在本机同步平台后再继续"}
-    record_entries(store, sn, entries, origin=origin, operator=operator)
+    # Merge board history before linking a newly captured run to known heads.
+    board = [e for e in entries if _board_ref(e)]
+    record_entries(store, sn, [e for e in entries if not _board_ref(e)], origin=origin, operator=operator)
     created = header is None  # first use, or the archive was lost (reimage) and is rebuilt now
     if header is None:
         if result.get("installed_sn") != sn:
@@ -327,6 +351,8 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
                 if entry.get("record_id") not in known and entry.get("row", {}).get("sample_id") == sn
                 and _in_cycle(entry, opened_at)]
     save_events(store, imported)
+    if board:
+        record_entries(store, sn, board, origin=origin, operator=operator)
     on_robot = set(result["event_ids"])
     bare = {e["event_id"] for e in result["events"] if e.get("summary") is None and e.get("summary_sha256")}
     missing = [e for e in local_events(store, sn, cycle_id) if e["event_id"] not in on_robot
@@ -365,7 +391,7 @@ def bind_robot(store, context, sn, *, origin, reset=False, exchange=station_ledg
     return result
 
 
-def record_local(store, sn, *, seen_ids=None):
+def record_local(store, sn, *, seen_ids=None, client=None):
     """This desktop's latest row results become events even when the robot is not connected."""
     from .robot_result_sync import _entries
 
@@ -376,7 +402,17 @@ def record_local(store, sn, *, seen_ids=None):
         if not identity or identity["source_kind"] != "ros2":
             return []
         row = (identity["robot_id"],)
-    return record_entries(store, sn, _entries(store, sn, row[0]), origin=origin_of(store), operator="", seen_ids=seen_ids)
+    entries = _entries(store, sn, row[0])
+    if client and any(_board_ref(e) for e in entries):
+        cycle = current_cycle(store, sn)[0]
+        events = local_events(store, sn, cycle)
+        states = core.project(events, cycle)
+        heads = {key for name in core.BOARD_GROUP if name in states for key in states[name]["frontier"]}
+        missing = {e["event_id"] for e in events if e["event_id"] in heads and e["evidence"]
+                   and e["summary"] is None and e["summary_sha256"]}
+        if missing:
+            restore_summaries(store, client, sn, cycle, event_ids=missing)
+    return record_entries(store, sn, entries, origin=origin_of(store), operator="", seen_ids=seen_ids)
 
 
 def remember_status(store, sn, side, state):
@@ -465,12 +501,16 @@ def status(store, sn):
         row = row if isinstance(row, dict) else {}
         line.update(has_summary=bool(summary), source_station=head.get("origin"),
                     summary_hash=head.get("summary_sha256"), actual_result=str(row.get("actual_result") or ""))
+    board_batch = states.get("SYS-001", {}).get("board_batch")
     return {"sn": sn, "cycle_id": cycle_id, "cycle_state": state, "model": model_of(store, sn),
+            "board_batch": board_batch,
             "last_receipt": last_receipt(store, sn), "conflicts": conflicts,
             "missing_summaries": sum(e["summary"] is None and bool(e["summary_sha256"]) for e in events),
             "event_count": len(events), "basis_digest": core.basis_digest(events, cycle_id), "unsent": unsent,
             "readiness": core.readiness(items, states), "rows": lines, "overall_if_submitted": overall,
-            "subitem_verdicts": {key: s["verdict"] or s["status"] for key, s in states.items() if "/" in key},
+            "subitem_verdicts": {key: "未测试" if (key in core.BOARD_ROWS and board_batch
+                                  and s.get("board_batch") != board_batch and s["status"] != "冲突")
+                                  else s["verdict"] or s["status"] for key, s in states.items() if "/" in key},
             "warnings": [s for s in states.values() if s["warning"]], "last_sync": last_status(store, sn),
             "robot_archive": robot_archive(store, sn)}
 
@@ -612,14 +652,28 @@ def _bind_before_upload(store, client, sn, known, station_id):
 
 
 def _batches(events):
-    batch, size = [], 0
+    # Keep the 18 rows of an assessment in one request even at a page boundary.
+    # Later edits of that same assessment still obey the wire limits.
+    groups = {}
     for event in events:
-        length = len(json.dumps(event, ensure_ascii=False).encode()) + 2
-        if batch and (len(batch) == BATCH or size + length > 4 * 1024**2 - 2048):
+        if event["row_key"] in core.BOARD_GROUP and len(event["evidence"]) == 1:
+            key = (event["cycle_id"], event["evidence"][0])
+        else:
+            key = event["event_id"]
+        groups.setdefault(key, []).append(event)
+    batch, size = [], 0
+    limit = 4 * 1024**2 - 2048
+    for group in groups.values():
+        lengths = [len(json.dumps(e, ensure_ascii=False).encode()) + 2 for e in group]
+        if batch and (len(batch) + len(group) > BATCH or size + sum(lengths) > limit):
             yield batch
             batch, size = [], 0
-        batch.append(event)
-        size += length
+        for event, length in zip(group, lengths):
+            if batch and (len(batch) == BATCH or size + length > limit):
+                yield batch
+                batch, size = [], 0
+            batch.append(event)
+            size += length
     if batch:
         yield batch
 
@@ -692,6 +746,7 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True)
     items = catalog(store, sn)
     return status(store, sn) | {"backup_contract": remote.get("backup_contract"), "inspections": remote.get("inspections", []), "cycle_state": state, "problems": problems, "submissions": remote.get("submissions", []),
                                  "review_contract": remote.get("review_contract", 0),
+                                 "unified_submission_contract": remote.get("unified_submission_contract"),
                                  "identity_digest": core.identity_digest(known),
                                  "catalog_digest": core.catalog_digest(model_of(store, sn), items)}
 
@@ -706,16 +761,36 @@ def local_review_issue(store, state):
         edits = {row[0] for row in store.db.execute(
             "SELECT row_key,changed_at FROM report_edit_history WHERE sn=? AND origin='local_edit'", (sn,))
             if not opened or _ms(row[1]) >= _ms(opened)}
-        if not edits:
+        if not edits and not store.db.execute(
+                "SELECT 1 FROM board_assessments WHERE sn=? UNION ALL "
+                "SELECT 1 FROM robot_result_cache WHERE sn=? AND row_key='SYS-001' LIMIT 1", (sn, sn)).fetchone():
             return
-        keys = [r["row_key"] for r in store.report_rows(sn) if r["row_key"] in edits and r["edited"]
+        rows = store.report_rows(sn)
+        parent = next((r for r in rows if r["row_key"] == "SYS-001"), {})
+        if (parent.get("board_batch") and (not opened or _ms(parent["board_assessed_at"]) >= _ms(opened))
+                and (parent["board_batch"] != state.get("board_batch")
+                     or parent["verdict"] != effective.get("SYS-001")
+                     or any(r["verdict"] != effective.get(r["row_key"], "未测试") for r in rows
+                            if r["row_key"] in core.BOARD_ROWS))):
+            return "SYS-001 本机自检批次或结论与台账不同，请核对本轮时间、17 项明细并重新同步。"
+        keys = [r["row_key"] for r in rows if r["row_key"] in edits and r["edited"]
                 and r["verdict"] != r["original_verdict"] and r["verdict"] != effective.get(r["row_key"])]
     if keys:
         return f"{'、'.join(keys)} 本机改判与本轮台账不同，请核对最新记录后再提交。"
 
 
-def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, result_archive_id=None,
-                 result_sha256=None, expected=None, owner=None):
+def submission_issue(state, backup):
+    if not all(type(state.get(k)) is int and state[k] == 1 for k in (
+            "unified_submission_contract", "review_contract", "backup_contract")):
+        return "量产平台尚未支持统一提交，请联系管理员升级。可继续同步台账，未生成报告。"
+    if (not backup or backup.get("complete") is not True or backup.get("missing")
+            or not core.HEX64.fullmatch(str(backup.get("fingerprint", "")))):
+        return "原件备份未完成，请在原工位补齐原件并重新同步台账。"
+    return ""
+
+
+def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, tester=None, uploader=None,
+                 backup=None, expected=None, owner=None):
     """Freeze only the exact version shown to the person, including model, catalog and identity."""
     current = sync_backend(store, client, sn, station_id=station_id, owner=owner)
     if current["cycle_state"] == "CLOSED":
@@ -727,33 +802,53 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, r
     if expected is not None and review_basis(current) != expected:
         raise LedgerSyncError("ledger_basis_stale", "确认期间测试记录、机型或机器人身份发生变化，请同步后重新确认。")
     if current["readiness"]["hard_blockers"]:
-        names = "、".join(x["row_key"] for x in current["readiness"]["hard_blockers"])
-        raise LedgerSyncError("ledger_conflict", f"{names} 存在并发结论冲突，请核对后复测或重新确认。")
+        reasons = [x["reason"] for x in current["readiness"]["hard_blockers"]]
+        raise LedgerSyncError("ledger_conflict", "台账结论冲突：" + "；".join(reasons))
     issue = local_review_issue(store, current)
     if issue:
         raise LedgerSyncError("ledger_basis_stale", issue)
     pending = {row["row_key"] for row in current["readiness"]["pending"]}
     if pending != set(acknowledged):
         raise LedgerSyncError("ledger_ack_mismatch", "待测试项目已变化，请重新确认")
+    from . import ledger_evidence
+    from .factory_bridge import valid_report_uploader
+
+    if issue := submission_issue(current, backup):
+        raise LedgerSyncError("ledger_submission_unavailable", issue)
+    if not valid_report_uploader(tester) or not valid_report_uploader(uploader):
+        raise LedgerSyncError("ledger_names_required", "请分别填写实际测试人和报告提交人的中文姓名。")
+    if not expected or backup.get("tables_digest") != ledger_evidence.digest(
+            ledger_evidence.encode(ledger_evidence.items(store, sn))):
+        raise LedgerSyncError("ledger_basis_stale", "核对后实测原件已变化，请重新同步并确认。")
     body = {"basis_digest": current["basis_digest"], "event_count": current["event_count"],
-            "acknowledged_rows": sorted(acknowledged), "ack_note": note}
-    if current["review_contract"] == 1:
-        body.update({k: current[k] for k in ("catalog_digest", "identity_digest")})
+            "catalog_digest": current["catalog_digest"], "identity_digest": current["identity_digest"],
+            "backup_fingerprint": backup["fingerprint"], "tester_name": tester.strip(),
+            "report_uploader": uploader.strip(), "acknowledged_rows": sorted(acknowledged), "ack_note": note}
     if station_id:
         body["station_id"] = station_id
-    if result_archive_id:
-        body["archive_id"] = result_archive_id
-        if current["review_contract"] == 1:
-            body["archive_sha256"] = result_sha256
     _, n = core.parse_cycle(current["cycle_id"])
-    key = hashlib.sha256(json.dumps([sn, current["cycle_id"], body], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    receipt = client.call("POST", f"{BASE}{quote(sn, safe='')}/cycles/{n}/final-submissions",
-                          payload=body, key="ledger-final-" + key[:48])
+    key = hashlib.sha256(json.dumps([owner, sn, current["cycle_id"], body], ensure_ascii=False,
+                                    sort_keys=True, allow_nan=False).encode()).hexdigest()
+    receipt = client.call("POST", f"{BASE}{quote(sn, safe='')}/cycles/{n}/unified-submissions",
+                          payload=body, key="ledger-unified-" + key[:48])
     if (not isinstance(receipt, dict) or receipt.get("cycle_id") != current["cycle_id"]
-            or not receipt.get("report_id") or type(receipt.get("revision")) is not int or receipt["revision"] < 1
-            or receipt.get("basis_digest") != current["basis_digest"]
-            or (result_archive_id and receipt.get("archive_id") != result_archive_id)):
+            or type(receipt.get("revision")) is not int or receipt["revision"] < 1
+            or any(not isinstance(receipt.get(k), str) or not receipt[k].strip()
+                   for k in ("report_id", "submission_id", "archive_id"))
+            or any(receipt.get(k) != body[k] for k in ("basis_digest", "backup_fingerprint",
+                                                        "tester_name", "report_uploader"))):
         raise _invalid()
+    lines = receipt.get("report_rows")
+    expected_rows = {r["row_key"]: r for r in current["rows"]}
+    if (receipt.get("overall") != current["overall_if_submitted"] or not isinstance(lines, list)
+            or len(lines) != len(expected_rows)):
+        raise _invalid()
+    for line in lines:
+        if not isinstance(line, dict) or not isinstance(line.get("row_key"), str):
+            raise _invalid()
+        checked = expected_rows.pop(line["row_key"], None)
+        if checked is None or any(k not in line or line[k] != checked[k] for k in ("original", "display", "head")):
+            raise _invalid()
     _newer_receipt(receipt, last_receipt(store, sn))
     remember_cycle(store, sn, current["cycle_id"], "SUBMITTED", receipt=receipt)
     if owner:

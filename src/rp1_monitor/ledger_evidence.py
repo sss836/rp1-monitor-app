@@ -312,7 +312,8 @@ def sync(store, client, sn, state, owner, observer_issues=()):
         pin(store, sn, cid)
         counts = Counter(x["kind"] for x in manifest["files"])
         missing = manifest["missing"]
-        if items(store, sn) != json.loads((Path(d) / "facts.json").read_bytes())["tables"]:
+        tables = json.loads((Path(d) / "facts.json").read_bytes())["tables"]
+        if items(store, sn) != tables:
             missing.append("同步期间有本机新记录，请再次同步")
         return dict(
             complete=not missing,
@@ -321,6 +322,7 @@ def sync(store, client, sn, state, owner, observer_issues=()):
             uploaded=sent,
             reused=len(keys) - sent,
             fingerprint=result["fingerprint"],
+            tables_digest=digest(encode(tables)),
         )
 
 

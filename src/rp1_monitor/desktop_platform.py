@@ -569,6 +569,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._ledger_summary = summary if summary and self.workstation_type == "MFG" and not summary.store.free_test else None
         self._syncing_sn = None
         if self._ledger_summary:
+            self.factory_panel.local_records.use_unified_submission()
             summary.enable_ledger(lambda: self._sync_current_results(final=False), self._recover_records)
             summary.results_changed.connect(self._results_changed)
         if summary:
@@ -1452,7 +1453,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_mode.setEnabled(idle)
         self.screen_button.setEnabled(idle and valid and bool(self._platform_url))
         self.workspace.setEnabled(idle and valid)
-        self.factory_submit_button.setEnabled(idle and valid and self.session.get("system") != "RD"
+        self.factory_submit_button.setEnabled(not self._ledger_summary and idle and valid and self.session.get("system") != "RD"
                                               and bool(self.session.get("can_submit_factory"))
                                               and valid_report_uploader(self.factory_uploader.text()))
         self.factory_submit_button.setToolTip("工厂整机结果请登录量产测试系统上传" if self.session.get("system") == "RD" else "")
@@ -1461,6 +1462,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
                                         and bool(self.session.get("can_submit_factory")))
         if self._ledger_summary:
             self._ledger_summary.set_platform_idle(idle)
+        self.workspace_tabs.setTabVisible(0, not (self._ledger_summary and self.domain == "FACTORY"))
         self.workspace_tabs.setTabVisible(self.ledger_tab_index, self.domain == "FACTORY")
         self.mtbf_panel.set_available(idle)
         site = self._mtbf_site()
@@ -1662,6 +1664,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
                     self._syncing_sn = None
                     self.platform_notice.setText("已读取当前轮次台账，请核对未上传记录和冲突项。")
                 callback(value)
+                if action == "ledger_final_submit" and self._ledger_summary and value.get("ledger"):
+                    self._ledger_summary.show_ledger(value["ledger"])
                 if action in {"ledger_find", "ledger_recover", "ledger_final_submit"}:
                     lines = self.ledger_panel.status.text().splitlines()
                     if lines:
@@ -2230,12 +2234,15 @@ class PlatformMonitorWindow(AppMonitorWindow):
     @Slot(str)
     def _report_exported(self, path):
         if self.session.get("system") == "MFG":
-            self.factory_panel.notice.setText(f"已导出 {Path(path).name}。可在「结果与提交」直接上传。")
+            self.factory_panel.notice.setText(f"已导出 {Path(path).name}。可在「结果与提交」提交整机报告。")
             return
         self._local_exported(path)
 
     @Slot(str)
     def _local_exported(self, path):
+        if self._ledger_summary:
+            self.factory_panel.notice.setText("文件已导出。请在「结果与提交」中提交整机报告。")
+            return
         if self.platform_worker is not None:
             self._pending_factory_path = path
             self.platform_notice.setText("新CSV已导出，当前任务完成后会自动读取预览；当前提交保持原身份和文件。")
@@ -2411,6 +2418,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self._local_exported(path)
 
     def submit_factory(self):
+        if self._ledger_summary:
+            self.platform_notice.setText("请在「结果与提交」中提交整机报告。")
+            return
         if not self._factory_preview:
             self.platform_notice.setText("请先读取结果文件，逐项核对后提交。")
             return

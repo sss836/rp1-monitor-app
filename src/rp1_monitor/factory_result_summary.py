@@ -24,6 +24,7 @@ from .factory_duration_policy import (
     STANDING_REVIEW_START,
     valid_standing_review,
 )
+from .factory_ledger import board_issue
 from .factory_store import hot_swap_soc_summary
 from .models import metric_spec
 
@@ -369,6 +370,10 @@ def _board_rows(store, rows, board):
                   evidence="\n".join(row["evidence"] for row in children if row["evidence"]))
     # Legacy item 1 includes lights and motor checks; it cannot certify this parent.
     parent["_inputs"] = [row["_inputs"] for row in children]
+    if board.get("board_batch"):
+        for item in [parent, *children]:
+            if item["_inputs"]:
+                item.update(board_batch=board["board_batch"], board_assessed_at=assessment["assessed_at"])
 
 
 def _motor_attachments(store, sn):
@@ -762,7 +767,6 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                        actual_result="未取得本项证据（未知）。", edited=False, _inputs=[])
             rows.append(row)
         by_key = {row["row_key"]: row for row in rows}
-        _board_rows(store, rows, board)
         firmware_row = by_key["SYS-003"]
         firmware_rule = {key: firmware_row[key] for key in ("criterion", "criterion_source", "notes")}
         motor_reports = _motor_attachments(store, sn)
@@ -917,7 +921,7 @@ def report_rows(store, sn, *, include_robot_inputs=False):
         if dof == 28:
             by_key["SYS-011"].update(verdict="不适用", actual_result="本SN本地机型为28轴，UFO特技不适用。")
         edits = {entry["row_key"]: entry for entry in store.db.execute("SELECT row_key,source_token,fields FROM report_edits WHERE sn=?", (sn,))}
-        from .robot_result_sync import board_model_entries, project_row, source_clocks
+        from .robot_result_sync import board_model_entries, project_row, select_board, source_clocks
 
         cached = {}
         mismatched = {}
@@ -930,11 +934,16 @@ def report_rows(store, sn, *, include_robot_inputs=False):
             cached[entry["row_key"]] = remote
         if binding and "SYS-001" in cached:
             cached.update(board_model_entries(store, sn, binding["robot_id"], dof, mismatched))
+        board_keys = [r["row_key"] for r in rows if r["case_code"] == "SYS-001"]
+        _board_rows(store, rows, select_board(board, cached, board_keys))
         clocks = source_clocks(store, sn) if cached or include_robot_inputs else None
         pending_transaction = store.db.in_transaction
         for row in rows:
             inputs = row.pop("_inputs")
-            token = hashlib.sha256(_json([sn, row["row_key"], dof, row["source_kind"], inputs, row["criterion"], row["criterion_source"]]).encode()).hexdigest()
+            identity = [sn, row["row_key"], dof, row["source_kind"], inputs, row["criterion"], row["criterion_source"]]
+            if row.get("board_batch"):
+                identity.append(row["board_batch"])
+            token = hashlib.sha256(_json(identity).encode()).hexdigest()
             row.update(source_token=token, record_id=str(uuid5(NAMESPACE_URL, "rp1-result:" + sn + ":" + row["row_key"] + ":" + token)))
             trace.remember_source(store.db, sn, dict(row, evidence_inputs=inputs))
             row["original_verdict"] = row["verdict"]
@@ -992,6 +1001,13 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 if row.get("robot_summary") and row["row_key"] == "SYS-006":
                     row["zero_summary_only"] = (remote["row"].get("test_name") == "软件归零与刻线核对"
                                                 or remote["row"].get("criterion_source", "").startswith("SYS-006 人工核对"))
+        parent = by_key["SYS-001"]
+        if reason := board_issue(by_key):
+            parent["board_issue"] = reason
+            if parent["verdict"] in {"通过", "不适用"}:
+                # Keep the source and edit audit intact, but never propagate an invalid pass.
+                parent["verdict"] = "待复核"
+                parent.pop("_robot_candidate", None)
         _resolve_motion_applicability(rows)
         for code in ("SYS-001", "SYS-010"):
             if summary := child_summary(rows, code):
@@ -1184,6 +1200,13 @@ def _apply_report_edits(store, sn, edits, *, current=None):
             validated.append((sn, key, source_token, _json(merged), before, merged, reason.strip()))
     if issues:
         raise ReportReviewRequired(issues)
+    if any(key == "SYS-001" or key.startswith("SYS-001/") for _, key, *_ in validated):
+        projected = dict(current)
+        for _, key, _, _, _, merged, _ in validated:
+            projected[key] = {**current[key], **merged}
+        if projected.get("SYS-001", {}).get("verdict") in {"通过", "不适用"}:
+            if reason := board_issue(projected):
+                raise ValueError(reason)
     if validated:
         store._remember_manual_origin(sn)
     for entry in validated:
@@ -1311,6 +1334,9 @@ def upload_review_blocker(rows, reviews):
         if code not in {"SYS-001", "SYS-010"}:
             continue
         children = [c for c in projected if c["level"] == "子项" and c["case_code"] == code]
+        if code == "SYS-001" and "row_key" in row:
+            if reason := board_issue({r["row_key"]: r for r in projected}):
+                return reason
         if row["record_id"] not in reviews and not any(c["record_id"] in reviews for c in children):
             continue
         if len(children) != (17 if code == "SYS-001" else 2) or any(

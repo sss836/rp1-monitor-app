@@ -378,7 +378,11 @@ def test_inline_recovery_and_explicit_final_confirmation(app, tmp_path, station_
         assert host.sn == sn and not summary.pending_count(sn)
         service.replies["ledger_sync"] = ledger()
         service.replies["ledger_final_submit"] = {"receipt": {"revision": 1, "overall": "通过"}}
-        window.ledger_panel._ask = lambda _: ([], "")
+        assert summary.upload_button.isHidden() and not summary.upload_button.isEnabled()
+        assert all(b.isHidden() for b in host.local_records.legacy_upload_buttons)
+        assert not window.workspace_tabs.isTabVisible(0)
+        assert "按项目上传" not in [action.text() for action in summary.more_button.menu().actions()]
+        window.ledger_panel._ask = lambda _: ([], "", "张三", "李四")
         summary.final_button.click()
         wait_for(app, lambda: "已受理" in window.ledger_panel.status.text() and window.platform_worker is None)
         assert [a for a, _ in service.calls if a.startswith("ledger_")] == [

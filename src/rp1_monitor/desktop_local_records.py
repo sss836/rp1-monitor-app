@@ -586,6 +586,7 @@ class LocalRecordsPage(QTabWidget):
             selectors.addWidget(w)
         layout.addLayout(selectors)
         actions = QHBoxLayout()
+        self.legacy_upload_buttons = []
         self.only = QCheckBox("只看需要处理的")
         self.only.toggled.connect(self.refresh_local)
         actions.addWidget(self.only)
@@ -607,6 +608,8 @@ class LocalRecordsPage(QTabWidget):
                 b.setObjectName("secondary")
             b.clicked.connect(slot)
             actions.addWidget(b)
+            if slot in (self.submit_one, self.batch):
+                self.legacy_upload_buttons.append(b)
             if slot == self.set_domain:
                 self.domain_button = b
             elif slot == self.retry_evidence:
@@ -654,6 +657,16 @@ class LocalRecordsPage(QTabWidget):
         self.timer.start()
         self.selection()
 
+    def use_unified_submission(self):
+        for button in self.legacy_upload_buttons:
+            button.hide()
+            button.setEnabled(False)
+        self.grid.horizontalHeaderItem(8).setText("旧版归档状态")
+        self.grid.horizontalHeaderItem(9).setText("旧版审核状态")
+        self.grid.horizontalHeaderItem(8).setToolTip("统一提交的报告和质检进度请在「同步台账」后查看。")
+        self.filters["upload_state"].setItemText(0, "旧版归档状态")
+        self.filters["review_state"].setItemText(0, "旧版审核状态")
+
     def selected(self):
         return [
             self.data[i.row()]
@@ -666,7 +679,7 @@ class LocalRecordsPage(QTabWidget):
         self.domain_button.setEnabled(len(chosen) == 1 and not chosen[0].locked)
         ready = len(chosen) == 1 and chosen[0].upload_system == "MFG" and bool(chosen[0].platform_link)
         self.retry_button.setEnabled(ready)
-        self.retry_button.setToolTip("补传所选归档的证据" if ready else "请先上传结果并取得量产平台归档回执。")
+        self.retry_button.setToolTip("补传所选归档的证据" if ready else "请先选择已有质检归档回执的记录。")
 
     def session_changed(self):
         win = self.window()
@@ -870,6 +883,9 @@ class LocalRecordsPage(QTabWidget):
 
     def submit_rows(self, rows, *, current_sn=None):
         win = self.window()
+        if getattr(win, "_ledger_summary", None):
+            self.status.setText("请双击打开样品，在「结果与提交」中提交整机报告。")
+            return
         if (not rows and not current_sn) or not getattr(win, "session", {}).get("can_submit_factory"):
             self.status.setText("请选择记录并登录具备提交权限的平台账号")
             return

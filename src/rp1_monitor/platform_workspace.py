@@ -442,7 +442,7 @@ class NativePlatformService:
                     except (ValueError, OSError):
                         observer_issues = [ledger_evidence.incident("未核对机器人记录，请确认采集连接和样品身份")]
                 if latest["cycle_state"] != "CLOSED":
-                    ledger_sync.record_local(store, sn, seen_ids=seen)
+                    ledger_sync.record_local(store, sn, seen_ids=seen, client=self.client)
                 if action == "ledger_sync":
                     self._ledger_review = None
                     allowed = not self.upload_refused and (not self.update_check or self.update_check.upload_allowed)
@@ -483,23 +483,19 @@ class NativePlatformService:
                     state["archives"] = ledger_sync.local_archives(store, sn, owner, self.client.base_url)
                     state["review_token"] = uuid4().hex
                     self._ledger_review = {"binding": binding, "basis": ledger_sync.review_basis(state),
-                                           "token": state["review_token"], "archives": state["archives"]}
+                                           "token": state["review_token"], "backup": dict(state.get("backup") or {}),
+                                           "archives": state["archives"]}
                     return {"ledger": state}
                 review = self._ledger_review
                 if (not review or review["binding"] != binding
-                        or review["token"] != p.get("review_token", review["token"])):
+                        or review["token"] != p.get("review_token")):
                     raise NativePlatformError("ledger_basis_stale")
-                archive = None
-                if p.get("archive_id"):
-                    candidates = ledger_sync.local_archives(store, sn, owner, self.client.base_url)
-                    archive = next((r for r in candidates if r["archive_id"] == p["archive_id"]
-                                    and r["csv_sha256"] == p.get("csv_sha256") and r in review["archives"]), None)
-                    if not archive or review["basis"]["review_contract"] != 1:
-                        raise NativePlatformError("ledger_archive_mismatch")
+                if "archive_id" in p or "csv_sha256" in p:
+                    raise NativePlatformError("ledger_archive_mismatch")
                 receipt = ledger_sync.final_submit(
                     store, self.client, sn, acknowledged=list(p.get("acknowledged_rows") or ()),
                     note=str(p.get("note") or "")[:1000], owner=owner, expected=review["basis"],
-                    result_archive_id=archive and archive["archive_id"], result_sha256=archive and archive["csv_sha256"])
+                    tester=p.get("tester_name"), uploader=p.get("report_uploader"), backup=review["backup"])
                 self._ledger_review = None
                 logging.getLogger("rp1.platform").info("platform.ledger_final_submit")
                 return {"receipt": receipt, "ledger": ledger_sync.status(store, sn) | {"archives": review["archives"]}}

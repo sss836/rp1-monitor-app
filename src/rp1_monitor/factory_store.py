@@ -1504,7 +1504,7 @@ class FactoryStore:
             self.db.execute("INSERT OR REPLACE INTO board_settings VALUES('rp1',?)", (_json(profile),))
         return profile
 
-    def save_board_snapshot(self, sn, robot_id, source_kind, reports, profile=None):
+    def save_board_snapshot(self, sn, robot_id, source_kind, reports, profile=None, *, batch_id=None):
         sn = _sn(sn)
         robot_id, source_kind = _robot_id.validate_python(robot_id), _source_kind.validate_python(source_kind)
         if not isinstance(reports, dict) or len(reports) > len(BASIC_CHECKS):
@@ -1548,7 +1548,19 @@ class FactoryStore:
                 self.db.execute("INSERT OR IGNORE INTO board_evidence(sn,plugin_id,report_id,sha256,payload) VALUES(?,?,?,?,?)", (sn, plugin_id, report_id, digest, payload))
             snapshot = self.board_snapshot(sn)
             standard = BoardTestProfile.model_validate(profile or self.board_profile())
-            heads = {check["id"]: check["latest"] for check in snapshot["checks"] if check["latest"]}
+            # Only callbacks from the same explicit run may contribute to its assessment.
+            # A manual import of the robot's latest-per-plugin history is not proof of a run.
+            previous = snapshot.get("assessment") or {}
+            if batch_id is not None:
+                batch_id = str(UUID(batch_id))
+            heads = {plugin_id: json.loads(payload) for plugin_id, _, payload, _ in validated}
+            if batch_id and previous.get("batch_id") == batch_id:
+                for check in snapshot["checks"]:
+                    if check["latest"]:
+                        heads.setdefault(check["id"], check["latest"])
+            elif not batch_id and previous.get("batch_id") and previous["inputs"] == {
+                    plugin: sha for plugin, _, _, sha in validated}:
+                batch_id = previous["batch_id"]
             version = selected_image(heads)
             frozen_profile = standard.effective(version).model_dump(mode="json")
             views = {identity: asdict(factory_board_view(identity, heads.get(identity), standard, heads)) for identity in BASIC_CHECKS}
@@ -1556,6 +1568,7 @@ class FactoryStore:
             assessment = dict(profile=frozen_profile, checks=views, counts=counts, image_version=version,
                               profile_source="image" if version in standard.image_profiles else "common",
                               inputs={identity: hashlib.sha256(_json(head).encode()).hexdigest() for identity, head in heads.items()})
+            assessment["batch_id"] = batch_id
             digest = hashlib.sha256(_json(assessment).encode()).hexdigest()
             assessment["assessed_at"] = _now()
             self.db.execute("INSERT OR IGNORE INTO board_assessments(sn,sha256,payload) VALUES(?,?,?)", (sn, digest, _json(assessment)))
@@ -1567,25 +1580,33 @@ class FactoryStore:
             binding = self.db.execute("SELECT robot_id,source_kind FROM board_snapshots WHERE sn=?", (sn,)).fetchone()
             if binding is None:
                 return None
+            saved = self.db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? ORDER BY sequence DESC LIMIT 1", (sn,)).fetchone()
+            assessment = json.loads(saved["payload"]) if saved else None
+            if saved:
+                content = {k: v for k, v in assessment.items() if k != "assessed_at"}
+                if hashlib.sha256(_json(content).encode()).hexdigest() != saved["sha256"]:
+                    raise ValueError("基础自检判定记录校验失败，请核对原件")
             history, latest = [], {}
             for row in self.db.execute("SELECT plugin_id,sha256,payload FROM board_evidence WHERE sn=? ORDER BY sequence", (sn,)):
                 if hashlib.sha256(row["payload"].encode()).hexdigest() != row["sha256"]:
                     raise ValueError("本地板卡证据校验失败，拒绝输出不可信结果")
                 report = json.loads(row["payload"])
                 history.append({**report, "id": row["plugin_id"]})
-                latest[row["plugin_id"]] = report
+                if not assessment or assessment["inputs"].get(row["plugin_id"]) == row["sha256"]:
+                    latest[row["plugin_id"]] = report
             checks = [dict(id=plugin_id, label=label, latest=latest.get(plugin_id)) for plugin_id, label in BASIC_CHECKS.items()]
             counts = dict.fromkeys(("pass", "fail", "error", "needs_review", "skip", "unchecked"), 0)
             for check in checks:
                 counts[check["latest"]["result"] if check["latest"] else "unchecked"] += 1
-            row = self.db.execute("SELECT payload FROM board_assessments WHERE sn=? ORDER BY sequence DESC LIMIT 1", (sn,)).fetchone()
-            assessment = json.loads(row["payload"]) if row else None
             display_counts = dict.fromkeys(("通过", "不通过", "未完成", "未检查"), 0)
             for check in checks:
                 frozen = (assessment or {}).get("checks", {}).get(check["id"])
                 label = frozen["label"] if frozen else board_check_view(check["id"], check["latest"]).label
                 display_counts[label] += 1
-            return dict(robot_id=binding["robot_id"], source_kind=binding["source_kind"], checks=checks, counts=counts, executed=len(latest), total=len(checks), history=history, assessment=assessment, display_counts=display_counts)
+            return dict(robot_id=binding["robot_id"], source_kind=binding["source_kind"], checks=checks,
+                        counts=counts, executed=len(latest), total=len(checks), history=history,
+                        assessment=assessment, display_counts=display_counts,
+                        board_batch=saved["sha256"] if assessment and assessment.get("batch_id") else "")
 
     def save_light_observation(self, sn, lit):
         sn = _sn(sn)

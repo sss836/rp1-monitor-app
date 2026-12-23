@@ -20,6 +20,8 @@ import hashlib
 import json
 import re
 
+from .factory_test_catalog import BOARD_CASE_CODES
+
 VERDICTS = ("通过", "不通过", "中断", "待复核", "不适用")
 KINDS = ("measurement", "manual", "void")
 # New snapshots distinguish missing evidence, retesting and review. Keep old snapshot labels readable.
@@ -202,6 +204,44 @@ def hlc_key(event):
     return tuple(event["hlc"])
 
 
+BOARD_ROWS = tuple("SYS-001/" + code for code in BOARD_CASE_CODES)
+BOARD_GROUP = ("SYS-001", *BOARD_ROWS)
+
+
+def board_issue(rows):
+    """A passing parent must be supported by all 17 exact IDs in one assessment."""
+    parent = rows.get("SYS-001", {})
+    if parent.get("verdict") == "不适用":
+        return "SYS-001 基础自检为必测项，不可标为不适用。"
+    bad = {}
+    for key in BOARD_ROWS:
+        item = rows.get(key, {})
+        verdict = item.get("verdict") or "未测试"
+        if item.get("status", "有效") != "有效":
+            verdict = item["status"]
+        if verdict != "通过":
+            bad.setdefault(verdict, []).append(key.split("/")[1])
+    if bad:
+        detail = "。".join(f"{len(ids)} 项{state}（{'、'.join(ids)}）" for state, ids in bad.items())
+        return f"SYS-001 的 17 个子项须全部通过。{detail}。"
+    batch = parent.get("board_batch")
+    if (not isinstance(batch, str) or not HEX64.fullmatch(batch)
+            or any(rows[key].get("board_batch") != batch for key in BOARD_ROWS)):
+        return "SYS-001 无法确认 17 个子项来自同一批次，请取回完整原件或重新执行整轮自检。"
+    return ""
+
+
+def _matches_board_ref(event):
+    # Hash-only pulls preserve evidence. When materialized, the row must confirm it.
+    if event["summary"] is None:
+        return bool(event["summary_sha256"])
+    entry = event["summary"].get("entry")
+    row = entry.get("row") if isinstance(entry, dict) else None
+    return (isinstance(row, dict) and row.get("board_batch") == event["evidence"][0]
+            and row.get("row_key") == event["row_key"] and row.get("sample_id") == event["sn"]
+            and row.get("verdict") == event["verdict"])
+
+
 def project(events, cycle_id) -> dict:
     """Effective state of every row of one cycle that has at least one event."""
     rows = {}
@@ -229,8 +269,13 @@ def project(events, cycle_id) -> dict:
             "origin": None,
         }
         if frontier:
-            verdicts = {e["verdict"] for e in frontier}
             head = frontier[-1]
+            if row_key in BOARD_GROUP:
+                # The evidence pointer is part of the immutable event ID, even in hash-only pulls.
+                refs = {tuple(e["evidence"]) for e in frontier}
+                if len(refs) == 1 and len(head["evidence"]) == 1 and all(_matches_board_ref(e) for e in frontier):
+                    state["board_batch"] = head["evidence"][0]
+            verdicts = {e["verdict"] for e in frontier}
             if len(verdicts) == 1:
                 state.update(
                     status="有效",
@@ -295,7 +340,9 @@ def readiness(catalog, states) -> dict:
         if not item["applicable"]:
             continue
         verdict = state["verdict"] if state and state["status"] == "有效" else "未测试"
-        if verdict not in PASSING:
+        if item["row_key"] == "SYS-001" and verdict in PASSING and (reason := board_issue(states)):
+            hard.append({"row_key": "SYS-001", "name": item["name"], "reason": reason})
+        elif verdict not in PASSING:
             pending.append({"row_key": item["row_key"], "name": item["name"], "verdict": verdict})
     # Subitem conflicts block as well; they would otherwise hide behind a parent verdict.
     listed = {item["row_key"] for item in catalog}
@@ -324,12 +371,13 @@ def report_lines(catalog, states):
         original = state["verdict"] if state and state["status"] == "有效" else "未测试"
         if state and state["status"] == "冲突":
             original = "冲突"
+        invalid = item["row_key"] == "SYS-001" and original in PASSING and board_issue(states)
         lines.append(
             {
                 "row_key": item["row_key"],
                 "name": item["name"],
                 "applicable": item["applicable"],
-                "display": display_verdict(item, state),
+                "display": "待复核" if invalid else display_verdict(item, state),
                 "original": original,
                 "head": state["head"] if state else None,
             }
@@ -346,7 +394,7 @@ def check_final_submission(events, cycle_id, *, basis, catalog, acknowledged):
     states = project(events, cycle_id)
     ready = readiness(catalog, states)
     if ready["hard_blockers"]:
-        raise LedgerError("ledger_conflict", "存在未解决的测量或人工结论冲突，请先核对")
+        raise LedgerError("ledger_conflict", ready["hard_blockers"][0]["reason"])
     pending = {row["row_key"] for row in ready["pending"]}
     if pending != set(acknowledged):
         raise LedgerError("ledger_ack_mismatch", "确认的待测试项目与平台计算结果不一致，请重新确认")

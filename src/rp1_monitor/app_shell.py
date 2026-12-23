@@ -947,6 +947,7 @@ class AppMonitorWindow(MonitorWindow):
             panel.activate_sn(sn)
         self.factory_board_runs[request["token"]] = {
             "sn": sn, "robot_id": request["robot_id"], "source_kind": request["source_kind"],
+            "batch_id": request.get("batch_id"),
             "profile": board.factory_profile, "image_session": panel.image_session() if panel.sn == sn else None,
             "image_epoch": panel._wifi_epoch,
         }
@@ -962,11 +963,14 @@ class AppMonitorWindow(MonitorWindow):
             return
         if "RP002" in result["reports"] and target.get("image_epoch") == self.factory_panel._wifi_epoch:
             self.factory_panel.bind_image(target.get("image_session"), result["reports"]["RP002"])
-        self.factory_panel.sync_board_snapshot(target["sn"], result["robot_id"], result["source_kind"], result["reports"], target["profile"])
+        self.factory_panel.sync_board_snapshot(target["sn"], result["robot_id"], result["source_kind"], result["reports"], target["profile"], batch_id=target["batch_id"])
         board.factory_save_note.setText(f"正在将本次检查保存到SN：{target['sn']}…")
 
     def sync_existing_board_results(self):
         panel, board = self.factory_panel, self.operations_panel.board_panel
+        if board.batch_active or board._pending_run:
+            board.factory_save_note.setText("本轮自检正在逐项保存，请等待检查完成后再关联历史结果。")
+            return
         if not hasattr(panel, "store") or panel.closing:
             board.factory_save_note.setText("工厂本地目录不可用，当前自检结果保留。")
             return
@@ -978,9 +982,16 @@ class AppMonitorWindow(MonitorWindow):
             board.factory_save_note.setText("请先在上方输入整机SN，再保存已经完成的自检。")
             board.factory_sn.setFocus()
             return
-        if not board.reports:
+        reports = board.shown_reports()
+        if not reports:
             board.factory_save_note.setText("当前没有可保存的自检快照。请先读取状态 / 历史报告；不会自动运行检查。")
             return
+        batch_id = None
+        if board.round_reports is not None:
+            if board.batch_context != (board.robot_id, board.source_kind, sn):
+                board.factory_save_note.setText("当前 SN 或机器人与本轮自检不一致，未关联。请核对本轮原始归属。")
+                return
+            batch_id = board.batch_id
         try:
             panel.store.results(sn)  # validate before changing the current SN
             if panel.sn != sn:
@@ -988,9 +999,9 @@ class AppMonitorWindow(MonitorWindow):
         except (ValueError, OSError) as exc:
             board.factory_save_note.setText(f"未保存：{exc}。当前自检结果保留。")
             return
-        source = next(iter(board.reports.values()))["source_kind"]
-        panel.sync_board_snapshot(sn, board.robot_id, source, board.reports)
-        board.factory_save_note.setText(f"正在将当前 {len(board.reports)} 项状态快照保存到SN：{sn}；保留原始时间和结论…")
+        source = next(iter(reports.values()))["source_kind"]
+        panel.sync_board_snapshot(sn, board.robot_id, source, reports, batch_id=batch_id)
+        board.factory_save_note.setText(f"正在将当前 {len(reports)} 项状态快照保存到SN：{sn}；保留原始时间和结论…")
 
     def factory_board_saved(self, sn, snapshot):
         board = self.operations_panel.board_panel
@@ -998,7 +1009,16 @@ class AppMonitorWindow(MonitorWindow):
             board.factory_save_note.setText(f"SN：{sn} 未保存成功：{snapshot['error']}。当前快照保留，可核对后点击保存重试。")
             return
         counts = snapshot.get("display_counts") or (snapshot.get("assessment") or {}).get("counts", {})
-        board.factory_save_note.setText(f"已保存到电脑 · SN：{sn} · {snapshot['robot_id']} · 已执行 {snapshot['executed']}/{snapshot['total']}，通过 {counts.get('通过', 0)}，不通过 {counts.get('不通过', 0)}，未完成 {counts.get('未完成', 0)}，未检查 {counts.get('未检查', 0)}。返回工厂即可查看；拔线或重开上位机仍保留。")
+        if not snapshot.get("board_batch"):
+            hint = "历史快照仅供核对，无法确认 17 项来自同一批次。"
+        elif counts.get("通过") == snapshot["total"]:
+            hint = "请在「结果与提交」核对 17 项的判定和证据，确认 SYS-001 主项结论。"
+        else:
+            hint = "本轮只统计本次取得的报告，历史结果另行保留。"
+        board.factory_save_note.setText(
+            f"已保存到电脑 · SN：{sn} · {snapshot['robot_id']} · 已执行 {snapshot['executed']}/{snapshot['total']}，"
+            f"通过 {counts.get('通过', 0)}，不通过 {counts.get('不通过', 0)}，"
+            f"未完成 {counts.get('未完成', 0)}，未检查 {counts.get('未检查', 0)}。{hint}")
 
     def return_factory_result(self):
         if not self.factory_guidance:

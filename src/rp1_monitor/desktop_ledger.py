@@ -26,6 +26,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .factory_bridge import valid_report_uploader
+from .ledger_sync import submission_issue
+
 STATES = {"NEW": "尚未上传", "OPEN": "测试中", "SUBMITTED": "已最终提交", "CLOSED": "已关闭"}
 ROBOT_STATES = {
     "synced": "已与机器人档案合并", "created": "已在机器人建立测试档案", "needs_identity": "机器人档案缺失，需确认 SN",
@@ -79,6 +82,8 @@ def delivery_text(receipt, basis=None):
     report = REPORTS.get(receipt.get("report_state"), "待查询")
     sent = DELIVERIES.get((receipt.get("notification") or {}).get("state"), "待查询")
     text = f"{title} r{receipt.get('revision', '?')}  ·  PDF {report}  ·  飞书 {sent}"
+    if receipt.get("tester_name") and receipt.get("report_uploader"):
+        text += f"  ·  测试人 {receipt['tester_name']}  ·  提交人 {receipt['report_uploader']}"
     if "archive_id" in receipt:
         if receipt.get("archive_id"):
             status = ARCHIVES.get(receipt.get("archive_status"), "待查询")
@@ -96,23 +101,25 @@ class LedgerReminderDialog(QDialog):
 
     def __init__(self, ledger, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("核对整机报告并提交飞书")
+        self.setWindowTitle("核对并提交整机报告")
         self.setModal(True)
         self.setMinimumWidth(560)
         pending = ledger["readiness"]["pending"]
         layout = QVBoxLayout(self)
-        self.selected_archive = QComboBox()
-        self.selected_archive.addItem("不关联结果归档", None)
-        if ledger.get("review_contract") == 1:
-            for item in ledger.get("archives", []):
-                if item.get("archive_id") and item["status"] in {
-                        "pending_review", "approved", "rejected", "evidence_uploading", "evidence_ready"}:
-                    self.selected_archive.addItem(archive_label(item), item)
         layout.addWidget(_label(f"{ledger['cycle_id']}  ·  {ledger.get('model') or '机型未登记'}  ·  "
                                 f"{ledger['event_count']} 条记录  ·  {(ledger.get('basis_digest') or '')[:12]}"))
-        if self.selected_archive.count() > 1:
-            layout.addWidget(_label("可选关联本账号已提交的 CSV。请按工位、时间和哈希核对，不能仅按 SN 关联。"))
-            layout.addWidget(self.selected_archive)
+        layout.addWidget(_label("确认后，平台将归档 CSV 和证据、提交质检、生成 PDF 并发送飞书。"
+                                "各项目保留原测试人员。后续复测需重新提交。"))
+        self.tester = QLineEdit()
+        self.uploader = QLineEdit()
+        for field, title in ((self.tester, "实际测试人"), (self.uploader, "报告提交人")):
+            line = QHBoxLayout()
+            line.addWidget(QLabel(title))
+            field.setAccessibleName(title)
+            field.setPlaceholderText("必填，请输入中文姓名")
+            line.addWidget(field)
+            layout.addLayout(line)
+            field.textChanged.connect(self._update)
         self.checks = {}
         if pending:
             layout.addWidget(_label(f"SN {ledger['sn']} 还有 {len(pending)} 个适用项目未通过或未测试：", "cardTitle"))
@@ -133,14 +140,13 @@ class LedgerReminderDialog(QDialog):
                                     "逐项核对后勾选。不适用项目仍单独标明。"))
         else:
             layout.addWidget(_label(f"SN {ledger['sn']} 全部适用项目已通过。", "cardTitle"))
-            layout.addWidget(_label("确认后由平台冻结本次记录、生成报告并发布飞书；之后的新记录需再次提交。"))
         self.note = QPlainTextEdit()
         self.note.setPlaceholderText("说明（可选，例如待测试项目的原因）")
         self.note.setMaximumHeight(72)
         layout.addWidget(self.note)
         buttons = QDialogButtonBox()
         self.back = buttons.addButton("返回复测" if pending else "返回", QDialogButtonBox.ButtonRole.RejectRole)
-        self.proceed = buttons.addButton("带未通过项生成报告并发布飞书" if pending else "生成报告并发布飞书",
+        self.proceed = buttons.addButton("带未通过项提交整机报告" if pending else "确认提交整机报告",
                                          QDialogButtonBox.ButtonRole.AcceptRole)
         self.back.setDefault(True)
         self.back.setAutoDefault(True)
@@ -151,7 +157,9 @@ class LedgerReminderDialog(QDialog):
         self._update()
 
     def _update(self, *_args):
-        self.proceed.setEnabled(all(check.isChecked() for check in self.checks.values()))
+        named = all(valid_report_uploader(f.text()) for f in (self.tester, self.uploader))
+        self.proceed.setEnabled(named and all(check.isChecked() for check in self.checks.values()))
+        self.proceed.setToolTip("" if named else "请分别填写真实中文姓名。测试人和提交人可以相同。")
 
     def acknowledged(self):
         return sorted(self.checks)
@@ -170,12 +178,11 @@ class LedgerPanel(QWidget):
         self._current_sn = current_sn
         self._ask = ask or (lambda ledger: self._ask_dialog(ledger))
         self.ledger = None
-        self._archive = None
         self._rows = []
         self._available = True
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(_label("同步记录会先读取本轮台账。取回记录可找回原件。提交报告至飞书前需确认。"))
+        layout.addWidget(_label("同步台账会保存本轮记录和原件。提交整机报告前请核对测试人和提交人。"))
         row = QHBoxLayout()
         self.sn = QLineEdit()
         self.sn.setAccessibleName("台账整机SN")
@@ -188,12 +195,12 @@ class LedgerPanel(QWidget):
         self.recover.setToolTip("按机器人编号或整机 SN 查找已备份的原始日志、曲线、附件和历史记录。")
         self.recover.clicked.connect(self.find_backup)
         self.on_recovered = None
-        self.sync_button = QPushButton("同步记录")
+        self.sync_button = QPushButton("同步台账")
         self.sync_button.setObjectName("secondary")
         self.recover.setObjectName("secondary")
         self.sync_button.setToolTip("拉取其他工位已上传的结论，补传当前 SN 待上传的记录，不发送飞书。")
         self.sync_button.clicked.connect(self.sync)
-        self.final_button = QPushButton("提交报告至飞书…")
+        self.final_button = QPushButton("提交整机报告…")
         self.final_button.setObjectName("primary")
         self.final_button.clicked.connect(self.finish)
         row.addWidget(self.sn, 1)
@@ -338,35 +345,37 @@ class LedgerPanel(QWidget):
             self.status.setText("该 SN 最近一轮测试已关闭；返修复测须由测试管理员在平台开启新轮次。")
             return
         if ledger["readiness"]["hard_blockers"]:
-            names = "、".join(item["row_key"] for item in ledger["readiness"]["hard_blockers"])
-            self.status.setText(self.status.text() + f"\n{names} 存在结论冲突。请查看各工位的实测和备注，再复测或重新确认。")
+            reasons = [item.get("reason") or item["row_key"] + " 存在结论冲突" for item in ledger["readiness"]["hard_blockers"]]
+            self.status.setText(self.status.text() + "\n" + "；".join(reasons))
             for index, row in enumerate(self._rows):
                 if row.get("conflict"):
                     self.table.setCurrentCell(index, 0)
                     break
             return
-        self._archive = None
+        if not ledger.get("review_token"):
+            self.status.setText("提交核对信息已失效，请重新同步台账。")
+            return
+        if issue := submission_issue(ledger, ledger.get("backup")):
+            self.status.setText(issue)
+            return
         decision = self._ask(ledger)
         if decision is None:
             self.status.setText("已返回，未生成报告。")
             return
-        acknowledged, note = decision
+        acknowledged, note, tester, uploader = decision
         if self.ledger is not ledger or self.selected_sn() != ledger["sn"]:
             self.status.setText("样品或账号已变化，请重新同步。")
             return
-        payload = {"sn": ledger["sn"], "acknowledged_rows": acknowledged, "note": note}
-        if ledger.get("review_token"):
-            payload["review_token"] = ledger["review_token"]
-        if self._archive:
-            payload.update({k: self._archive[k] for k in ("archive_id", "csv_sha256")})
+        payload = {"sn": ledger["sn"], "acknowledged_rows": acknowledged, "note": note,
+                   "tester_name": tester, "report_uploader": uploader, "review_token": ledger["review_token"]}
         self._request("ledger_final_submit", payload, self._submitted)
 
     def _ask_dialog(self, ledger):
         dialog = LedgerReminderDialog(ledger, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
-        self._archive = dialog.selected_archive.currentData()
-        return dialog.acknowledged(), dialog.note_text()
+        return (dialog.acknowledged(), dialog.note_text(),
+                dialog.tester.text().strip(), dialog.uploader.text().strip())
 
     def _submitted(self, value):
         receipt = value.get("receipt") or {}
@@ -379,7 +388,6 @@ class LedgerPanel(QWidget):
 
     def clear_review(self, *, keep_sn=False):
         self.ledger = None
-        self._archive = None
         self.history_report = None
         self.view_history.hide()
         self._rows = []
@@ -515,7 +523,7 @@ class LedgerPanel(QWidget):
                  STATES.get(ledger["cycle_state"], ledger["cycle_state"]),
                  f"{ledger['event_count']} 条记录", f"未上传 {ledger['unsent']} 条"]
         applicable = [r for r in ledger["rows"] if r["applicable"]]
-        passed = sum(r["original"] == "通过" for r in applicable)
+        passed = sum(r.get("display", r["original"]) == "通过" for r in applicable)
         parts.append(f"适用项目通过 {passed}/{len(applicable)}")
         if ledger.get("conflicts"):
             parts.append(f"待裁决 {len(ledger['conflicts'])} 项（含子项）")

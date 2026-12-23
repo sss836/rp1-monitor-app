@@ -6,14 +6,17 @@ from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from rp1_monitor import factory_ledger as core
-from rp1_monitor import ledger_sync
+from rp1_monitor import ledger_evidence, ledger_sync
 from rp1_monitor.platform_client import NativePlatformError
 
 
 class LedgerPlatform:
     """Applies the backend rules: union, cycle state, identity compare-and-set, final submission."""
 
-    def __init__(self, model="28轴"):
+    def __init__(self, model="28轴", *, unified=False):
+        self.unified = unified
+        self.blocks = {}
+        self.receipts = {}
         self.events, self.identity, self.submissions = {}, None, []
         self.cycle = {"n": 1, "state": "NEW", "opened_at": None}
         self.catalog = core.catalog_for(ledger_sync.PROJECT_ROWS, model)
@@ -39,7 +42,9 @@ class LedgerPlatform:
                     "sn": sn, "event_count": len(self.cycle_events(cycle_id)),
                     "basis_digest": core.basis_digest(self.cycle_events(cycle_id), cycle_id),
                     "events": [dict(e, summary=None) for e in self.cycle_events(cycle_id)],
-                    "submissions": self.submissions}
+                    "submissions": self.submissions,
+                    **({"unified_submission_contract": 1, "review_contract": 1, "backup_contract": 1}
+                       if self.unified else {})}
         if rest == ["events"]:
             if self.cycle["state"] == "CLOSED":
                 raise NativePlatformError("ledger_cycle_closed", 409)
@@ -58,7 +63,18 @@ class LedgerPlatform:
             self.identity = {k: payload.get(k) for k in ("robot_id", "archive_id", "os_instance_id", "hw_fingerprint")}
             self.sn = sn
             return self.identity
-        assert rest[0] == "cycles" and rest[2] == "final-submissions" and key
+        if rest[2:] == ["backup", "missing"]:
+            return {"missing": [k for k in payload if k not in self.blocks]}
+        if rest[2:4] == ["backup", "blocks"]:
+            assert ledger_evidence.digest(payload) == rest[-1]
+            self.blocks[rest[-1]] = payload
+            return {"sha256": rest[-1]}
+        if rest[2:] == ["backup"]:
+            assert all(k in self.blocks for f in payload["files"] for k in f["parts"])
+            return {"fingerprint": ledger_evidence.digest(ledger_evidence.encode(payload))}
+        assert self.unified and rest == ["cycles", str(self.cycle["n"]), "unified-submissions"] and key
+        if key in self.receipts:
+            return self.receipts[key]
         events = self.cycle_events(cycle_id)
         try:
             core.check_final_submission(events, cycle_id, basis=payload["basis_digest"], catalog=self.catalog,
@@ -70,6 +86,10 @@ class LedgerPlatform:
                    "report_id": f"report-{len(self.submissions) + 1}", "report_rows": lines,
                    "submitted_at": "2026-12-10T10:00:00+08:00"}
         receipt["basis_digest"] = payload["basis_digest"]
+        receipt.update({k: payload[k] for k in ("tester_name", "report_uploader", "backup_fingerprint")})
+        receipt.update(archive_id="archive-1", submission_id="submission-1", archive_status="PENDING",
+                       evidence_state="READY", report_state="PENDING", notification={"state": "WAITING_REPORT"})
+        self.receipts[key] = receipt
         self.submissions.append(receipt)
         self.cycle["state"] = "SUBMITTED"
         return receipt
@@ -81,7 +101,9 @@ def add_ledger_routes(app, platform):
 
     @app.api_route(base + "/{rest:path}", methods=["GET", "POST"])
     async def ledger(rest: str, request: Request):
-        payload = await request.json() if request.method == "POST" else None
+        payload = None
+        if request.method == "POST":
+            payload = await request.body() if "/backup/blocks/" in rest else await request.json()
         query = ("?" + request.url.query) if request.url.query else ""
         try:
             data = platform.call(request.method, base + "/" + rest + query, payload=payload,

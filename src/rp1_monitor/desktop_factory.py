@@ -2027,17 +2027,17 @@ class FactoryPanel(QScrollArea):
         self.board_profile_values = self.store.save_board_profile(values)
         return self.board_profile_values
 
-    def sync_board_snapshot(self, sn, robot_id, source_kind, reports, profile=None):
+    def sync_board_snapshot(self, sn, robot_id, source_kind, reports, profile=None, *, batch_id=None):
         """Keep the SN captured by the caller even when another local job is running."""
         if self.closing or not sn or not reports:
             return
-        self.board_queue.append((sn, robot_id, source_kind, json.loads(json.dumps(reports)), json.loads(json.dumps(profile or self.board_profile_values))))
+        self.board_queue.append((sn, robot_id, source_kind, json.loads(json.dumps(reports)), json.loads(json.dumps(profile or self.board_profile_values)), batch_id))
         self._drain_board_sync()
 
     def _drain_board_sync(self):
         if self.busy or self.result_summary.busy or not self.board_queue or self.closed:
             return
-        sn, robot_id, source_kind, reports, profile = self.board_queue.pop(0)
+        sn, robot_id, source_kind, reports, profile, batch_id = self.board_queue.pop(0)
         # shutdown waits for queued evidence writes, without making a robot request.
         def saved(board):
             if self.sn == sn:
@@ -2046,7 +2046,7 @@ class FactoryPanel(QScrollArea):
             self.board_saved.emit(sn, board)
         def failed(exc):
             self.board_saved.emit(sn, {"error": str(exc)})
-        self._job(lambda: self.store.save_board_snapshot(sn, robot_id, source_kind, reports, profile), saved, failed, allow_closing=True)
+        self._job(lambda: self.store.save_board_snapshot(sn, robot_id, source_kind, reports, profile, batch_id=batch_id), saved, failed, allow_closing=True)
 
     @staticmethod
     def _fill(table, row, values):

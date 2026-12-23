@@ -80,8 +80,8 @@ def csv_file(directory, *, source="PC-01", serial="SN-01", model="24轴", note="
     writer = csv.writer(stream)
     writer.writerow(CSV_COLUMNS)
     writer.writerow([
-        "record-1", source, serial, model, "SYS", "整机工厂测试", "项目", "SYS-001",
-        "", "基础自检", "2026-11-05T01:00:00+00:00", "2026-11-05T01:05:00+00:00",
+        "record-1", source, serial, model, "SYS", "整机工厂测试", "项目", "SYS-002",
+        "", "灯板检查", "2026-11-05T01:00:00+00:00", "2026-11-05T01:05:00+00:00",
         "执行员", "已核实", "人工检查", "通过", note,
     ])
     target.write_bytes(stream.getvalue().encode("utf-8-sig"))

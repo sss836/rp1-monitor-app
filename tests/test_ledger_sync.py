@@ -11,7 +11,7 @@ import pytest
 from fakes.fake_ledger import LedgerPlatform as Platform
 
 from rp1_monitor import collector_runtime as remote
-from rp1_monitor import ledger_sync
+from rp1_monitor import ledger_evidence, ledger_sync
 from rp1_monitor.factory_store import FactoryStore
 from rp1_monitor.robot_result_sync import synchronize
 
@@ -51,6 +51,13 @@ def entry(row, record, verdict, at="2026-12-10T08:00:00+08:00", kind="human", op
     return {"row_key": row, "record_id": record, "observed_at": at,
             "row": {"row_key": row, "sample_id": SN, "robot_id": "RP-1", "source_kind": kind, "verdict": verdict,
                     "operator": operator, "actual_result": "记录", "model_dof": 28}}
+
+
+def passing_board():
+    group = [entry(key, "r-" + key, "通过", kind="ros2") for key in ledger_sync.core.BOARD_GROUP]
+    for record in group:
+        record["row"].update(board_batch="a" * 64, board_assessed_at="2026-12-10T08:00:00+08:00")
+    return group
 
 
 @pytest.fixture
@@ -164,8 +171,8 @@ def test_reimaged_robot_is_restored_from_desktop_or_platform(tmp_path, monkeypat
 def test_final_submission_needs_acknowledged_pending_rows_and_never_reports_failed(tmp_path, monkeypatch, desks):
     a, b = desks
     robot, platform = Robot(tmp_path / "robot", monkeypatch), Platform()
-    passed = [entry(code, "r-" + code, "通过") for code, _ in ledger_sync.PROJECT_ROWS
-              if code not in {"SYS-011", "SYS-007", "SYS-008"}]
+    passed = passing_board() + [entry(code, "r-" + code, "通过") for code, _ in ledger_sync.PROJECT_ROWS
+                                if code not in {"SYS-001", "SYS-011", "SYS-007", "SYS-008"}]
     ledger_sync.sync_robot(a, CONTEXT, SN, passed + [entry("SYS-007", "r7", "不通过")], origin="PC-01",
                            exchange=robot.exchange)
     status = ledger_sync.status(a, SN)
@@ -179,7 +186,13 @@ def test_final_submission_needs_acknowledged_pending_rows_and_never_reports_fail
     ledger_sync.sync_backend(b, platform, SN)
     with pytest.raises(ledger_sync.LedgerSyncError):
         ledger_sync.final_submit(a, platform, SN, acknowledged=["SYS-007", "SYS-008"])
-    receipt = ledger_sync.final_submit(a, platform, SN, acknowledged=["SYS-007"], note="执行者确认")
+    platform.unified = True
+    state = ledger_sync.sync_backend(a, platform, SN)
+    backup = dict(complete=True, fingerprint="a" * 64,
+                  tables_digest=ledger_evidence.digest(ledger_evidence.encode(ledger_evidence.items(a, SN))))
+    receipt = ledger_sync.final_submit(a, platform, SN, acknowledged=["SYS-007"], note="执行者确认",
+                                       tester="张三", uploader="李四", backup=backup,
+                                       expected=ledger_sync.review_basis(state))
     displays = {row["row_key"]: row["display"] for row in receipt["report_rows"]}
     assert receipt["overall"] == "部分功能待测试" and displays["SYS-007"] == "需复测"
     assert displays["SYS-011"] == "通过（不适用）" and "不通过" not in displays.values()
@@ -288,7 +301,7 @@ def test_native_service_syncs_and_submits_through_the_signed_in_session(tmp_path
     from rp1_monitor.platform_client import NativePlatformError
     from rp1_monitor.platform_workspace import NativePlatformService
 
-    app, platform = fake_mfg_backend(), Platform()
+    app, platform = fake_mfg_backend(), Platform(unified=True)
     add_ledger_routes(app, platform)
     service = NativePlatformService(tmp_path / "private")
     with run_fake(app) as url:
@@ -297,15 +310,30 @@ def test_native_service_syncs_and_submits_through_the_signed_in_session(tmp_path
             service.operation("login", app.state.account)
             with closing(service._records_store()) as store:
                 store.set_model_dof(SN, 28)
-                ledger_sync.record_entries(store, SN, [entry(code, "r-" + code, "通过") for code, _ in ledger_sync.PROJECT_ROWS
-                                                       if code not in {"SYS-011", "SYS-007"}], origin="PC-01", operator="")
+                store.save_estop_pairing(SN, "pass")
+                ledger_sync.record_entries(store, SN, passing_board() + [
+                    entry(code, "r-" + code, "通过") for code, _ in ledger_sync.PROJECT_ROWS
+                    if code not in {"SYS-001", "SYS-011", "SYS-007"}], origin="PC-01", operator="")
             synced = service.operation("ledger_sync", {"sn": SN})["ledger"]
-            assert synced["unsent"] == 0 and len(platform.events) == 11
+            assert synced["unsent"] == 0 and len(platform.events) == 28
             assert [row["row_key"] for row in synced["readiness"]["pending"]] == ["SYS-007"]
             with pytest.raises(NativePlatformError) as error:
-                service.operation("ledger_final_submit", {"sn": SN, "acknowledged_rows": []})
+                service.operation("ledger_final_submit", {"sn": SN, "review_token": synced["review_token"], "acknowledged_rows": []})
             assert error.value.code == "ledger_ack_mismatch" and "重新确认" in error.value.message
-            done = service.operation("ledger_final_submit", {"sn": SN, "acknowledged_rows": ["SYS-007"], "note": "确认"})
+            assert synced["backup"]["complete"], synced["backup"]
+            final = dict(sn=SN, review_token=synced["review_token"], acknowledged_rows=["SYS-007"],
+                         note="确认", tester_name="张三", report_uploader="李四")
+            for change, code in [({"tester_name": ""}, "ledger_names_required"),
+                                 ({"report_uploader": "zb"}, "ledger_names_required"),
+                                 ({"review_token": None}, "ledger_basis_stale"),
+                                 ({"archive_id": "old"}, "ledger_archive_mismatch")]:
+                with pytest.raises(NativePlatformError) as error:
+                    service.operation("ledger_final_submit", final | change)
+                assert error.value.code == code and not platform.submissions
+            done = service.operation("ledger_final_submit", final)
+            assert done["receipt"]["archive_id"] and done["receipt"]["tester_name"] == "张三"
+            assert done["receipt"]["report_uploader"] == "李四"
+            assert done["receipt"]["backup_fingerprint"] == synced["backup"]["fingerprint"]
             assert done["receipt"]["overall"] == "部分功能待测试" and len(platform.submissions) == 1
             assert service.operation("ledger_status", {"sn": SN})["ledger"]["cycle_state"] == "SUBMITTED"
             assert service.operation("ledger_lookup", {"robot_id": "RP-1"}) == {"items": [], "session": service.session()}
@@ -875,3 +903,66 @@ def test_wireless_cross_station_through_packaged_helper_and_native_window(tmp_pa
         panel.shutdown()
         panel.deleteLater()
         app.processEvents()
+
+
+def test_unified_uses_confirmed_facts_and_never_falls_back_to_report_only(desks):
+    store, _ = desks
+    platform = Platform(unified=True)
+    store.save_estop_pairing(SN, "pass")
+    ledger_sync.record_local(store, SN)
+    state = ledger_sync.sync_backend(store, platform, SN)
+    pending = [row["row_key"] for row in state["readiness"]["pending"]]
+    backup = dict(complete=True, fingerprint="a" * 64,
+                  tables_digest=ledger_evidence.digest(ledger_evidence.encode(ledger_evidence.items(store, SN))))
+    options = dict(tester="张三", uploader="李四", acknowledged=pending, backup=backup,
+                   expected=ledger_sync.review_basis(state))
+    platform.unified = False
+    legacy = ledger_sync.review_basis(ledger_sync.sync_backend(store, platform, SN))
+    with pytest.raises(ledger_sync.LedgerSyncError, match="升级"):
+        ledger_sync.final_submit(store, platform, SN, **(options | {"expected": legacy}))
+    platform.unified = True
+    with pytest.raises(ledger_sync.LedgerSyncError, match="原件备份"):
+        ledger_sync.final_submit(store, platform, SN, **(options | {"backup": dict(backup, complete=False)}))
+    store.save_estop_pairing(SN, "fail")
+    with pytest.raises(ledger_sync.LedgerSyncError, match="实测原件已变化"):
+        ledger_sync.final_submit(store, platform, SN, **options)
+    assert not platform.submissions
+    assert not any(path.endswith("-submissions") for _, path in platform.calls)
+
+
+@pytest.mark.parametrize("problem", ["archive", "overall", "child", "duplicate"])
+def test_unified_bad_receipt_and_retry_do_not_publish_twice(desks, monkeypatch, problem):
+    store, _ = desks
+    platform = Platform(unified=True)
+    store.save_estop_pairing(SN, "pass")
+    ledger_sync.record_local(store, SN)
+    state = ledger_sync.sync_backend(store, platform, SN)
+    backup = dict(complete=True, fingerprint="a" * 64,
+                  tables_digest=ledger_evidence.digest(ledger_evidence.encode(ledger_evidence.items(store, SN))))
+    options = dict(tester=" 张三 ", uploader="李四", backup=backup, expected=ledger_sync.review_basis(state),
+                   acknowledged=[row["row_key"] for row in state["readiness"]["pending"]])
+    original = platform.call
+    keys = []
+
+    def incomplete(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if path.endswith("/unified-submissions"):
+            keys.append(kwargs["key"])
+            if len(keys) == 1:
+                if problem == "overall":
+                    return dict(reply, overall="通过")
+                if problem == "child":
+                    return dict(reply, report_rows=[dict(row, display="通过") if row["row_key"] == "SYS-001" else row
+                                                    for row in reply["report_rows"]])
+                if problem == "duplicate":
+                    return dict(reply, report_rows=[reply["report_rows"][1], *reply["report_rows"][1:]])
+                return dict(reply, archive_id=None)
+        return reply
+
+    monkeypatch.setattr(platform, "call", incomplete)
+    with pytest.raises(ledger_sync.LedgerSyncError, match="回执"):
+        ledger_sync.final_submit(store, platform, SN, **options)
+    assert not ledger_sync.last_receipt(store, SN)
+    result = ledger_sync.final_submit(store, platform, SN, **options)
+    assert keys[0] == keys[1] and len(platform.submissions) == 1
+    assert result["archive_id"] and result["tester_name"] == "张三"

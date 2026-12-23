@@ -35,11 +35,15 @@ def test_report_never_says_failed_and_not_applicable_counts_as_passed():
     def event(row, verdict, at, origin="PC-01", kind="measurement", parents=()):
         return core.make_event(sn="RP1-0001", cycle_id=cycle, row_key=row, kind=kind, verdict=verdict,
                                hlc=[at, 0, origin], origin=origin, parents=list(parents),
+                               evidence=["b" * 64] if row in core.BOARD_GROUP else [],
+                               summary={"entry": {"row": {"sample_id": "RP1-0001", "row_key": row,
+                                        "verdict": verdict, "board_batch": "b" * 64}}} if row in core.BOARD_GROUP else None,
                                operator="李四" if kind == "manual" else "")
 
     failed = event("SYS-002", "不通过", 1)
     events = [event("SYS-001", "通过", 1), failed, event("SYS-003", "不适用", 1),
               event("SYS-002", "通过", 2, parents=[failed["event_id"]])]
+    events.extend(event(key, "通过", 1) for key in core.BOARD_ROWS)
     rows = [("SYS-001", "a"), ("SYS-002", "b"), ("SYS-003", "c"), ("SYS-011", "d"), ("SYS-004", "e")]
     catalog = core.catalog_for(rows, "28轴")
     states = core.project(events, cycle)

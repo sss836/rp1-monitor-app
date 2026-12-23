@@ -134,6 +134,11 @@ def unmeasured_motion_child(rows):
 
 
 def unresolved_factory_rows(rows):
+    from .factory_test_catalog import BOARD_CASE_CODES
+
+    board = [r for r in rows if r["case_code"] == "SYS-001" and r["level"] == "子项"]
+    board_ids = {r.get("source_id", r.get("original_check_id")) for r in board if r["verdict"] == "通过"}
+    board_complete = len(board) == len(BOARD_CASE_CODES) and board_ids == set(BOARD_CASE_CODES)
     unmeasured = unmeasured_motion_child(rows)
     walk = applicable_walking_verdict(rows)
     partial = False
@@ -144,6 +149,9 @@ def unresolved_factory_rows(rows):
                    and any(r["level"] == "子项" and r["verdict"] in {"通过", "不通过"} for r in motion))
     for row in rows:
         code, verdict = row["case_code"], row["verdict"]
+        if code == "SYS-001" and row["level"] == "项目" and verdict == "通过" and not board_complete:
+            yield row
+            continue
         if walk is not None and code == "SYS-010":
             if running_not_applicable(row):
                 continue

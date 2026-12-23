@@ -10,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid5
 import httpx
 
 from . import factory_traceability as trace
-from .collector_runtime import MOTOR_RESULT_KEYS, legacy_summary_fields, prefer_latest
+from .collector_runtime import MOTOR_RESULT_KEYS, board_rank, legacy_summary_fields, prefer_latest
 from .deploy_policy import station_headers
 from .factory_client import FactoryClient, FactoryClientError, _local_url
 from .factory_result_summary import VERDICTS, report_rows
@@ -18,7 +18,7 @@ from .factory_store import is_free_session
 
 _FIELDS = ("case_code", "source_id", "test_name", "level", "category", "source_kind", "verdict",
            "actual_result", "started_at", "ended_at", "operator", "notes", "soc_summary",
-           "criterion", "criterion_source", "station_id")
+           "criterion", "criterion_source", "station_id", "board_batch", "board_assessed_at")
 _SOURCES = {"human", "ros2", "socketcan", "hardware", "version_bound_encoder_observation",
             "version_bound_zero_reference_observation"}
 MOTION_ROWS = {
@@ -143,6 +143,21 @@ def _remote_source(store, sn, row, remote, motion):
                        str(store.packages / segment["segment_id"] / "manifest.json") for segment in motion))
         trace.remember_source(store.db, sn, dict(row, evidence_inputs=[motion, remote]))
     return prior_token
+
+
+def select_board(board, cached, keys):
+    """Filter the working copy only. Never fill gaps from another snapshot."""
+    remote = board_rank(cached.get("SYS-001", {}).get("row", {}))
+    local = board_rank({"board_batch": board.get("board_batch"),
+                        "board_assessed_at": (board.get("assessment") or {}).get("assessed_at")}) if board else None
+    if board and board["executed"] and (not remote or (local and local > remote)):
+        for key in keys:
+            cached.pop(key, None)
+        return board
+    for key in keys:
+        if key in cached and board_rank(cached[key]["row"]) != remote:
+            cached.pop(key)
+    return None if remote and remote != local else board
 
 
 def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, syncing):

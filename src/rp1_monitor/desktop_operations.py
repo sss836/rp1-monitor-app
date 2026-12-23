@@ -34,7 +34,12 @@ from .board_check_view import board_check_view
 from .capabilities import evaluate_capabilities
 from .desktop_chat import CHAT_STYLE, ChatInput, ChatMessage, message_row, text_label
 from .desktop_models import ModelDialog
-from .factory_board_profile import BoardTestProfile, default_board_profile, factory_board_view, selected_image
+from .factory_board_profile import (
+    BoardTestProfile,
+    default_board_profile,
+    factory_board_view,
+    selected_image,
+)
 from .health_view import build_health
 from .operations_client import validate_url
 from .profiles import RobotProfile
@@ -706,6 +711,7 @@ class BoardDiagnosticsPanel(QWidget):
         self.batch_active = False
         self.batch_current = None
         self.batch_context = None
+        self.batch_id = None
         self.round_reports = None
         self.round_previous_ids = {}
         self.setObjectName("boardPanel")
@@ -983,8 +989,6 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             validated.append((identity, report))
         for identity, report in validated:
             self.reports[identity] = report
-            if self.round_reports is not None and report.get("report_id") and report["report_id"] != self.round_previous_ids.get(identity):
-                self.round_reports[identity] = report
         if latest:
             source = (
                 "模拟数据 · 软件验证"
@@ -1049,13 +1053,19 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         if pending and pending.get("job_id") and job.get("state") == "completed" and job.get("job_id") == pending["job_id"]:
             identity = pending["plugin_id"]
             report = self.reports.get(identity)
-            if report and job.get("report_id") == report.get("report_id"):
+            if report and job.get("report_id") and job["report_id"] == report.get("report_id"):
                 self._pending_run = None
+                if self.round_reports is not None:
+                    if report["report_id"] == self.round_previous_ids.get(identity):
+                        self.stop_batch(f"{identity} 返回了上次的报告编号，已停止本轮，请核对原件。")
+                        return
+                    self.round_reports[identity] = report
+                    self._render_table()
+                    self._selection_changed()
                 self.report_ready.emit({
                     "token": pending["token"], "robot_id": self.robot_id,
                     "source_kind": report["source_kind"],
-                    "reports": {key: dict(value) for key, value in self.reports.items()
-                                if value.get("report_id") == job["report_id"]},
+                    "reports": {identity: dict(report)},
                 })
                 if self.batch_active and self.batch_current == identity:
                     self.batch_current = None
@@ -1211,6 +1221,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         except ValueError as exc:
             self.status.setText(f"SN无效，未开始检查：{exc}")
             return
+        self.batch_id = str(uuid4())
         self.batch_context = (self.robot_id, self.source_kind, self.factory_sn.text().strip())
         self.round_previous_ids = {key: value.get("report_id") for key, value in self.reports.items()}
         self.round_reports = {}
@@ -1317,6 +1328,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             self._pending_run = {"token": str(uuid4()), "plugin_id": body["plugin_id"]}
             self.run_requested.emit({
                 **self._pending_run, "robot_id": self.robot_id, "source_kind": self.source_kind,
+                "batch_id": self.batch_id if batch else self._pending_run["token"],
             })
         generation = self.generation
         self.busy = True
@@ -1336,6 +1348,8 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 head = result.head()
                 self._native_bms_report_id = head["report_id"]
                 self._merge_reports({"checks": [{"id": "BMS_RECOVERY", "latest": head}]})
+                if pending and batch and self.round_reports is not None:
+                    self.round_reports["BMS_RECOVERY"] = head
                 self._render_table()
                 self._selection_changed()
                 self.status.setText(result.message)

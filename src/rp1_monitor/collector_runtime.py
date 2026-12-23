@@ -564,8 +564,24 @@ def legacy_summary_fields(fields):
     return data
 
 
+def board_rank(row):
+    """Select one frozen assessment. Robot report timestamps may predate a reimage."""
+    batch = row.get("board_batch")
+    if not isinstance(batch, str) or not re.fullmatch("[0-9a-f]{64}", batch):
+        return None
+    try:
+        stamp = datetime.fromisoformat(row.get("board_assessed_at", ""))
+    except (TypeError, ValueError):
+        return None
+    return (stamp, batch) if stamp.tzinfo else None
+
+
 def prefer_latest(entry, order, previous, previous_order):
     """A full motor receipt wins over its own legacy projection at the same test time."""
+    if entry["row_key"].split("/")[0] == "SYS-001":
+        new, old = board_rank(entry["row"]), board_rank(previous["row"])
+        if new != old:
+            return new is not None and (old is None or new > old)
     if order[0] == previous_order[0] and entry["row_key"] in MOTOR_RESULT_KEYS:
         row, old = entry["row"], previous["row"]
         if row != old:
@@ -658,6 +674,14 @@ def _publish_private(directory, path, data):
             temporary.unlink(missing_ok=True)
 
 
+def _current_board_entries(entries):
+    """A partial self-check cannot inherit other runs' results in the legacy view."""
+    parent = next((e["row"] for e in entries if e["row_key"] == "SYS-001"), {})
+    rank = board_rank(parent)
+    return [e for e in entries if not e["row_key"].startswith("SYS-001/")
+            or e["row_key"] == "SYS-001/deploy-version" or board_rank(e["row"]) == rank]
+
+
 def _merge_latest(home, robot_id, sn, incoming):
     """Merge schema 1 summaries (newest per row) and return the saved entries."""
     directory = _plain_parents(home / _LATEST_DIRECTORY, home)
@@ -713,7 +737,7 @@ def _merge_latest(home, robot_id, sn, incoming):
                     os.close(fd)
             finally:
                 temporary.unlink(missing_ok=True)
-    return entries
+    return _current_board_entries(entries)
 
 
 # Schema 2: an archive header that survives collector reinstalls (it is not inside MANAGED)
@@ -987,7 +1011,7 @@ def _factory_ledger(home, root, request):
                              _LATEST_BYTES)
         snapshot = json.loads(raw) if raw else {}
         if snapshot.get("sn") == sn and snapshot.get("robot_id") == robot_id:
-            legacy = snapshot.get("entries") or []
+            legacy = _current_board_entries(snapshot.get("entries") or [])
     return {
         "robot_id": robot_id, "sn": sn, "installed_sn": installed_sn, "header": header,
         "os_instance_id": os_instance, "hw_fingerprint": hardware,
