@@ -301,10 +301,15 @@ class FactoryWorkbench(QWidget):
             line.addWidget(prompt, 1)
             self.review_prompts[key] = prompt
             self.review_buttons[key] = {}
+            if key == "SYS-001":
+                self.board_review_button = self._button(
+                    line, "复核 17 个子项", lambda: host.show_case_result("SYS-001"), primary=True)
             for answer in ("通过", "不通过"):
                 button = self._button(line, answer, lambda _checked=False, k=key, v=answer:
                                       host.confirm_case(k, v), primary=answer == "通过")
                 button.setAccessibleName(f"{key} 人工确认 {answer}")
+                if key == "SYS-001":
+                    button.setText("复核" + answer)
                 self.review_buttons[key][answer] = button
             body.addWidget(bar)
             bar.hide()
@@ -329,7 +334,7 @@ class FactoryWorkbench(QWidget):
                     primary=target == "software_zero")
         elif code in ("SYS-001", "SYS-005"):
             target, caption = {
-                "SYS-001": ("board", "前往基础自检（17项）"),
+                "SYS-001": ("board", "前往硬件自检（17项）"),
                 "SYS-005": ("calibration", "前往标定"),
             }[code]
             host.tool_buttons[target] = self._button(actions, caption,
@@ -456,7 +461,10 @@ class FactoryWorkbench(QWidget):
         if code in WIFI_CASES:
             self._button(results, "查看无线复测历史", lambda: open_wifi(host, code, history=True))
         else:
-            self._button(results, "查看结果 / 逐项复核", lambda _checked=False, value=code: host.show_case_result(value))
+            result_button = self._button(results, "查看结果 / 逐项复核", lambda _checked=False, value=code: host.show_case_result(value))
+            if code == "SYS-001":
+                self.board_details_button = result_button
+                result_button.setText("查看并复核 17 个子项")
         if code == "SYS-001":
             host.tool_buttons["hardware_notes"] = self._button(results, "查看灯板 / 电机参数说明",
                 lambda: host.tool_requested.emit("hardware_notes", 1))
@@ -604,10 +612,21 @@ class FactoryWorkbench(QWidget):
                     continue
                 prompt = self.review_prompts[key]
                 prompt.parentWidget().setVisible(key in choices)
+                if key == "SYS-001":
+                    self.board_details_button.setVisible(key not in choices)
+                    self.board_review_button.setEnabled(idle)
                 if key not in choices:
                     continue
                 reason = choices[key]
                 text = QUESTIONS[key]
+                if key == "SYS-001":
+                    missing = sum(r["level"] == "子项" and r["verdict"] == "未测试" for r in group)
+                    text = "SYS-001 主项复核"
+                    if missing and reason:
+                        text = f"本轮已取得 {17 - missing}/17 项，还缺 {missing} 项报告。"
+                        reason = "请前往硬件自检，完成本轮后再复核通过。"
+                    elif not reason:
+                        text = "同一批次 17 项均已通过，请核对明细后点「复核通过」。"
                 if rows[key].get("source_kind") == "simulated":
                     text = "模拟数据 · " + text
                 if recording:

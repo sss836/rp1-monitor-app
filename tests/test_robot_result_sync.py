@@ -214,6 +214,12 @@ def test_workbench_answers_robot_questions_without_saving_legacy_stage(tmp_path,
         app.processEvents()
         assert not panel.local_rows and all(rows()[k]["robot_summary"] for k in ("SYS-001", "SYS-005", "SYS-009", WALK))
         summary = panel.result_summary
+        assert wb.select_case("SYS-001")
+        assert wb.board_review_button.isVisible() and wb.review_buttons["SYS-001"]["通过"].text() == "复核通过"
+        wb.board_review_button.click()
+        assert panel.work_tabs.currentIndex() == 2 and summary.show_children.isChecked()
+        assert sum(r["case_code"] == "SYS-001" and r["level"] == "子项" for r in summary._visible_rows) == 17
+        assert rows()["SYS-001"]["verdict"] == "待复核"
         panel.show_case_result("SYS-009")
         summary.fields["operator"].setText("张三")
         summary.fields["notes"].setPlainText("现场备注")

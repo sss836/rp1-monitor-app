@@ -12,6 +12,7 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .board_check_view import board_check_view
+from .board_check_view import BoardCheckView, board_check_view
 from .capabilities import evaluate_capabilities
 from .desktop_chat import CHAT_STYLE, ChatInput, ChatMessage, message_row, text_label
 from .desktop_models import ModelDialog
@@ -90,7 +91,7 @@ class OperationWorker(QThread):
                 elif self.action == "doctor":
                     response = client.get(base + "/api/v1/doctor")
                 elif self.action == "board_status":
-                    response = client.get(base + "/api/v1/board-diagnostics")
+                    response = client.get(base + "/api/v1/board-diagnostics", timeout=6)
                 elif self.action == "board_run":
                     response = client.post(base + "/api/v1/board-diagnostics/runs", json=self.body)
                 elif self.action == "export":
@@ -474,7 +475,7 @@ class OperationsPanel(QWidget):
             self.metric_select.setCurrentIndex(max(0, self.metric_select.findData(chosen)))
             self._catalog = catalog
 
-    def mark_disconnected(self):
+    def mark_disconnected(self, *, preview_expired=False):
         if self.frame:
             self._generation += 1
         self.frame = {}
@@ -484,7 +485,8 @@ class OperationsPanel(QWidget):
         self.status.setText("连接中断；已有消息为历史查询快照")
         self.table.setRowCount(0)
         self._context_key = None
-        self.board_panel.set_robot(None)
+        # Expiring a preview does not end the selected monitor session.
+        self.board_panel.set_robot(self.board_panel.robot_id if preview_expired else None, connected=False)
 
     def start(self, action):
         if self.busy:
@@ -676,6 +678,7 @@ class BoardDiagnosticsPanel(QWidget):
 
     run_requested = Signal(object)
     report_ready = Signal(object)
+    AUTO_RESUME_SECONDS = 10
 
     def __init__(self, source_url):
         super().__init__()
@@ -712,8 +715,18 @@ class BoardDiagnosticsPanel(QWidget):
         self.batch_current = None
         self.batch_context = None
         self.batch_id = None
+        self._batch_url = None
+        self._last_batch_job = None
+        self._paused_at = None
+        self._manual_resume = False
+        self._link_epoch = 0
         self.round_reports = None
         self.round_previous_ids = {}
+        self._saved_sn = ""
+        self._saved_rows = {}
+        self._saved_reports = {}
+        self._saved_parent = {}
+        self._saved_batch_id = None
         self.setObjectName("boardPanel")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(
@@ -763,11 +776,18 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         archive.addWidget(self.image_button)
         layout.addLayout(archive)
         self.factory_save_note = text_label(
-            "未关联工厂SN。已有结果可直接保存，无需重测；会保留各项原来的时间和结论。",
+            "未关联工厂 SN。历史快照可保存供核对，整轮判定只使用本次取得的报告。",
             "chatMuted",
         )
         layout.addWidget(self.factory_save_note)
-        layout.addWidget(self.summary)
+        progress = QHBoxLayout()
+        progress.addWidget(self.summary, 1)
+        self.review_button = QPushButton("复核 SYS-001")
+        self.review_button.setObjectName("contextAction")
+        progress.addWidget(self.review_button)
+        self.history_toggle = QCheckBox("查看机器人历史快照")
+        progress.addWidget(self.history_toggle)
+        layout.addLayout(progress)
         actions = QHBoxLayout()
         actions.setSpacing(10)
         self.select = QComboBox()
@@ -779,7 +799,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         for identity, title in self.plugins.items():
             self.select.addItem(f"{identity} · {title}" if identity.startswith("RP") else title, identity)
         actions.addWidget(self.select, 1)
-        self.refresh = QPushButton("读取状态 / 历史报告")
+        self.refresh = QPushButton("读取板端状态")
         self.run = QPushButton("运行所选单项")
         for button, action in ((self.refresh, "board_status"), (self.run, "board_run")):
             button.setObjectName("contextAction")
@@ -810,7 +830,8 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         self.table = QTableWidget(0, 5)
         self.table.setObjectName("boardChecks")
         self.table.setAccessibleName("按组展示的基础自检及最近结果")
-        self.table.setHorizontalHeaderLabels(["分组", "检查项目", "测试结果", "结果说明", "完成时间"])
+        self.table.setHorizontalHeaderLabels(["分组", "检查项目", "测试结果", "结果说明", "报告时间"])
+        self.table.horizontalHeaderItem(4).setToolTip("原报告的完成时间，按电脑时区显示。上位机判定时间另行记录。")
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -875,7 +896,8 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         self.cooldown.timeout.connect(self._update_controls)
         self.select.currentIndexChanged.connect(self._selection_changed)
         self.select.currentIndexChanged.connect(self._update_controls)
-        self.factory_sn.textChanged.connect(self._update_controls)
+        self.factory_sn.textChanged.connect(self._sn_changed)
+        self.history_toggle.toggled.connect(self._refresh_view)
         self.table.currentCellChanged.connect(self._table_selected)
         self._render_table()
         self._selection_changed()
@@ -889,10 +911,18 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             and source_kind in (None, self.source_kind)
         ):
             return
+        identity_changed = bool(robot_id) and (robot_id != self.robot_id or source_kind not in (None, self.source_kind))
+        if self.batch_active and not identity_changed:
+            # Preview freshness can lapse while the separate board endpoint is still
+            # working. Preserve the in-flight POST receipt, never replay the request.
+            self.connected = connected
+            self._link_epoch += 1
+            self._pause_batch("采集连接中断" if not connected else "连接已恢复，待核对本轮任务",
+                              manual=not robot_id)
+            return
         self.generation += 1
         if self.batch_active:
-            self.stop_batch("连接或机器人身份已变化，本轮停止；重连不会自动重新执行。")
-        identity_changed = bool(robot_id) and (robot_id != self.robot_id or source_kind not in (None, self.source_kind))
+            self.stop_batch("机器人或数据来源已更换，本轮停止。已保存结果保留在原 SN。")
         if identity_changed:
             self._pending_run = None
             self.factory_save_note.setText("已切换机器人。新检查按上方SN归档；请核对SN，现有历史快照需手动关联。")
@@ -912,6 +942,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             self.reports.clear()
             self._native_bms_report_id = None
             self.round_reports = None
+            self.history_toggle.setChecked(False)
             self.output.clear()
             self._cooldown_until = 0.0
             self._render_table()
@@ -923,6 +954,14 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         )
         self._update_controls()
 
+    def _pause_batch(self, reason, *, manual=False):
+        if self._paused_at is None:
+            self._paused_at = time.monotonic()
+        self._manual_resume = self._manual_resume or manual
+        self.enabled = False
+        self.poll.stop()
+        self.status.setText(reason + "。暂停发起新检查，已发出的任务不会重复执行。")
+        self._update_controls()
 
     @staticmethod
     def _time(value):
@@ -1018,6 +1057,43 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             result["source_kind"],
         ):
             raise ValueError("板端来源与当前机器人不一致")
+        if self.batch_active:
+            if not self.connected or not result.get("enabled"):
+                self._pause_batch("暂时无法读取板端实时状态")
+                return
+            if self.source_kind is not None and result.get("source_kind") != self.source_kind:
+                self.stop_batch("无法确认板端数据来源，本轮停止。")
+                return
+            job = result.get("job") or {}
+            pending = self._pending_run or {}
+            if pending.get("job_id"):
+                if not job.get("job_id"):
+                    self._pause_batch("暂未读到原任务编号")
+                    return
+                if (job.get("job_id") != pending["job_id"]
+                        or job.get("plugin_id", pending["plugin_id"]) != pending["plugin_id"]):
+                    self._pending_run = None
+                    self.stop_batch("板端任务与本轮不一致，已停止后续检查。请核对原始报告。")
+                    return
+                if job.get("state") not in {"completed", "running", "error"}:
+                    self._pause_batch("当前任务状态未确认")
+                    return
+            elif self._paused_at is not None and self._last_batch_job:
+                # During cooldown there is no pending POST. Verify the most
+                # recent completed task before issuing another check.
+                if not job.get("job_id"):
+                    self._pause_batch("暂未读到上一项任务编号")
+                    return
+                if (job.get("state") != "completed"
+                        or (job["job_id"], job.get("report_id")) != self._last_batch_job):
+                    self.stop_batch("暂停期间板端任务已变化，本轮停止。已保存的检查结果保留。")
+                    return
+            if self._paused_at is not None and not self._manual_resume:
+                if time.monotonic() - self._paused_at >= self.AUTO_RESUME_SECONDS:
+                    self._pause_batch("等待板端确认已达 10 秒", manual=True)
+                    return
+                self._paused_at = None
+                self.batch_status.setText(f"已核对本轮任务，继续检查 · SN {self.batch_context[2]}")
         self._merge_reports(result)
         self.enabled = bool(result.get("enabled")) and self.connected
         from .factory_basic_checks import BASIC_CHECKS
@@ -1045,7 +1121,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             self.status.setText(self.status.text() + f"\n当前采集端支持{len(self.supported_checks)}/{len(BASIC_CHECKS)}项；需更新机器人observer才能执行：" + "、".join(missing) + "。")
         self._render_table()
         self._selection_changed()
-        if self.running:
+        if self.running and not self._manual_resume:
             self.poll.start()
         self._update_controls()
 
@@ -1059,7 +1135,8 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                     if report["report_id"] == self.round_previous_ids.get(identity):
                         self.stop_batch(f"{identity} 返回了上次的报告编号，已停止本轮，请核对原件。")
                         return
-                    self.round_reports[identity] = report
+                    self._record_round_report(identity, report)
+                    self._last_batch_job = (job["job_id"], report["report_id"])
                     self._render_table()
                     self._selection_changed()
                 self.report_ready.emit({
@@ -1069,13 +1146,79 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 })
                 if self.batch_active and self.batch_current == identity:
                     self.batch_current = None
+            elif self.batch_active:
+                self._pause_batch("任务完成，但还未取得匹配的报告", manual=True)
         elif pending and job.get("job_id") == pending.get("job_id") and job.get("state") == "error":
             self._pending_run = None
             if self.batch_active:
                 self.stop_batch("执行器未完成当前检查，本轮停止：" + str(job.get("error", "请核对采集端")))
 
+    def _record_round_report(self, identity, report):
+        self.round_reports[identity] = report
+        if self.batch_active and self._paused_at is None:
+            self.batch_status.setText(
+                f"本轮已取得 {len(self.round_reports)}/{len(self.plugins)} 项报告 · 已收到 {identity} · SN：{self.batch_context[2]}")
+
+    def _sn_changed(self, sn):
+        self._update_controls()
+        if self.batch_context and sn.strip() != self.batch_context[2]:
+            self.round_reports = None
+        self.factory_save_note.setText("请核对归档 SN。历史快照仅供核对，不能补齐本轮缺项。")
+        self.history_toggle.setChecked(False)
+        self._refresh_view()
+
+    def set_factory_results(self, sn, rows, snapshot):
+        """Use the workbench's saved verdicts. Raw evidence must belong to that exact batch."""
+        self._saved_sn = sn
+        group = [row for row in rows if row["case_code"] == "SYS-001" and row["sample_id"] == sn]
+        self._saved_rows = {r["source_id"]: r for r in group if r["level"] == "子项"}
+        self._saved_parent = next((r for r in group if r["level"] == "项目"), {})
+        self._saved_reports = {}
+        self._saved_batch_id = None
+        batch = self._saved_parent.get("board_batch")
+        if batch and snapshot and batch == snapshot.get("board_batch"):
+            self._saved_reports = {c["id"]: c["latest"] for c in snapshot["checks"] if c["latest"]}
+            self._saved_batch_id = snapshot["assessment"]["batch_id"]
+        self._use_saved_round()
+        self._refresh_view()
+
+    def _round_saved(self):
+        return (self.batch_context and self.batch_context[2] == self._saved_sn
+                and self.batch_id == self._saved_batch_id and self.round_reports == self._saved_reports)
+
+    def _use_saved_round(self):
+        if not self.batch_active and (self.round_reports == {} or self._round_saved()):
+            self.round_reports = None
+
+    def _refresh_view(self):
+        self._render_table()
+        self._selection_changed()
+        self._update_controls()
+
+    def _saved_view(self):
+        sn = self.factory_sn.text().strip()
+        if self.history_toggle.isChecked() or not sn:
+            return None
+        if self.round_reports is not None and not self._round_saved():
+            return None
+        return self._saved_rows if sn == self._saved_sn else {}
+
     def shown_reports(self):
-        return self.reports if self.round_reports is None else self.round_reports
+        if self.history_toggle.isChecked():
+            return self.reports
+        if self.round_reports is not None:
+            return self.round_reports
+        if self._saved_view() is not None:
+            return self._saved_reports if self.factory_sn.text().strip() == self._saved_sn else {}
+        return self.reports
+
+    def _view(self, identity, shown):
+        saved = self._saved_view()
+        if saved is None:
+            return factory_board_view(identity, shown.get(identity), self.factory_profile, shown)
+        row = saved.get(identity, {})
+        lines = (row.get("actual_result") or "本轮尚未取得报告。").splitlines()
+        return BoardCheckView(row.get("verdict", "未测试"), lines[0], tuple(lines[1:]), "")
 
     def _render_table(self):
         self.table.blockSignals(True)
@@ -1086,9 +1229,10 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         self.profile_note.setText(f"镜像 {version} · {origin}" if version else "请先核对 RP002 镜像身份")
         self.image_button.setText(f"配置 {version}" if version else "按实测镜像配置")
         self.image_button.setEnabled(bool(version) and self.profile_button.isEnabled())
+        views = {}
         for row, (identity, title) in enumerate(self.plugins.items()):
             report = shown.get(identity)
-            view = factory_board_view(identity, report, self.factory_profile, shown)
+            view = views[identity] = self._view(identity, shown)
             values = (
                 self.groups.get(identity, "其他"),
                 f"{identity} · {title}" if identity.startswith("RP") else title,
@@ -1117,14 +1261,36 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 self.table.setItem(row, column, item)
             self.table.setRowHeight(row, 37)
         self.table.blockSignals(False)
-        views = [factory_board_view(key, shown.get(key), self.factory_profile, shown) for key in self.plugins]
-        counts = {label: sum(view.label == label for view in views) for label in ("通过", "不通过", "未完成", "未检查")}
-        simulated = self.source_kind == "simulated" or any(r["source_kind"] == "simulated" for r in shown.values())
-        self.summary.setText(
-            ("模拟数据 · 非实机 ｜ " if simulated else "本轮检查 ｜ " if self.round_reports is not None else "机器人检查快照 ｜ ")
-            + f"通过 {counts['通过']}    不通过 {counts['不通过']}    未完成 {counts['未完成']}    未检查 {counts['未检查']}"
-        )
-        unchecked = [title for key, title in self.plugins.items() if not shown.get(key)]
+        saved = self._saved_view()
+        sn = self.factory_sn.text().strip()
+        parent = self._saved_parent if sn and sn == self._saved_sn else {}
+        if saved is not None:
+            simulated = any(r.get("source_kind") == "simulated" for r in saved.values())
+            title = "本轮子项" if parent.get("board_batch") else "子项（未确认批次）"
+            labels = ("通过", "不通过", "待复核", "未测试")
+        else:
+            simulated = self.source_kind == "simulated" or any(r["source_kind"] == "simulated" for r in shown.values())
+            title = "本轮子项"
+            labels = ("通过", "不通过", "未完成", "未检查")
+        unchecked = [self.plugins[key] for key, view in views.items() if view.label == labels[-1]]
+        headline = "SYS-001 主项 · " + (parent.get("verdict") or ("未测试" if saved else "未读取"))
+        if self.history_toggle.isChecked() or not sn:
+            detail = "下表为机器人历史快照，可能跨批次，仅供核对。"
+        elif saved is None:
+            detail = f"本轮已取得 {len(shown)}/{len(views)} 项，" + (
+                "正在检查。" if self.batch_active else "请核对本轮保存状态。")
+            if self.batch_id != self._saved_batch_id:
+                headline += "（整机已保存结论）"
+        else:
+            detail = f"{title} {len(views) - len(unchecked)}/{len(views)} ｜ "
+            detail += "    ".join(f"{label} {sum(v.label == label for v in views.values())}" for label in labels)
+            if parent.get("verdict") == "待复核" and all(view.label == "通过" for view in views.values()):
+                from .factory_ledger import board_issue
+
+                issue = board_issue({r["row_key"]: r for r in [parent, *saved.values()]})
+                detail = issue or "17/17 子项通过，待确认主项。请到「整机测试 → 测试项目 → SYS-001」点「复核通过」。"
+        simulated = simulated or parent.get("source_kind") == "simulated"
+        self.summary.setText(("模拟数据 · 非实机 ｜ " if simulated else "") + headline + "\n" + detail)
         if 0 < len(unchecked) <= 3:
             self.summary.setText(self.summary.text() + "\n未检查项目：" + "、".join(unchecked))
         if self.enabled and len(self.supported_checks) < len(self.plugins):
@@ -1156,7 +1322,9 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         if not report:
             self.raw_toggle.setChecked(False)
             self.raw_details.hide()
-            if self.enabled and identity not in self.supported_checks:
+            if self._saved_view() is not None:
+                self.details.setPlainText(self._view(identity, shown).text())
+            elif self.enabled and identity not in self.supported_checks:
                 self.details.setPlainText("测试结果：未检查\n当前机器人采集端不支持本项执行。\n\n处理方式：更新机器人observer后运行本项，TUI无需修改；已有结果保留。")
             else:
                 self.details.setPlainText(
@@ -1168,10 +1336,10 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             if report["source_kind"] == "simulated"
             else "机器人采集端（ROS 2 来源）"
         )
-        view = factory_board_view(identity, report, self.factory_profile, shown)
+        view = self._view(identity, shown)
         self.details.setPlainText(
             view.text()
-            + f"\n\n来源：{source}\n完成时间：{report['created_at']}"
+            + f"\n\n来源：{source}\n原报告时间：{report['created_at']}"
             + "\n本项结果不代替其他功能或整机出厂结论。"
         )
         executor = f"工厂执行器：{report['executor_version']}" if report.get("report_kind") == "factory_check" else f"TUI 版本：{report.get('tui_version', '未知')}"
@@ -1216,6 +1384,12 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
 
         if not self.run_all.isEnabled():
             return
+        if self.batch_active:
+            if self._manual_resume and self.connected and not self.busy:
+                self._manual_resume = False
+                self._paused_at = time.monotonic()
+                self._update_controls()
+            return
         try:
             FactoryStore.validate_sn(self.factory_sn.text().strip())
         except ValueError as exc:
@@ -1223,25 +1397,36 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             return
         self.batch_id = str(uuid4())
         self.batch_context = (self.robot_id, self.source_kind, self.factory_sn.text().strip())
+        self._batch_url = self.source_url()
+        self._last_batch_job = None
         self.round_previous_ids = {key: value.get("report_id") for key, value in self.reports.items()}
         self.round_reports = {}
+        self.history_toggle.setChecked(False)
         self.batch_queue = [identity for identity in BASIC_CHECKS if identity in self.supported_checks]
         self.batch_current = None
         self.batch_active = True
         self._render_table()
+        self._selection_changed()
         self._update_controls()
 
     def stop_batch(self, message):
         self.batch_active = False
+        if self._paused_at is not None:
+            self.poll.stop()
+        self._paused_at = None
+        self._manual_resume = False
         self.batch_queue.clear()
         self.batch_status.setText(message)
-        self._update_controls()
+        self._use_saved_round()
+        self._refresh_view()
 
     def _advance_batch(self):
-        if not self.batch_active or self.batch_current or self.busy or self.running or self.poll.isActive() or time.monotonic() < self._cooldown_until:
+        if (not self.batch_active or self._paused_at is not None or not self.connected or not self.enabled
+                or self.batch_current or self.busy or self.running or self.poll.isActive()
+                or time.monotonic() < self._cooldown_until):
             return
-        if (self.robot_id, self.source_kind, self.factory_sn.text().strip()) != self.batch_context:
-            self.stop_batch("SN或机器人身份已变化，本轮停止；已有结果保留原归属。")
+        if not set(self.batch_queue).issubset(self.supported_checks):
+            self.stop_batch("板端支持的检查项目已变化，本轮停止。请核对采集端版本。")
             return
         if not self.batch_queue:
             missing_names = [self.plugins[key] for key in self.plugins if key not in self.supported_checks]
@@ -1254,17 +1439,44 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         self.request("board_run", batch=True)
 
     def _update_controls(self):
+        if self.batch_active and (
+                (self.robot_id, self.source_kind, self.factory_sn.text().strip()) != self.batch_context
+                or (self.connected and self.source_url() != self._batch_url)):
+            self.generation += 1
+            self._pending_run = None
+            self.poll.stop()
+            self.stop_batch("SN、机器人来源或连接地址已变化，本轮停止。已保存结果保留在原 SN。")
+            return
+        if self._paused_at is not None:
+            self._manual_resume = self._manual_resume or time.monotonic() - self._paused_at >= self.AUTO_RESUME_SECONDS
+            if self.connected and not self._manual_resume and not self.busy and not self.poll.isActive():
+                self.poll.start()
+            hint = ("恢复连接后核对原任务，长时间断开需手动继续" if not self.connected else
+                    "点击「继续本轮检查」核对任务" if self._manual_resume else "正在核对原任务，再继续剩余检查")
+            self.batch_status.setText(f"本轮暂停 · 已取得 {len(self.round_reports)}/{len(self.plugins)} 项报告 · {hint}。")
         remaining = max(0, self._cooldown_until - time.monotonic())
         self.refresh.setEnabled(self.connected and not self.busy)
         self.profile_button.setEnabled(not self.busy and not self.running and not self.batch_active)
         self.image_button.setEnabled(self.profile_button.isEnabled() and bool(selected_image(self.shown_reports())))
         self.factory_sn.setEnabled(not self.batch_active)
+        sn = self.factory_sn.text().strip()
+        same_sn = bool(sn and sn == self._saved_sn)
+        history = self.history_toggle.isChecked()
+        self.history_toggle.setEnabled(not self.batch_active and bool(sn))
+        self.review_button.setEnabled(same_sn and not self.batch_active and not self._pending_run and not history)
+        retry = bool(self.round_reports) and not history
+        archive = history and self.round_reports is None and not (same_sn and self._saved_parent.get("board_batch"))
+        self.factory_sync.setEnabled(not self.batch_active and not self._pending_run and (retry or archive))
+        self.factory_sync.setText("保存本轮到此 SN" if retry else "归档历史快照" if history else "检查完成后自动保存")
         self.select.setEnabled(not self.batch_active)
         self.stop_batch_button.setEnabled(self.batch_active)
         ready = self.connected and self.enabled and not self.busy and not self.running and not self.poll.isActive() and remaining <= 0
         self.run_all.setEnabled(ready and not self.batch_active and bool(self.factory_sn.text().strip()))
         missing_count = len(self.plugins) - len(self.supported_checks)
         self.run_all.setText(f"一键执行{len(self.supported_checks)}项（另{missing_count}项未支持）" if self.enabled and missing_count else f"一键执行{len(self.plugins)}项基础自检")
+        if self._manual_resume:
+            self.run_all.setText("继续本轮检查")
+            self.run_all.setEnabled(self.connected and not self.busy)
         self.run.setEnabled(
             self.connected
             and self.enabled
@@ -1289,6 +1501,8 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             return
         if action == "board_run" and not batch:
             self.round_reports = None
+            self.history_toggle.setChecked(False)
+            self.batch_status.setText("当前为单项检查。单项检查不能替代整轮 17 项自检。")
             self._render_table()
             self._selection_changed()
         body = (
@@ -1313,7 +1527,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 f"机器人 {self.robot_id} · SN {sn or '未填写'}\n请在维护窗口输入本次sudo密码。确认后重启 bms.service 并观察数据恢复。",
                 QLineEdit.EchoMode.Password,
             )
-            if (not ok or not password or self.generation != generation
+            if (not ok or not password or self.generation != generation or self._paused_at is not None
                     or self.factory_sn.text().strip() != sn or self.native_context() != context
                     or not self.connected or self.busy or (batch and not self.batch_active)):
                 message = "BMS重启授权未完成，本次未执行。"
@@ -1331,6 +1545,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 "batch_id": self.batch_id if batch else self._pending_run["token"],
             })
         generation = self.generation
+        link_epoch = self._link_epoch
         self.busy = True
         self._update_controls()
         self.status.setText("正在请求板端检查…" if body else "正在读取板端状态…")
@@ -1349,7 +1564,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 self._native_bms_report_id = head["report_id"]
                 self._merge_reports({"checks": [{"id": "BMS_RECOVERY", "latest": head}]})
                 if pending and batch and self.round_reports is not None:
-                    self.round_reports["BMS_RECOVERY"] = head
+                    self._record_round_report("BMS_RECOVERY", head)
                 self._render_table()
                 self._selection_changed()
                 self.status.setText(result.message)
@@ -1368,18 +1583,32 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 self.running = True
                 self._cooldown_until = time.monotonic() + 10
                 self.status.setText("已请求基础自检，正在等待报告；不会自动重试执行")
-                self.poll.start()
+                if self.connected and self._paused_at is None:
+                    self.poll.start()
             else:
+                if link_epoch != self._link_epoch:
+                    return
                 try:
                     self.apply_status(result)
-                except (ValueError, KeyError, TypeError, AttributeError):
+                except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                    import logging
+
+                    from .logging_setup import new_incident
+
+                    incident = new_incident()
+                    logging.getLogger(__name__).error("board.status.invalid", exc_info=exc, extra={"incident": incident})
                     self.enabled = False
+                    if self.batch_active:
+                        self.stop_batch("板端报告或身份校验失败，本轮停止。")
                     self.status.setText(
-                        "板端报告无效，请核对采集版本和机器人身份；已有历史结果保留"
+                        f"板端报告无效，请核对采集版本和机器人身份。已有历史结果保留（诊断编号 {incident}）"
                     )
 
         def failed(message):
             if current():
+                if action == "board_status" and self.batch_active:
+                    self._pause_batch(message)
+                    return
                 # Losing a GET response does not erase an already acknowledged
                 # job's original SN ownership. A lost POST response is unknown.
                 if action == "board_run" or not (self._pending_run or {}).get("job_id"):

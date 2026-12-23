@@ -30,9 +30,6 @@ def available_decisions(group):
         reason = ""
         if key == "SYS-001":
             reason = upload_review_blocker(group, {row["record_id"]: "通过"})
-            if reason:
-                missing = [r["source_id"] for r in group if r["level"] == "子项" and r["verdict"] != "通过"]
-                reason = "请先核对未通过的子项 " + "、".join(missing) if missing else reason
         elif key == "SYS-005" and not row.get("calibration_completed"):
             reason = "标定流程尚未完成，请先确认流程状态。"
         elif key == "SYS-010":

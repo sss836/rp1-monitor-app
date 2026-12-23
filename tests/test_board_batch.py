@@ -299,3 +299,334 @@ def test_diagnostics_only_attributes_matching_jobs_to_the_running_batch(monkeypa
         panel.close()
         panel.deleteLater()
         app.processEvents()
+
+
+@pytest.fixture
+def board_link(monkeypatch):
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QObject, Signal
+    from PySide6.QtWidgets import QApplication
+
+    from rp1_monitor import desktop_operations as ui
+
+    app = QApplication.instance() or QApplication([])
+    state = SimpleNamespace(now=100.0, workers=[], requests=[], saved=[], url="http://127.0.0.1:9100")
+    state.frame = dict(robot_id="RP-1", source_kind="ros2", enabled=True, factory_basic_version=2)
+
+    class Worker(QObject):
+        done = Signal(object)
+        failed = Signal(str)
+        finished = Signal()
+
+        def __init__(self, url, action, body):
+            super().__init__()
+            self.action, self.body = action, body
+
+        def start(self):
+            state.workers.append(self)
+
+        def reply(self, result):
+            self.done.emit(result)
+            self.finished.emit()
+
+    monkeypatch.setattr(ui, "OperationWorker", Worker)
+    monkeypatch.setattr(ui, "time", SimpleNamespace(monotonic=lambda: state.now))
+    p = state.panel = ui.BoardDiagnosticsPanel(lambda: state.url)
+    p.set_robot("RP-1", source_kind="ros2")
+    p.factory_sn.setText(SN)
+    p.apply_status(state.frame)
+    p.run_requested.connect(state.requests.append)
+    p.report_ready.connect(state.saved.append)
+    p.start_batch()
+    try:
+        yield state
+    finally:
+        if p.busy:
+            state.workers[-1].finished.emit()
+        p.stop_batch("test teardown")
+        p.close()
+        p.deleteLater()
+        app.processEvents()
+
+
+def read_status(link):
+    p = link.panel
+    assert p.poll.isActive()
+    p.poll.stop()
+    p.poll.timeout.emit()
+    assert link.workers[-1].action == "board_status"
+    return link.workers[-1]
+
+
+def test_all_17_survive_stale_preview_without_replaying_any_job(board_link, store):
+    link, data = board_link, reports()
+    p = link.panel
+    batch = p.batch_id
+    for index, (key, report) in enumerate(data.items()):
+        worker = link.workers[-1]
+        assert worker.action == "board_run" and worker.body["plugin_id"] == key
+        if index == 0:  # a brief gap while the POST response is in flight
+            p.set_robot("RP-1", source_kind="ros2", connected=False)
+            assert p.batch_active and not p.connected and len(p.batch_queue) == 16
+        worker.reply(dict(job_id=key))
+        if index == 0:
+            assert not p.poll.isActive()
+            p.set_robot("RP-1", source_kind="ros2")
+        if index == 1:  # a failed GET must never replay the POST
+            read_status(link).reply(dict(link.frame, enabled=False, checks=[]))
+            assert p.batch_active and len(link.requests) == 2
+        job = dict(job_id=key, plugin_id=key, state="completed", report_id=report["report_id"])
+        read_status(link).reply(dict(link.frame, job=job, checks=[dict(id=key, latest=report)]))
+        assert len(link.saved) == index + 1
+        assert f"已取得 {index + 1}/17 " in p.batch_status.text()
+        assert link.saved[-1]["token"] == link.requests[-1]["token"]
+        snap = capture(store, link.saved[-1]["reports"], link.requests[-1]["batch_id"])
+        assert snap["executed"] == index + 1
+        if index == 5:  # stale during cooldown, before RP011
+            p.set_robot("RP-1", source_kind="ros2", connected=False)
+            link.now += 2
+            p.set_robot("RP-1", source_kind="ros2")
+            read_status(link).reply(dict(link.frame, job=job))
+        link.now += 11
+        p._update_controls()
+    assert not p.batch_active and len(p.shown_reports()) == 17
+    assert [r["plugin_id"] for r in link.requests] == list(data)
+    assert {r["batch_id"] for r in link.requests} == {batch}
+
+
+@pytest.mark.parametrize("gap", [1.000, 1.001, 2.1])
+def test_real_preview_watchdogs_preserve_remaining_checks(board_link, gap, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from rp1_monitor import desktop, relay
+    from rp1_monitor.desktop_operations import OperationsPanel
+
+    link, report = board_link, reports()["RP001"]
+    p = link.panel
+    clock = SimpleNamespace(monotonic=lambda: link.now)
+    runtime = relay.RelayRuntime(relay.RelaySettings("RP-1", "ros2", link.url, link.url, "", tmp_path))
+    runtime._preview = dict(robot_id="RP-1", source_kind="ros2", stream_id=str(uuid4()), sampled_at=RAW,
+                            values={}, ages_ms={}, topic_ages_ms={}, catalog=[])
+    runtime._received_at = link.now
+    monkeypatch.setattr(relay, "time", clock)
+    monkeypatch.setattr(desktop, "time", clock)
+    operations = OperationsPanel(lambda: link.url)
+    operations.board_panel.deleteLater()
+    operations.board_panel = p
+    try:
+        operations.set_frame(runtime.snapshot().model_dump(mode="json"))
+        link.workers[0].reply(dict(job_id="first"))
+        job = dict(job_id="first", plugin_id="RP001", state="completed", report_id=report["report_id"])
+        read_status(link).reply(dict(link.frame, job=job, checks=[dict(id="RP001", latest=report)]))
+        assert len(link.saved) == 1 and len(p.batch_queue) == 16
+        link.now += gap
+        if gap == 2.1:
+            window = Mock(reader=True, last_received=runtime._received_at, health_expired=False,
+                          last_frame=operations.frame, operations_panel=operations)
+            window.table.rowCount.return_value = 0
+            desktop.MonitorWindow.check_stale(window)
+            assert window.health_expired
+        else:
+            operations.set_frame(runtime.snapshot().model_dump(mode="json"))
+        assert p.connected == (gap == 1)
+        assert p.batch_active and len(p.batch_queue) == 16 and len(link.requests) == 1
+        runtime._received_at = link.now
+        operations.set_frame(runtime.snapshot().model_dump(mode="json"))
+        if gap > 1:
+            read_status(link).reply(dict(link.frame, job=job))
+        link.now += 11
+        p._update_controls()
+        assert [r["plugin_id"] for r in link.requests] == ["RP001", "RP002"]
+        assert len({r["batch_id"] for r in link.requests}) == 1
+    finally:
+        operations.close()
+        operations.deleteLater()
+        runtime.stop()
+
+
+def test_another_task_during_cooldown_cannot_resume_this_round(board_link):
+    link, item = board_link, reports()["RP001"]
+    p = link.panel
+    link.workers[0].reply(dict(job_id="first"))
+    job = dict(job_id="first", plugin_id="RP001", state="completed", report_id=item["report_id"])
+    read_status(link).reply(dict(link.frame, job=job, checks=[dict(id="RP001", latest=item)]))
+    p.set_robot("RP-1", connected=False)
+    p.set_robot("RP-1", source_kind="ros2")
+    read_status(link).reply(dict(link.frame, job=dict(job, job_id="other")))
+    link.now += 11
+    p._update_controls()
+    assert not p.batch_active and len(link.requests) == 1 and len(link.saved) == 1
+
+
+def test_long_gap_needs_manual_continuation_and_same_job(board_link):
+    p = board_link.panel
+    batch = p.batch_id
+    board_link.workers[0].reply(dict(job_id="first"))
+    p.set_robot("RP-1", connected=False)
+    board_link.now += 30
+    p.set_robot("RP-1", source_kind="ros2")
+    assert not p.poll.isActive() and p.run_all.isEnabled() and "继续" in p.run_all.text()
+    p.run_all.click()
+    assert p.batch_id == batch
+    read_status(board_link).reply(dict(board_link.frame, job=dict(job_id="foreign", state="running")))
+    assert not p.batch_active and len(board_link.requests) == 1 and not board_link.saved
+
+
+@pytest.mark.parametrize("change", ["stop", "robot", "sn", "source", "url"])
+def test_paused_batch_does_not_continue_after_stop_or_identity_change(board_link, change):
+    p = board_link.panel
+    board_link.workers[0].reply(dict(job_id="first"))
+    p.set_robot("RP-1", connected=False)
+    if change == "stop":
+        p.stop_batch_button.click()
+    elif change == "sn":
+        p.factory_sn.setText("OTHER")
+    elif change == "url":
+        board_link.url = "http://127.0.0.1:9200"
+    p.set_robot("RP-2" if change == "robot" else "RP-1", source_kind="simulated" if change == "source" else "ros2")
+    p._update_controls()
+    assert not p.batch_active and not p.poll.isActive()
+    assert len(board_link.requests) == 1 and not board_link.saved
+
+
+@pytest.mark.parametrize("gap", ["session", "timeout", "status_error", "late_response", "missing_job"])
+def test_resume_reads_only_the_original_task_then_advances(board_link, gap):
+    link, item = board_link, reports()["RP001"]
+    p = link.panel
+    batch = p.batch_id
+    link.workers[0].reply(dict(job_id="first"))
+    if gap == "missing_job":
+        read_status(link).reply(link.frame)
+    elif gap in ("status_error", "late_response"):
+        stale = read_status(link)
+        if gap == "status_error":
+            stale.failed.emit("test status timeout")
+            stale.finished.emit()
+        else:
+            p.set_robot("RP-1", connected=False)
+            p.set_robot("RP-1", source_kind="ros2")
+            stale.reply(dict(link.frame, job=dict(job_id="stale", state="completed")))
+    else:
+        p.set_robot(None if gap == "session" else "RP-1", connected=False)
+        if gap == "timeout":
+            link.now += 10
+        p.set_robot("RP-1", source_kind="ros2")
+        assert p.run_all.isEnabled() and not p.poll.isActive()
+        p.run_all.click()
+    assert p.batch_active and not link.saved and len(link.requests) == 1
+    read_status(link).reply(dict(link.frame, job=dict(job_id="first", state="running")))
+    assert not link.saved and len(link.requests) == 1
+    read_status(link).reply(dict(link.frame, job=dict(job_id="first", state="completed", report_id=item["report_id"]),
+                                 checks=[dict(id="RP001", latest=item)]))
+    link.now += 11
+    p._update_controls()
+    assert [r["plugin_id"] for r in link.requests] == ["RP001", "RP002"]
+    assert all(r["batch_id"] == batch for r in link.requests)
+    assert len(link.saved) == 1 and link.saved[0]["reports"] == {"RP001": item}
+
+
+def test_unknown_run_response_is_not_replayed(board_link):
+    p = board_link.panel
+    p.set_robot("RP-1", connected=False)
+    worker = board_link.workers[0]
+    worker.failed.emit("test POST timeout")
+    worker.finished.emit()
+    p.set_robot("RP-1", connected=True)
+    assert not p.batch_active and not p.poll.isActive()
+    assert len(board_link.requests) == 1 and not board_link.saved
+
+
+def test_history_is_distinguished_from_missing_current_results(store):
+    from rp1_monitor.factory_case_review import available_decisions
+
+    capture(store, {"RP002": reports()["RP002"]}, str(uuid4()))
+    message = available_decisions(list(rows(store).values()))["SYS-001"]
+    assert "16 项未测试" in message and "不通过" not in message
+
+
+def test_workbench_and_diagnostics_share_parent_until_and_after_review(store, tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QApplication
+
+    from rp1_monitor import desktop_operations as ui
+    from rp1_monitor.app_shell import AppMonitorWindow
+    from rp1_monitor.desktop_factory import FactoryPanel
+
+    app = QApplication.instance() or QApplication([])
+    monkeypatch.setattr(ui, "factory_board_view", factory_store.factory_board_view)
+    data, batch = reports(), str(uuid4())
+    capture(store, {"RP002": data.pop("RP002")}, batch)
+    board = ui.BoardDiagnosticsPanel(lambda: None)
+    panel = FactoryPanel(lambda: None, tmp_path)
+    shell = SimpleNamespace(factory_panel=panel, operations_panel=SimpleNamespace(board_panel=board))
+    pages = []
+    shell.navigate = pages.append
+    board.review_button.clicked.connect(lambda: AppMonitorWindow.open_board_review(shell))
+    panel.case_status_changed.connect(lambda sn: AppMonitorWindow._refresh_factory_board(shell, sn))
+    panel.sn_changed.connect(board.factory_sn.setText)
+    wb = panel.workbench
+
+    def check(verdict):
+        assert wb.status_labels["SYS-001"].text().startswith("结论 · " + verdict)
+        assert board.summary.text().startswith("SYS-001 主项 · " + verdict)
+
+    try:
+        panel.activate_sn(SN)
+        panel.show()
+        app.processEvents()
+        assert wb.select_case("SYS-001")
+        board.set_robot("RP-1", source_kind="ros2")
+        board.apply_status(dict(robot_id="RP-1", source_kind="ros2", enabled=True, factory_basic_version=2,
+                                checks=[dict(id=k, latest=v) for k, v in reports().items()]))
+        check("待复核")
+        assert "1/17" in board.summary.text() and "未测试 16" in board.summary.text()
+        assert list(board.shown_reports()) == ["RP002"]
+        snapshot = store.board_snapshot(SN)
+        AppMonitorWindow.factory_board_saved(shell, SN, snapshot)
+        assessed = datetime.fromisoformat(snapshot["assessment"]["assessed_at"]).astimezone()
+        assert f"上位机本轮判定时间 {assessed:%Y-%m-%d %H:%M:%S %z}" in board.factory_save_note.text()
+        board.select.setCurrentIndex(board.select.findData("RP002"))
+        assert f"原报告时间：{RAW}" in board.details.toPlainText()
+        assert board.table.horizontalHeaderItem(4).text() == "报告时间"
+        assert "缺 16" in wb.review_prompts["SYS-001"].text()
+        assert not wb.review_buttons["SYS-001"]["通过"].isEnabled()
+        board.history_toggle.click()
+        check("待复核")
+        assert "历史快照" in board.summary.text() and "通过 17" not in board.summary.text()
+        assert len(board.shown_reports()) == 17 and not board.factory_sync.isEnabled()
+        board.history_toggle.click()
+        assert list(board.shown_reports()) == ["RP002"]
+        wb.board_review_button.click()
+        summary = panel.result_summary
+        assert summary.show_children.isChecked()
+        assert summary._visible_rows[summary.table.currentRow()]["verdict"] == "未测试"
+        board.review_button.click()
+        assert pages == [9] and panel.work_tabs.currentIndex() == 0 and wb.current_code == "SYS-001"
+        capture(store, data, batch)
+        panel.refresh_local()
+        check("待复核")
+        assert "17/17 子项通过，待确认主项" in board.summary.text()
+        assert wb.review_buttons["SYS-001"]["通过"].isEnabled()
+        wb.review_buttons["SYS-001"]["通过"].click()
+        deadline = time.monotonic() + 5
+        while panel.busy and time.monotonic() < deadline:
+            app.processEvents()
+            time.sleep(.01)
+        check("通过")
+        assert "待确认主项" not in board.summary.text()
+        capture(store, {"RP001": dict(reports()["RP001"], result="fail")}, str(uuid4()))
+        panel.refresh_local()
+        check("不通过")
+        assert "未测试 16" in board.summary.text()
+        board.factory_sn.setText("OTHER")
+        assert not board.shown_reports() and "1/17" not in board.summary.text()
+    finally:
+        panel.shutdown()
+        panel.close()
+        board.close()
+        board.deleteLater()
+        app.processEvents()

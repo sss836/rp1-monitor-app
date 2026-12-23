@@ -377,6 +377,7 @@ class AppMonitorWindow(MonitorWindow):
             self.factory_panel.tool_requested.connect(self.open_factory_tool)
             self.factory_panel.sn_changed.connect(self.factory_sn_changed)
             self.factory_panel.board_saved.connect(self.factory_board_saved)
+            self.factory_panel.case_status_changed.connect(self._refresh_factory_board)
             self.factory_panel.model.currentIndexChanged.connect(self.refresh_motor_maintenance)
         self.factory_board_runs = {}
         self.joint_inspection_panel.manual_dialog_created.connect(self.connect_factory_manual_dialog)
@@ -387,6 +388,7 @@ class AppMonitorWindow(MonitorWindow):
             board.set_board_profile(self.factory_panel.board_profile_values)
             board.profile_saver = self.factory_panel.save_board_profile
         board.factory_sync.clicked.connect(self.sync_existing_board_results)
+        board.review_button.clicked.connect(self.open_board_review)
         board.run_requested.connect(self.factory_board_run_requested)
         board.report_ready.connect(self.factory_board_report_ready)
         self.operations_panel.board_checks_requested.connect(lambda: self.navigate(6))
@@ -842,7 +844,7 @@ class AppMonitorWindow(MonitorWindow):
             panel.open_zero_reference_check(sn, save_report, dof=factory.store.model_dof(sn))
             return
         routes = {
-            "board": (6, self.operations_panel.board_panel.refresh, "新运行的单项自检将自动保存到发起时选定的SN；已经做完的自检可点击“将当前自检结果保存到此SN”，无需重测。"),
+            "board": (6, self.operations_panel.board_panel.refresh, "请用「一键执行17项基础自检」，每项完成后自动保存。历史快照仅供核对，不能补齐本轮缺项。"),
             "calibration": (8, self.joint_inspection_panel.calibrate, "点击“标定（写入零位）”，按原流程操作；结束后返回SYS-005确认流程状态。"),
             "calibration_check": (8, self.joint_inspection_panel.motor_control, "打开“标定检查”，在原窗口逐项检查对侧行程。"),
             "postzero": (8, self.joint_inspection_panel.monitor_source, "选择角度数据来源即可查看或采样；读数不代替标定检查结果。"),
@@ -850,6 +852,11 @@ class AppMonitorWindow(MonitorWindow):
         if target not in routes:
             return
         index, control, hint = routes[target]
+        if target == "board":
+            board = self.operations_panel.board_panel
+            board.factory_sn.setText(self.factory_panel.sn)
+            board.history_toggle.setChecked(False)
+            self._refresh_factory_board(self.factory_panel.sn)
         code = {"board": "SYS-001", "calibration": "SYS-005", "calibration_check": "SYS-006", "postzero": "SYS-006"}[target]
         self.factory_guidance = {"sn": self.factory_panel.sn, "item": item, "case_code": code, "hint": hint}
         self.navigate(index)
@@ -877,12 +884,19 @@ class AppMonitorWindow(MonitorWindow):
             connection = f"当前工具主连接与动作日志连接 {identity['robot_id']} / {identity['source_kind']} 不一致，请先核对机器人。"
         _set_text(self.factory_tool_hint, guidance["hint"] + "\n" + connection)
         _set_style(self.factory_tool_hint, "color:#9a4f11;" if mismatch or not connected else "")
-        self.factory_return_button.setText(f"返回整机测试 · 查看{case}结果")
+        self.factory_return_button.setText("返回整机测试 · 复核 SYS-001" if case == "SYS-001" else f"返回整机测试 · 查看{case}结果")
+
+    def _refresh_factory_board(self, sn):
+        panel = self.factory_panel
+        if sn and sn == panel.sn == panel.result_summary.sn:
+            snapshot = panel.result_rows[0].get("board") if panel.result_rows else None
+            self.operations_panel.board_panel.set_factory_results(sn, panel.result_summary._rows, snapshot)
 
     def factory_sn_changed(self, sn):
         board = self.operations_panel.board_panel
         board.factory_sn.setText(sn)
-        board.factory_save_note.setText(f"当前SN：{sn}。新发起的检查完成后自动保存；现有历史快照需点击上方按钮关联。")
+        self._refresh_factory_board(sn)
+        board.factory_save_note.setText(f"当前 SN：{sn}。新发起的检查完成后自动保存，历史快照仅供核对。")
         if self.factory_guidance and not self.factory_guidance["sn"]:
             self.factory_guidance["sn"] = sn
         self.refresh_motor_maintenance()
@@ -934,7 +948,7 @@ class AppMonitorWindow(MonitorWindow):
         self.factory_board_runs.clear()
         sn = board.factory_sn.text().strip()
         if not sn:
-            board.factory_save_note.setText("尚未选择SN：检查结果会保留在自检页，完成后输入SN并点击保存即可，无需重测。")
+            board.factory_save_note.setText("尚未选择 SN。单项完成后可输入 SN，在「查看机器人历史快照」中核对并归档。")
             return
         try:
             sn = panel.store.validate_sn(sn)
@@ -982,9 +996,13 @@ class AppMonitorWindow(MonitorWindow):
             board.factory_save_note.setText("请先在上方输入整机SN，再保存已经完成的自检。")
             board.factory_sn.setFocus()
             return
+        history = board.history_toggle.isChecked()
+        if history != (board.round_reports is None):
+            board.factory_save_note.setText("仅可重试保存本轮原件，不能用历史快照补齐本轮。")
+            return
         reports = board.shown_reports()
         if not reports:
-            board.factory_save_note.setText("当前没有可保存的自检快照。请先读取状态 / 历史报告；不会自动运行检查。")
+            board.factory_save_note.setText("当前没有可保存的自检快照。请先读取板端状态。")
             return
         batch_id = None
         if board.round_reports is not None:
@@ -993,7 +1011,10 @@ class AppMonitorWindow(MonitorWindow):
                 return
             batch_id = board.batch_id
         try:
-            panel.store.results(sn)  # validate before changing the current SN
+            existing = panel.store.results(sn)[0].get("board")
+            if history and existing and existing.get("board_batch"):
+                board.factory_save_note.setText("当前 SN 已有自检批次，历史快照仅供查看。")
+                return
             if panel.sn != sn:
                 panel.activate_sn(sn)
         except (ValueError, OSError) as exc:
@@ -1005,20 +1026,30 @@ class AppMonitorWindow(MonitorWindow):
 
     def factory_board_saved(self, sn, snapshot):
         board = self.operations_panel.board_panel
+        if board.factory_sn.text().strip() != sn:
+            return
         if snapshot.get("error"):
             board.factory_save_note.setText(f"SN：{sn} 未保存成功：{snapshot['error']}。当前快照保留，可核对后点击保存重试。")
             return
-        counts = snapshot.get("display_counts") or (snapshot.get("assessment") or {}).get("counts", {})
-        if not snapshot.get("board_batch"):
-            hint = "历史快照仅供核对，无法确认 17 项来自同一批次。"
-        elif counts.get("通过") == snapshot["total"]:
-            hint = "请在「结果与提交」核对 17 项的判定和证据，确认 SYS-001 主项结论。"
-        else:
-            hint = "本轮只统计本次取得的报告，历史结果另行保留。"
+        assessed = (snapshot.get("assessment") or {}).get("assessed_at")
+        local = datetime.fromisoformat(assessed).astimezone().strftime("%Y-%m-%d %H:%M:%S %z") if assessed else ""
         board.factory_save_note.setText(
-            f"已保存到电脑 · SN：{sn} · {snapshot['robot_id']} · 已执行 {snapshot['executed']}/{snapshot['total']}，"
-            f"通过 {counts.get('通过', 0)}，不通过 {counts.get('不通过', 0)}，"
-            f"未完成 {counts.get('未完成', 0)}，未检查 {counts.get('未检查', 0)}。{hint}")
+            f"已保存到电脑 · SN：{sn} · {snapshot['robot_id']} · "
+            + (f"上位机本轮判定时间 {local} · " if local else "")
+            + ("整机测试与此处共用 SYS-001 主项结论。" if snapshot.get("board_batch") else "历史快照仅供核对，无法确认同一批次。"))
+
+    def open_board_review(self):
+        panel, board = self.factory_panel, self.operations_panel.board_panel
+        if not panel.sn or board.factory_sn.text().strip() != panel.sn:
+            board.factory_save_note.setText("归档 SN 与整机测试不一致，请先在整机测试打开对应的 SN。")
+            return
+        if panel.busy or panel.result_summary.busy or panel.closing or board.batch_active or board._pending_run:
+            board.factory_save_note.setText("当前检查或保存尚未结束，请完成后再复核。")
+            return
+        self.navigate(9)
+        panel.work_tabs.setCurrentIndex(0)
+        panel.workbench.select_case("SYS-001")
+        panel.ensureWidgetVisible(panel.workbench.status_labels["SYS-001"])
 
     def return_factory_result(self):
         if not self.factory_guidance:
@@ -1027,6 +1058,9 @@ class AppMonitorWindow(MonitorWindow):
         if self.factory_panel.busy or self.factory_panel.closing:
             self.factory_panel.notice.setText("正在完成本机日志读写，请等待当前任务结束后再填写本项结果；当前SN和已有文件保持。")
             self.factory_tool_hint.setText(self.factory_panel.notice.text())
+            return
+        if guidance.get("case_code") == "SYS-001" and self.factory_panel.sn == guidance["sn"]:
+            self.open_board_review()
             return
         self.navigate(9)
         if self.factory_panel.sn != guidance["sn"]:

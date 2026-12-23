@@ -1768,7 +1768,7 @@ class MonitorWindow(QMainWindow):
                         if cell is not None:
                             cell.setText("—")
                 self.joint_inspection_panel.mark_disconnected()
-                self.operations_panel.mark_disconnected()
+                self.operations_panel.mark_disconnected(preview_expired=True)
                 factory = getattr(self, "factory_panel", None)
                 if factory and hasattr(factory, "mark_disconnected"):
                     factory.mark_disconnected()

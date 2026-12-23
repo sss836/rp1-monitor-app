@@ -257,6 +257,7 @@ class FactoryPanel(QScrollArea):
     tool_requested = Signal(str, int)
     sn_changed = Signal(str)
     board_saved = Signal(str, object)
+    case_status_changed = Signal(str)
     hand_phase = Signal(str)
 
     def __init__(self, source_provider, directory=None, deploy_context_provider=None, *, free_test=False):
@@ -792,14 +793,22 @@ class FactoryPanel(QScrollArea):
         self.item.setCurrentIndex(self.item.findData(entry["item"]))
         self.work_tabs.setCurrentIndex(2)
         table = self.result_summary.table
-        for index in range(table.rowCount()):
-            if table.item(index, 0).text() == code:
+        target = code
+        if code == "SYS-001":
+            self.result_summary.show_children.setChecked(True)
+            target = next((r["row_key"] for r in self.result_summary._visible_rows
+                           if r["case_code"] == code and r["level"] == "子项" and r["verdict"] != "通过"), code)
+        for index, row in enumerate(self.result_summary._visible_rows):
+            if row["row_key"] == target:
                 table.setCurrentCell(index, 0)
                 table.selectRow(index)
                 table.scrollToItem(table.item(index, 0))
                 break
         table.setFocus()
         self.ensureWidgetVisible(self.result_summary)
+        if code == "SYS-001" and self.sn:
+            self.notice.setText("已展开 SYS-001 的 17 个子项。核对同一批次全部通过后，返回「测试项目 → SYS-001」点「复核通过」。")
+            return
         self.notice.setText(f"当前SN：{self.sn or '未选择，请先打开SN'} · {code} · {entry['name']}。"
                             "已有结果与测试规则已带入，可编辑当前最终版、添加附件并导出。")
 
@@ -1310,6 +1319,7 @@ class FactoryPanel(QScrollArea):
     def refresh_case_status(self):
         rows = self.result_summary._rows
         self.workbench.refresh_status(rows)
+        self.case_status_changed.emit(self.sn or "")
         pairing = next((r for r in rows if r["row_key"] == ESTOP_PAIRING_CASE_CODE), None)
         if pairing:
             self.estop_pairing_note.setText(f"当前结论 · {pairing['verdict']}　历次现场记录见「阶段登记与原始附件」。")
