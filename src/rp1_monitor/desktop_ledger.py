@@ -74,7 +74,22 @@ def archive_label(item):
     return f"{item['source_id']}  ·  {item['submitted_at'][:19]}  ·  CSV {item['csv_sha256'][:12]}  ·  {state}"
 
 
-def delivery_text(receipt, basis=None):
+def wireless_review_text(review):
+    if not review or review["scope"] == "empty":
+        return ""
+    latest = review.get("latest", {})
+    details = "，".join(f"{code} {n} 条" + (f" · 最新{latest[code]}" if code in latest else "")
+                       for code, n in review["counts"].items())
+    if review["summaries"]:
+        details += f"（含机器人摘要 {review['summaries']} 条）"
+    note = {"identity": "机器人身份待核对", "cycle": "轮次待核对", "image": "镜像不适用或待核对",
+            "matched": "已核对当前镜像", "pending": "待平台核对镜像", "invalid": "记录校验异常"}[review["scope"]]
+    if not review["enabled"]:
+        note += "。平台未声明支持无线历史关联，正式报告可能仍显示未关联"
+    return f"无线专项 · {details}。{note}。"
+
+
+def delivery_text(receipt, basis=None, wireless=None):
     if not receipt:
         return "本轮未提交  ·  尚无报告"
     changed = basis and receipt.get("basis_digest") and receipt["basis_digest"] != basis
@@ -93,6 +108,15 @@ def delivery_text(receipt, basis=None):
             text += f"  ·  质检 {status}  ·  证据 {detail}"
         else:
             text += "  ·  未关联质检归档"
+    if (wireless and receipt.get("wireless_digest") and receipt["wireless_digest"] != wireless["digest"]):
+        return text + "  ·  当前无线记录与已提交版本不同，请核对"
+    links = receipt.get("wireless_links")
+    if isinstance(links, dict):
+        for code in ("SYS-014", "SYS-015"):
+            link = links.get(code)
+            if isinstance(link, dict):
+                result = f"未关联（{link['reason']}）" if link.get("reason") else link.get("verdict", "待核对")
+                text += f"  ·  {code} {result}"
     return text
 
 
@@ -110,6 +134,8 @@ class LedgerReminderDialog(QDialog):
                                 f"{ledger['event_count']} 条记录  ·  {(ledger.get('basis_digest') or '')[:12]}"))
         layout.addWidget(_label("确认后，平台将归档 CSV 和证据、提交质检、生成 PDF 并发送飞书。"
                                 "各项目保留原测试人员。后续复测需重新提交。"))
+        if message := wireless_review_text(ledger.get("wireless_review")):
+            layout.addWidget(_label(message))
         self.tester = QLineEdit()
         self.uploader = QLineEdit()
         for field, title in ((self.tester, "实际测试人"), (self.uploader, "报告提交人")):
@@ -547,7 +573,7 @@ class LedgerPanel(QWidget):
         if robot.get("message"):
             problems.append(robot["message"])
         self.status.setText("  ·  ".join(parts) + ("\n" + "\n".join(problems) if problems else ""))
-        message = delivery_text(ledger.get("last_receipt"), ledger.get("basis_digest"))
+        message = delivery_text(ledger.get("last_receipt"), ledger.get("basis_digest"), ledger.get("wireless_review"))
         missing = sum(1 for row in ledger.get("archives", []) if row["status"] == "evidence_uploading")
         if missing:
             message += f"  ·  本账号 {missing} 份证据待补传"

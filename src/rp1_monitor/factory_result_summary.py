@@ -130,6 +130,36 @@ def _measured_value(reading):
     return _range(actual) if isinstance(actual, list) else _display(actual)
 
 
+def motor_detail_issue(code, text, verdict):
+    """Reject a cut legacy projection even if its header still claims full coverage."""
+    if code not in ("SYS-003", "SYS-004") or not text:
+        return ""
+    cut = "摘要已截短" in text
+    header = re.search(r"回执记录覆盖\s*(\d{1,3})/(24|28)\s*台", text)
+    detail = ""
+    if code == "SYS-004" and header:
+        expected = int(header[2])
+        addresses, ranges, timeouts = [], set(), set()
+        for line in text.splitlines():
+            address, sep, values = line.partition("：型号 ")
+            if not sep or not address:
+                continue
+            addresses.append(address)
+            number = r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
+            if all(re.search(rf"{key} 实际 {number} ～ {number}，期望", values)
+                   for key in ("KP", "KD", "POS", "SPD", "TOR")):
+                ranges.add(address)
+            if re.search(r" CAN_TIMEOUT \d+(?:\.\d+)? ms", values):
+                timeouts.add(address)
+        if (int(header[1]) != expected or len(addresses) != expected
+                or len(ranges) != expected or len(timeouts) != expected):
+            detail = f"量程 {len(ranges)}/{expected} 台，CAN_TIMEOUT {len(timeouts)}/{expected} 台。"
+    if cut or detail and verdict == "通过":
+        cause = "旧摘要已截短" if cut else "电机明细不完整"
+        return f"{code} {cause}。{detail}请在原工位用新版同步同次完整回执。无原件时重新只读检查。"
+    return ""
+
+
 def _motor_summary(result, dof, *, parameters):
     motors = result.get("rows") or []
     motors = [motor for motor in motors if isinstance(motor, dict)] if isinstance(motors, list) else []
@@ -1258,7 +1288,7 @@ def _csv_rows(store, sn):
             else:
                 row["notes"] = row["child_summary"] + "\n" + row["notes"]
     from .inspection import collect
-    inspection = collect(store.db, sn, rows)
+    inspection = collect(store.db, sn, rows, legacy=True)
     if inspection:
         rp = next(r for r in rows if r["row_key"] == "SYS-001/RP002")
         tests = inspection["measurements"]

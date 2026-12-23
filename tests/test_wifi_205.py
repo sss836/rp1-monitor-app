@@ -535,6 +535,57 @@ def test_auto_image_links_only_exact_existing_report(tmp_path):
         assert store.wifi_report_id("OTHER", "fixture", key) is None
 
 
+def test_report_relinks_originals_after_self_check_without_rewriting_source(tmp_path):
+    from rp1_monitor import ledger_sync
+    from rp1_monitor.inspection import collect
+
+    row = dict(reading(), report_id=str(uuid4()), id="RP002", message="fixture",
+               created_at="2026-12-17T00:00:00+00:00", tui_version="synthetic")
+    environment = row["factory_observations"]["environment"]
+    data = dict(sn="SYNTH", robot_id="fixture", source_kind="ros2", environment=environment,
+                image=device.image_key(environment), status="已测量", restored=True, sta=dict(ssid="PRIVATE"))
+    with closing(FactoryStore(tmp_path)) as store:
+        def assess(report):
+            store.save_board_snapshot("SYNTH", "fixture", "ros2", {"RP002": report}, batch_id=str(uuid4()))
+
+        def inspection(**options):
+            return collect(store.db, "SYNTH", store.report_rows("SYNTH"), **options)
+
+        assess(row)
+        link = dict(sent=100, received=100)
+        store.save_wifi(dict(data, code="SYS-014", gateway=link, report_id=row["report_id"]))
+        store.save_wifi(dict(data, code="SYS-015", idle=link, up=link, down=link, recovery=link))
+        assert len(inspection(legacy=True)["measurements"]) == 1
+        originals = store.wifi_history("SYNTH")
+        new = dict(row, report_id=str(uuid4()))
+        assess(new)
+        result = inspection()
+        assert result["report_id"] == new["report_id"]
+        assert {r["report_id"] for r in result["measurements"]} == {row["report_id"], None}
+        assert {r["verdict"] for r in result["measurements"]} == {"通过"}
+        assert inspection(legacy=True)["measurements"] == []
+        html = store.export_test_report("SYNTH", tmp_path).read_text()
+        assert "同镜像历史" in html and "SYS-014" in html and "SYS-015" in html
+        assert "独立于整机必测结论" not in html and "PRIVATE" not in html
+        assert store.wifi_history("SYNTH") == originals
+        store.save_wifi(dict(data, code="SYS-014", gateway=dict(sent=5, received=3), status="有丢包"))
+        assert inspection()["measurements"][0]["verdict"] == "不通过"
+        store.save_wifi(dict(data, code="SYS-015", status="已中断", restored=False))
+        assert inspection()["measurements"][0]["verdict"] == "已中断"
+        html = store.export_test_report("SYNTH", tmp_path).read_text()
+        live = html.split("无线专项 · 当前结果")[1].split("</table>")[0]
+        assert "不通过" in live and "已中断" in live and "<td>通过</td>" not in live
+        assert "<td>通过</td>" in html.split("无线专项 · 实测记录")[1]
+        for change in (dict(IMAGE_UUID=str(uuid4())), dict(BUILD_REPOSITORY_COMMIT="other")):
+            other = dict(environment, image=dict(environment["image"], **change))
+            assess(dict(row, report_id=str(uuid4()), factory_observations=dict(environment=other)))
+            assert not inspection()["measurements"]
+        assess(new)
+        ledger_sync.ensure(store)
+        ledger_sync.remember_cycle(store, "SYNTH", "SYNTH#2", "OPEN", "2099-01-01T00:00:00+00:00")
+        assert not inspection()["measurements"] and len(store.wifi_history("SYNTH")) == 4
+
+
 @pytest.mark.parametrize("code", ["SYS-014", "SYS-015"])
 def test_missing_station_image_endpoint_keeps_entry_and_allows_wired_read(tmp_path, monkeypatch, code):
     app = QApplication.instance() or QApplication([])
@@ -687,6 +738,12 @@ def test_workbench_keeps_history_on_reconnect_and_separates_changed_images(tmp_p
         panel.bind_image(panel.image_session(), dict(first, report_id="later"))
         assert work.case_items["SYS-014"].text(1) == "通过"
         assert "92.0%" in work.evidence_labels["SYS-015"].text()
+        from rp1_monitor import ledger_sync
+        ledger_sync.ensure(panel.store)
+        ledger_sync.remember_cycle(panel.store, panel.sn, panel.sn + "#2", "OPEN", "2099-01-01T00:00:00Z")
+        work.show_environment()
+        assert work.case_items["SYS-014"].text(1) == "有历史"
+        assert "上轮" in work.evidence_labels["SYS-015"].text()
         for new in (reading(), reading("2.0.4")):
             panel.bind_image(panel.image_session(), new)
             assert work.case_items["SYS-014"].text(1) == "镜像已变"

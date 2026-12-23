@@ -2,19 +2,7 @@
 import json
 
 from . import wifi_archive
-from .inspection import measurement
-from .wifi_device import image_key
-
-
-def _summary(row, sn, robot):
-    if (row["sn"] != sn or row["robot_id"] != robot or row.get("source_kind") != "ros2"
-            or row.get("simulated") or image_key(row["environment"]) != row["image"]):
-        raise ValueError("无线原件与当前机器人、SN 或镜像不一致")
-    result = dict(measurement(row, row["measurement_id"]), sn=sn, robot_id=robot, source_kind="ros2",
-                  image=row["image"], report_id=row.get("report_id"))
-    result["verdict"] = wifi_archive.verdict(result)
-    result["sha256"] = wifi_archive.digest(result)
-    return result
+from .inspection import wireless_summary
 
 
 def sync(store, context, sn, archive_id, has_wireless, exchange):
@@ -34,7 +22,7 @@ def sync(store, context, sn, archive_id, has_wireless, exchange):
         if row.get("robot_summary"):
             local.append({k: v for k, v in row.items() if k != "robot_summary"})
         else:
-            local.append(_summary(row, sn, robot))
+            local.append(wireless_summary(row, sn, robot))
     known = wifi_archive.merge(sn, robot, local)
 
     def transfer(batch):

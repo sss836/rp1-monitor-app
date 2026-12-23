@@ -1,5 +1,7 @@
 """Factory case navigation, reusing the panel's existing tools and records."""
 
+from datetime import datetime
+
 from PySide6.QtCore import QSignalBlocker, QSize, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
@@ -21,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from .dexhand_test import RULE as DEXHAND_RULE
 from .factory_case_review import QUESTIONS, RUN, available_decisions, can_skip_run
-from .factory_result_summary import current_measurement
+from .factory_result_summary import current_measurement, motor_detail_issue
 from .factory_test_catalog import CATEGORY_NAMES, MOTION_CASE_CODES, WIFI_CASES, test_catalog
 from .wifi_results import history_text
 from .wifi_results import verdict as wifi_verdict
@@ -663,6 +665,7 @@ class FactoryWorkbench(QWidget):
     def show_environment(self):
         from .factory_board_profile import environment_of, matching_release
         from .image_compatibility import case_guidance
+        from .inspection import check_wireless_reference, cycle_start
 
         row = self.host.image_reading
         wifi, reason = eligibility(self.host)
@@ -672,9 +675,19 @@ class FactoryWorkbench(QWidget):
         self.wifi_note.setToolTip(reason)
         session = self.host.image_session()
         history = []
+        opened, issue = None, ""
         if session and not self.host.store.free_test:
-            history = [r for r in self.host.store.wifi_history(session[0])
-                       if r["robot_id"] == session[1] and r["source_kind"] == "ros2"]
+            try:
+                with self.host.store.lock:
+                    opened = cycle_start(self.host.store.db, session[0])
+                    history = [r for r in self.host.store.wifi_history(session[0])
+                               if r["robot_id"] == session[1] and r["sn"] == session[0]
+                               and r["source_kind"] == "ros2" and not r.get("simulated")]
+                    for record in history:
+                        check_wireless_reference(self.host.store.db, record)
+            except (ValueError, TypeError, KeyError):
+                issue = "请核对本轮台账、无线原件与机器人摘要后重新同步。"
+                self.wifi_note.setText("无线专项 · " + issue)
         env = self.host.wifi_environment or (environment_of(row) if row else None)
         version = matching_release(env) if not self.host.wifi_issue else None
         if (not available and self.current_code in WIFI_CASES
@@ -683,14 +696,21 @@ class FactoryWorkbench(QWidget):
         self._filter_cases()
         for code in WIFI_CASES:
             records = [r for r in history if r["code"] == code]
-            recent = next((r for r in records if r["image"] == wifi), None)
+            matching = [r for r in records if r["image"] == wifi]
+            recent = next((r for r in matching if not opened or
+                           datetime.fromisoformat(r["saved"].replace("Z", "+00:00")) >= opened), None)
             details = "当前样品尚无无线测量记录。"
             status = "未测" if available else "不可用"
-            if recent:
+            if issue:
+                status, details = "待核对", issue
+            elif recent:
                 status = wifi_verdict(recent) + (" · 机器人" if recent.get("robot_summary") else "")
                 details = history_text(recent, wifi)
                 if any(r["image"] != wifi for r in records):
                     details += "\n另有其他镜像的记录，可查看无线复测历史。"
+            elif matching:
+                status = "有历史"
+                details = "当前轮次尚无同镜像测量记录。上轮记录可在无线复测历史中查看。"
             elif records:
                 changed = bool(wifi or version and version != "2.0.5")
                 status = "镜像已变" if changed else "有历史"
@@ -716,7 +736,7 @@ class FactoryWorkbench(QWidget):
             if code in WIFI_CASES and available and not wifi:
                 message = "可直接进入测试，先核验实机镜像。仅支持 RoboPi2 2.0.5。"
             if code in WIFI_CASES and wifi and not self.host.wifi_report_id:
-                message = "当前镜像已核验。无线摘要可同步到机器人，缺少匹配的 RP002，无法随 SYS-001 提交。"
+                message = "当前镜像已核验。提交时由平台核对本轮 RP002 与无线记录。"
             if code in WIFI_CASES and not available:
                 message = reason
             label.setText(message)
@@ -741,6 +761,9 @@ class FactoryWorkbench(QWidget):
                 continue
             row = by_code.get(code, {}) if self.host.sn else {}
             verdict = str(row.get("verdict") or "未测试")
+            motor_issue = motor_detail_issue(code, row.get("actual_result"), verdict)
+            if motor_issue and verdict == "通过":
+                verdict = "待复核"
             if code == "SYS-011" and self.host.model.currentData() == 28:
                 verdict = "不适用"
             if code == "SYS-013":
@@ -753,7 +776,9 @@ class FactoryWorkbench(QWidget):
                 bucket = {"通过":"passed", "不通过":"failed", "未测试":"missing"}.get(verdict, "review")
                 counts["simulated" if simulated else bucket] += 1
             text = "未测" if verdict == "未测试" else verdict
-            if row.get("edited") and verdict != row.get("original_verdict"):
+            if motor_issue:
+                text += " · 明细不全"
+            elif row.get("edited") and verdict != row.get("original_verdict"):
                 text += " · 改判"
             elif row.get("robot_summary"):
                 text += " · 机器人"
@@ -764,6 +789,8 @@ class FactoryWorkbench(QWidget):
             item.setForeground(1, QColor(color))
             item.setToolTip(1, text)
             actual = current_measurement(row) if row else ""
+            if motor_issue:
+                actual = motor_issue + "\n" + actual
             item.setToolTip(0, f"{self.catalog[code]['name']}\n{actual or '尚未保存结果'}")
             self.status_labels[code].setText("结论 · " + text)
             self.status_labels[code].setStyleSheet(f"color:{color};background:#f5f8fc;border:1px solid #dce4ef;border-radius:5px;padding:6px 10px;")
@@ -772,7 +799,7 @@ class FactoryWorkbench(QWidget):
                 self.motor_confirmation_labels[code].setText(f"已保存人工结论：{verdict}。" if confirmed else "人工复核：尚未确认。")
             if code in self.evidence_labels:
                 summary = actual or "尚未记录结果。"
-                if row.get("edited") and verdict != row.get("original_verdict"):
+                if not motor_issue and row.get("edited") and verdict != row.get("original_verdict"):
                     summary = f"本次人工结论 · {verdict}\n实测记录（保留改判前的观察）\n{summary}"
                 if code == "SYS-005" and row.get("robot_summary"):
                     self.host.calibration_confirmation_note.setText(
@@ -789,7 +816,9 @@ class FactoryWorkbench(QWidget):
                 elif simulated:
                     summary = "SIMULATED · 模拟数据，非实机验收。\n" + summary
                 self.evidence_labels[code].setToolTip(summary)
-                if len(summary) > 260:
+                if motor_issue:
+                    summary = motor_issue
+                elif len(summary) > 260:
                     summary = summary[:260].rstrip() + "… 完整结果在报告中查看。"
                 self.evidence_labels[code].setText(summary)
         total = sum(counts.values())

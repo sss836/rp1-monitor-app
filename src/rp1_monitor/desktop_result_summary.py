@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from .factory_duration_policy import STANDING_MINIMUM_SECONDS, valid_standing_review
+from .factory_result_summary import motor_detail_issue
 
 VERDICTS = ("未测试", "通过", "不通过", "待复核", "中断", "不适用")
 COMPLETED_NOTE = "人员确认本项现场测试已完成。"
@@ -422,7 +423,7 @@ class ResultSummaryPanel(QWidget):
         if ledger.get("last_receipt"):
             from .desktop_ledger import delivery_text
 
-            parts.append(delivery_text(ledger["last_receipt"], ledger.get("basis_digest")))
+            parts.append(delivery_text(ledger["last_receipt"], ledger.get("basis_digest"), ledger.get("wireless_review")))
         self.ledger_status.setText("  ·  ".join(parts))
         self._render_ledger()
         if conflicts:
@@ -538,9 +539,15 @@ class ResultSummaryPanel(QWidget):
             name = ("    " if row.get("level") == "子项" else "") + str(row.get("test_name", ""))
             if pending and self.sync_button:
                 name += "  · 未保存"
-            for column, value in enumerate((code, name, row.get("verdict"), edited, row.get("source_kind"))):
+            issue = motor_detail_issue(row["row_key"], row.get("actual_result"), row.get("verdict"))
+            verdict = row.get("verdict")
+            if issue and verdict == "通过":
+                verdict = "待复核"
+            if issue:
+                name += "  · 明细不全"
+            for column, value in enumerate((code, name, verdict, edited, row.get("source_kind"))):
                 item = QTableWidgetItem(str(value or ""))
-                item.setToolTip(str(value or ""))
+                item.setToolTip(issue or str(value or ""))
                 self.table.setItem(index, column, item)
             if row["row_key"] == self._selected_key:
                 selected = index

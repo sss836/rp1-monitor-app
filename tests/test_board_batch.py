@@ -575,6 +575,28 @@ def test_cannot_reselect_unsafe_or_missing_originals(store, blocker):
     assert rows(store)["SYS-001"]["verdict"] != "通过"
 
 
+def test_wireless_follows_reviewed_batch_not_last_inserted_rp002(store):
+    from rp1_monitor.inspection import collect
+    from rp1_monitor.wifi_device import image_key
+
+    store.save_board_profile(dict(store.board_profile(), image_profiles={}, bms_firmware_versions=["v1"],
+                                  imu_firmware_versions=["v1"]))
+    release = dict(BOARD="robopi2", VERSION="2.0.5", REVISION="2.0.5", BUILD_REPOSITORY_COMMIT="fixture")
+    env = dict(image=dict(release, IMAGE_UUID=str(uuid4())), runtime=release)
+    data = reports()
+    original = data["RP002"]
+    original.update(factory_observations=dict(environment=env), details=dict(snapshot=env["image"]))
+    capture(store, data, str(uuid4()))
+    store.save_wifi(dict(code="SYS-014", sn=SN, robot_id="RP-1", source_kind="ros2", image=image_key(env),
+                         environment=env, status="已测量", restored=True, gateway=dict(sent=5, received=5)))
+    capture(store, {"RP002": dict(original, report_id=str(uuid4()))}, str(uuid4()))
+    store.review_full_board(SN, confirmed=store.review_full_board(SN))
+    assert store.wifi_report_id(SN, "RP-1", image_key(env)) == original["report_id"]
+    result = collect(store.db, SN, store.report_rows(SN))
+    assert result["report_id"] == original["report_id"]
+    assert result["measurements"][0]["verdict"] == "通过"
+
+
 def test_explicit_reselection_keeps_originals_and_requires_new_review(store):
     full = complete_then_partial(store)
     choice = store.review_full_board(SN)

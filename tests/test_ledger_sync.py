@@ -650,6 +650,9 @@ def test_motor_details_round_trip_through_robot_ledger_and_export(tmp_path, monk
     remote.main(dict(action="factory-latest", robot_id="RP-1", sn=SN, entries=[legacy]), _home=robot.home)
     sync_desk(second, robot)
     assert next(r for r in second.report_rows(SN) if r["row_key"] == "SYS-004")["actual_result"].endswith("摘要已截短）")
+    with pytest.raises(ValueError, match="SYS-004 旧摘要已截短"):
+        second.export_test_report(SN, tmp_path / "reports")
+    assert "旧摘要已截短" in ledger_sync.local_review_issue(second, ledger_sync.status(second, SN))
     sync_desk(first, robot)
     # An old workstation retry must not downgrade the full row.
     latest = remote.main(dict(action="factory-latest", robot_id="RP-1", sn=SN, entries=[legacy]), _home=robot.home)
@@ -667,6 +670,7 @@ def test_motor_details_round_trip_through_robot_ledger_and_export(tmp_path, monk
     assert html.count("扩展项实测") == dof and f"{targets[-1]['address']} 扩展项实测" in html
     assert "摘要已截短" not in html
     ledger = ledger_sync.status(second, SN)
+    assert not ledger_sync.local_review_issue(second, ledger)
     assert next(r for r in ledger["rows"] if r["row_key"] == "SYS-004")["actual_result"] == actual
     platform = Platform()
     ledger_sync.sync_backend(second, platform, SN)
@@ -675,6 +679,40 @@ def test_motor_details_round_trip_through_robot_ledger_and_export(tmp_path, monk
     before = len(ledger_sync.local_events(first, SN))
     sync_desk(first, robot)
     assert len(ledger_sync.local_events(first, SN)) == before
+
+
+def test_truncated_motor_head_blocks_submit_even_across_workstations(desks):
+    from rp1_monitor.factory_result_summary import motor_detail_issue
+
+    a, b = desks
+    platform = Platform(unified=True)
+    limits = "；".join(f"{k} 实际 -12.5 ～ 12.5，期望 -12.5 ～ 12.5" for k in ("KP", "KD", "POS", "SPD", "TOR"))
+    lines = [f"can{i // 7}/{i % 7 + 1}：型号 1。 回执量程：{limits}。 CAN_TIMEOUT 0 ms" for i in range(24)]
+    header = "回执记录覆盖 24/24 台；检查已返回。\n"
+    partial = header + "\n".join(lines[:15])
+    truncated = partial.rsplit("CAN_TIMEOUT", 1)[0] + "CAN_…（摘要已截短）"
+    complete = header + "\n".join(lines)
+    assert not motor_detail_issue("SYS-004", complete, "通过")
+    assert "明细不完整" in motor_detail_issue("SYS-004", partial, "通过")
+    assert "明细不完整" in motor_detail_issue("SYS-004", complete.replace("can0/1", "can0/2"), "通过")
+    old = entry("SYS-004", "old", "通过", kind="ros2")
+    old["row"]["actual_result"] = truncated
+    ledger_sync.record_entries(a, SN, [old], origin="PC-01", operator="")
+    ledger_sync.sync_backend(a, platform, SN)
+    state = ledger_sync.sync_backend(b, platform, SN)
+    assert "尚未取回" in ledger_sync.local_review_issue(b, state)
+    state = ledger_sync.restore_conflict_summaries(b, platform, state)
+    issue = ledger_sync.local_review_issue(b, state)
+    assert "量程 15/24 台" in issue and "CAN_TIMEOUT 14/24 台" in issue
+    with pytest.raises(ledger_sync.LedgerSyncError, match="旧摘要已截短"):
+        ledger_sync.final_submit(b, platform, SN, expected=ledger_sync.review_basis(state), acknowledged=[])
+    assert not platform.submissions
+    newer = entry("SYS-004", "new", "不通过", "2026-12-11T09:00:00+08:00", kind="ros2")
+    newer["row"]["actual_result"] = complete
+    ledger_sync.record_entries(a, SN, [newer], origin="PC-01", operator="")
+    state = ledger_sync.sync_backend(a, platform, SN)
+    assert not ledger_sync.local_review_issue(a, state)
+    assert next(r["original"] for r in state["rows"] if r["row_key"] == "SYS-004") == "不通过"
 
 
 @pytest.mark.parametrize("retested", [False, True])
@@ -903,6 +941,119 @@ def test_wireless_cross_station_through_packaged_helper_and_native_window(tmp_pa
         panel.shutdown()
         panel.deleteLater()
         app.processEvents()
+
+
+@pytest.mark.parametrize("contract", [None, True, 1, 2])
+def test_unified_wireless_other_station_preserves_measurement_identity(tmp_path, desks, monkeypatch, contract):
+    from rp1_monitor import wifi_archive
+    from rp1_monitor.desktop_ledger import delivery_text, wireless_review_text
+
+    a, b = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    a.save_wifi(dict(wireless(), gateway=dict(sent=5, received=5), report_id="prior"))
+    a.save_wifi(wireless("SYS-015", "已中断"))
+    a.save_wifi(wireless("SYS-014", "有丢包"))
+    sync_desk(a, robot)
+    sync_desk(b, robot)
+    b.save_estop_pairing(SN, "pass")
+    ledger_sync.record_local(b, SN)
+    platform = Platform(unified=True)
+    call = platform.call
+    sent = []
+    supported = type(contract) is int and contract == 1
+
+    def exchange(method, path, **kwargs):
+        result = call(method, path, **kwargs)
+        if method == "GET" and contract is not None:
+            return dict(result, wireless_report_contract=contract)
+        if path.endswith("/unified-submissions"):
+            body = kwargs["payload"]
+            sent.append(body)
+            if supported:
+                records = body["wireless_records"]
+                assert ledger_evidence.digest(ledger_evidence.encode(records)) == body["wireless_digest"]
+                assert "PRIVATE_" not in str(records) and "environment" not in str(records)
+                assert [wifi_archive.validate(item["record"], SN, "RP-1") for item in records] == [
+                    r["measurement_id"] for r in a.wifi_history(SN)]
+                assert {item["origin"] for item in records} == {"robot"}
+                assert [item["record"]["report_id"] for item in records] == [None, None, "prior"]
+                links = {}
+                for item in records:
+                    row = item["record"]
+                    links.setdefault(row["code"], dict(origin="archive", measurement_id=row["measurement_id"],
+                                                       saved=row["saved"], verdict=row["verdict"]))
+                result.update(wireless_digest=body["wireless_digest"], wireless_links=links)
+        return result
+
+    monkeypatch.setattr(platform, "call", exchange)
+    state = ledger_sync.sync_backend(b, platform, SN)
+    preview = wireless_review_text(state["wireless_review"])
+    assert "SYS-014 2 条" in preview and "SYS-015 1 条" in preview and "机器人摘要 3 条" in preview
+    assert ("平台未声明" in preview) is (not supported)
+    assert not ledger_evidence.items(b, SN)["wifi_tests"]
+    assert "机器人摘要" in b.export_test_report(SN, tmp_path).read_text()
+    backup = dict(complete=True, fingerprint="a" * 64,
+                  tables_digest=ledger_evidence.digest(ledger_evidence.encode(ledger_evidence.items(b, SN))))
+    receipt = ledger_sync.final_submit(b, platform, SN, tester="张三", uploader="李四", backup=backup,
+                                       expected=ledger_sync.review_basis(state),
+                                       acknowledged=[r["row_key"] for r in state["readiness"]["pending"]])
+    assert len(sent) == 1 and not set(receipt["wireless_links"] if supported else ()) & {
+        r["row_key"] for r in receipt["report_rows"]}
+    if supported:
+        assert "SYS-014 不通过" in delivery_text(receipt) and "SYS-015 已中断" in delivery_text(receipt)
+    else:
+        assert "wireless_records" not in sent[0] and "wireless_digest" not in sent[0]
+
+
+def test_wireless_conflicting_summary_is_not_hidden_or_repackaged_as_original(tmp_path, desks, monkeypatch):
+    import json
+
+    from rp1_monitor import wifi_archive
+    from rp1_monitor.inspection import wireless_records
+
+    a, _ = desks
+    a.save_wifi(wireless())
+    sync_desk(a, Robot(tmp_path / "robot", monkeypatch))
+    record, = wireless_records(a.db, SN, "RP-1")
+    assert record["origin"] == "local"
+    assert not wireless_records(a.db, SN, "other")
+    assert not wireless_records(a.db, "OTHER", "RP-1")
+    bad = dict(record["record"], dhcp_ms=42)
+    bad["sha256"] = wifi_archive.digest(bad)
+    with a.db:
+        a.db.execute("UPDATE robot_wifi_cache SET payload=?", (json.dumps(bad),))
+    with pytest.raises(ValueError, match="原件"):
+        a.wifi_history(SN)
+    with pytest.raises(ValueError, match="原件"):
+        wireless_records(a.db, SN, "RP-1")
+    platform = Platform(unified=True)
+    assert not ledger_sync.sync_backend(a, platform, SN)["problems"]
+    with a.db:
+        a.db.execute("UPDATE wifi_tests SET payload=payload || ' '")
+    with pytest.raises(ValueError, match="校验异常"):
+        wireless_records(a.db, SN, "RP-1")
+
+
+def test_wireless_second_station_changed_after_review_prevents_submission(tmp_path, desks, monkeypatch):
+    a, b = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    a.save_wifi(wireless())
+    sync_desk(a, robot)
+    sync_desk(b, robot)
+    platform = Platform(unified=True)
+    call = platform.call
+
+    def exchange(method, path, **kwargs):
+        result = call(method, path, **kwargs)
+        return dict(result, wireless_report_contract=1) if method == "GET" else result
+
+    monkeypatch.setattr(platform, "call", exchange)
+    state = ledger_sync.sync_backend(b, platform, SN)
+    with b.db:
+        b.db.execute("DELETE FROM robot_wifi_cache")
+    with pytest.raises(ledger_sync.LedgerSyncError, match="无线关联"):
+        ledger_sync.final_submit(b, platform, SN, acknowledged=[], expected=ledger_sync.review_basis(state))
+    assert not platform.submissions
 
 
 def test_unified_uses_confirmed_facts_and_never_falls_back_to_report_only(desks):

@@ -617,11 +617,14 @@ def restore_summaries(store, client, sn, cycle_id, *, event_ids=None):
 
 
 def restore_conflict_summaries(store, client, state):
-    """Fetch only the missing evidence behind hard blockers, without making a decision."""
+    """Fetch conflict details and effective motor receipts needed for report verification."""
     if state.get("review_contract") != 1 or state["problems"] or state["cycle_state"] == "CLOSED":
         return state
     wanted = {head["event_id"] for item in state["conflicts"] for head in item["heads"]
               if head["needs_summary"]}
+    if state.get("unified_submission_contract") == 1:
+        wanted.update(r["head"] for r in state["rows"] if r["row_key"] in ("SYS-003", "SYS-004")
+                      and r.get("head") and r.get("summary_hash") and not r.get("has_summary"))
     if not wanted:
         return state
     sn = state["sn"]
@@ -678,9 +681,65 @@ def _batches(events):
         yield batch
 
 
+def _wireless_candidates(store, state, robot):
+    """Only the platform can match a second workstation's summaries to a remote RP002."""
+    from .factory_board_profile import environment_of
+    from .inspection import selected_rp002, wireless_records
+    from .wifi_device import image_key
+
+    sn = state["sn"]
+    with store.lock:
+        if not store.db.execute("SELECT 1 FROM wifi_tests WHERE sn=? UNION ALL "
+                                "SELECT 1 FROM robot_wifi_cache WHERE sample=? LIMIT 1", (sn, sn)).fetchone():
+            return [], "empty"
+        identity = store.report_identity(sn) or {}
+        if identity.get("source_kind") != "ros2" or robot and identity.get("robot_id") != robot:
+            return [], "identity"
+        cid, _, opened = current_cycle(store, sn)
+        if cid != state["cycle_id"] or core.parse_cycle(cid)[1] > 1 and not opened:
+            return [], "cycle"
+        batch = state.get("board_batch")
+        selected = selected_rp002(store.db, sn, batch) if batch else None
+        image = None
+        if selected:
+            try:
+                image = image_key(environment_of(selected[0]))
+            except ValueError:
+                return [], "image"
+        records = wireless_records(store.db, sn, identity["robot_id"], image=image)
+        return records, "matched" if image else "pending"
+
+
+def _wireless_review(store, state, robot, contract):
+    from . import ledger_evidence
+
+    enabled = type(contract) is int and contract == 1
+    try:
+        records, scope = _wireless_candidates(store, state, robot)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        # Keep the normal ledger usable, but never silently submit conflicting evidence.
+        if enabled:
+            state["problems"].append("无线原件或机器人摘要校验失败，请核对原工位记录并重新同步。")
+        records, scope = [], "invalid"
+    counts = {code: sum(item["record"]["code"] == code for item in records)
+              for code in ("SYS-014", "SYS-015")}
+    latest = {}
+    if scope == "matched":
+        for item in records:
+            row = item["record"]
+            latest.setdefault(row["code"], row["verdict"])
+    state["wireless_review"] = dict(enabled=enabled, scope=scope, counts=counts, latest=latest,
+                                    summaries=sum(item["origin"] == "robot" for item in records),
+                                    digest=ledger_evidence.digest(ledger_evidence.encode(records)))
+    return records
+
+
 def review_basis(state):
-    return {k: state[k] for k in ("sn", "cycle_id", "event_count", "basis_digest", "model",
-                                   "catalog_digest", "identity_digest", "review_contract")}
+    basis = {k: state[k] for k in ("sn", "cycle_id", "event_count", "basis_digest", "model",
+                                    "catalog_digest", "identity_digest", "review_contract")}
+    if state.get("wireless_review", {}).get("enabled"):
+        basis["wireless_review"] = state["wireless_review"].copy()
+    return basis
 
 
 def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True):
@@ -744,20 +803,43 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True)
                 break
     state = remote["cycle"]["state"]
     items = catalog(store, sn)
-    return status(store, sn) | {"backup_contract": remote.get("backup_contract"), "inspections": remote.get("inspections", []), "cycle_state": state, "problems": problems, "submissions": remote.get("submissions", []),
-                                 "review_contract": remote.get("review_contract", 0),
-                                 "unified_submission_contract": remote.get("unified_submission_contract"),
-                                 "identity_digest": core.identity_digest(known),
-                                 "catalog_digest": core.catalog_digest(model_of(store, sn), items)}
+    result = status(store, sn) | {
+        "backup_contract": remote.get("backup_contract"), "inspections": remote.get("inspections", []),
+        "cycle_state": state, "problems": problems, "submissions": remote.get("submissions", []),
+        "review_contract": remote.get("review_contract", 0),
+        "unified_submission_contract": remote.get("unified_submission_contract"),
+        "identity_digest": core.identity_digest(known),
+        "catalog_digest": core.catalog_digest(model_of(store, sn), items)}
+    result["wireless_robot"] = known.get("robot_id")
+    _wireless_review(store, result, result["wireless_robot"], remote.get("wireless_report_contract"))
+    return result
 
 
 def local_review_issue(store, state):
     """A skipped local correction must not silently become the opposite verdict in a report."""
+    from .factory_result_summary import motor_detail_issue
+
     sn = state["sn"]
+    for row in state["rows"]:
+        key = row["row_key"]
+        if key not in ("SYS-003", "SYS-004") or not row["applicable"]:
+            continue
+        if row.get("head") and row.get("summary_hash") and not row.get("has_summary"):
+            return f"{key} 当前电机回执尚未取回，请重新同步台账后核对。"
+        if reason := motor_detail_issue(key, row.get("actual_result"), row["original"]):
+            return reason
     effective = {r["row_key"]: r["original"] for r in state["rows"] if r["applicable"]}
     effective.update(state["subitem_verdicts"])
     with store.lock:
         opened = current_cycle(store, sn)[2]
+        if not opened:
+            # An old robot-only cache may not have produced a ledger event at this station.
+            for key, payload in store.db.execute("SELECT row_key,payload FROM robot_result_cache "
+                                                 "WHERE sn=? AND row_key IN ('SYS-003','SYS-004')", (sn,)):
+                if not any(r["row_key"] == key and r.get("head") for r in state["rows"]):
+                    row = json.loads(payload)["row"]
+                    if reason := motor_detail_issue(key, row.get("actual_result"), row["verdict"]):
+                        return reason
         edits = {row[0] for row in store.db.execute(
             "SELECT row_key,changed_at FROM report_edit_history WHERE sn=? AND origin='local_edit'", (sn,))
             if not opened or _ms(row[1]) >= _ms(opened)}
@@ -789,6 +871,50 @@ def submission_issue(state, backup):
     return ""
 
 
+def _check_wireless_receipt(receipt, submission, *, matched=False):
+    from .inspection import wireless_order
+
+    links = receipt.get("wireless_links")
+    if (receipt.get("wireless_digest") != submission["wireless_digest"]
+            or not isinstance(links, dict) or set(links) != {"SYS-014", "SYS-015"}):
+        raise _invalid()
+    sent = {item["record"]["measurement_id"]: item for item in submission["wireless_records"]}
+    seen = set()
+    for code, link in links.items():
+        if not isinstance(link, dict):
+            raise _invalid()
+        if set(link) == {"reason"} and isinstance(link["reason"], str) and 0 < len(link["reason"].strip()) <= 120:
+            continue
+        key = link.get("measurement_id")
+        if (not isinstance(key, str) or not core.HEX64.fullmatch(key) or key in seen or "reason" in link
+                or link.get("verdict") not in ("通过", "不通过", "待复核", "未完成", "已中断")
+                or not isinstance(link.get("saved"), str)):
+            raise _invalid()
+        try:
+            _ms(link["saved"])
+        except (ValueError, OverflowError):
+            raise _invalid() from None
+        seen.add(key)
+        item = sent.get(key)
+        if item:
+            row = item["record"]
+            if (link.get("origin") not in (item["origin"], "archive") or row["code"] != code
+                    or any(row[k] != link[k] for k in ("saved", "verdict"))):
+                raise _invalid()
+            latest = next(candidate["record"] for candidate in submission["wireless_records"]
+                          if candidate["record"]["code"] == code and candidate["record"]["image"] == row["image"])
+            if latest["measurement_id"] != key:
+                raise _invalid()
+        else:
+            if link.get("origin") != "archive":
+                raise _invalid()
+            for entry in submission["wireless_records"]:
+                row = entry["record"]
+                if row["code"] == code and (matched or row["image"] == link.get("image")):
+                    if wireless_order(link) < wireless_order(row):
+                        raise _invalid()
+
+
 def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, tester=None, uploader=None,
                  backup=None, expected=None, owner=None):
     """Freeze only the exact version shown to the person, including model, catalog and identity."""
@@ -800,7 +926,7 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
     if current["unsent"]:
         raise LedgerSyncError("ledger_unsent", f"仍有 {current['unsent']} 条记录未上传平台，请联网后重试")
     if expected is not None and review_basis(current) != expected:
-        raise LedgerSyncError("ledger_basis_stale", "确认期间测试记录、机型或机器人身份发生变化，请同步后重新确认。")
+        raise LedgerSyncError("ledger_basis_stale", "确认期间测试记录、无线关联、机型或机器人身份发生变化，请同步后重新确认。")
     if current["readiness"]["hard_blockers"]:
         reasons = [x["reason"] for x in current["readiness"]["hard_blockers"]]
         raise LedgerSyncError("ledger_conflict", "台账结论冲突：" + "；".join(reasons))
@@ -817,13 +943,22 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
         raise LedgerSyncError("ledger_submission_unavailable", issue)
     if not valid_report_uploader(tester) or not valid_report_uploader(uploader):
         raise LedgerSyncError("ledger_names_required", "请分别填写实际测试人和报告提交人的中文姓名。")
-    if not expected or backup.get("tables_digest") != ledger_evidence.digest(
-            ledger_evidence.encode(ledger_evidence.items(store, sn))):
-        raise LedgerSyncError("ledger_basis_stale", "核对后实测原件已变化，请重新同步并确认。")
+    wireless = {}
+    with store.lock, store.db:
+        store.db.execute("BEGIN")
+        if not expected or backup.get("tables_digest") != ledger_evidence.digest(
+                ledger_evidence.encode(ledger_evidence.read_rows(store, sn))):
+            raise LedgerSyncError("ledger_basis_stale", "核对后实测原件已变化，请重新同步并确认。")
+        if current["wireless_review"]["enabled"]:
+            records = _wireless_review(store, current, current["wireless_robot"], 1)
+            if current["problems"] or review_basis(current) != expected:
+                raise LedgerSyncError("ledger_basis_stale", "无线记录已变化，请重新同步并确认。")
+            wireless.update(wireless_records=records, wireless_digest=current["wireless_review"]["digest"])
     body = {"basis_digest": current["basis_digest"], "event_count": current["event_count"],
             "catalog_digest": current["catalog_digest"], "identity_digest": current["identity_digest"],
             "backup_fingerprint": backup["fingerprint"], "tester_name": tester.strip(),
             "report_uploader": uploader.strip(), "acknowledged_rows": sorted(acknowledged), "ack_note": note}
+    body.update(wireless)
     if station_id:
         body["station_id"] = station_id
     _, n = core.parse_cycle(current["cycle_id"])
@@ -849,6 +984,8 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
         checked = expected_rows.pop(line["row_key"], None)
         if checked is None or any(k not in line or line[k] != checked[k] for k in ("original", "display", "head")):
             raise _invalid()
+    if wireless:
+        _check_wireless_receipt(receipt, wireless, matched=current["wireless_review"]["scope"] == "matched")
     _newer_receipt(receipt, last_receipt(store, sn))
     remember_cycle(store, sn, current["cycle_id"], "SUBMITTED", receipt=receipt)
     if owner:

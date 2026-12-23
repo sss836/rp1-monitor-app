@@ -128,7 +128,7 @@ def manifest(db, sn, rows, csv_sha256, rules_sha256):
             'formal_statistics_eligible': False}
 
     from .inspection import collect
-    inspection = collect(db, sn, rows)
+    inspection = collect(db, sn, rows, legacy=True)
     if inspection:
         audit["inspection"] = inspection
 

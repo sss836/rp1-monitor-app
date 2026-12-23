@@ -877,16 +877,14 @@ class FactoryStore:
 
     def wifi_report_id(self, sn, robot, image):
         """Link a fresh live read to existing evidence only on an exact identity match."""
+        from .inspection import selected_rp002
         from .wifi_device import image_key
 
         with self.lock:
-            head = self.db.execute("SELECT payload,sha256 FROM board_evidence WHERE sn=? AND plugin_id='RP002' "
-                                   "ORDER BY sequence DESC LIMIT 1", (_sn(sn),)).fetchone()
-        if not head:
+            selected = selected_rp002(self.db, _sn(sn))
+        if not selected:
             return None
-        if hashlib.sha256(head[0].encode()).hexdigest() != head[1]:
-            raise ValueError("RP002 原件摘要不匹配")
-        row = json.loads(head[0])
+        row = selected[0]
         if row.get("robot_id") == robot and row.get("source_kind") == "ros2" and detected_image(row) == "2.0.5":
             try:
                 if image_key(environment_of(row)) == image:
@@ -914,6 +912,7 @@ class FactoryStore:
                             (sn, payload, hashlib.sha256(payload.encode()).hexdigest()))
 
     def wifi_history(self, sn, *, local_only=False):
+        from .inspection import wireless_order, wireless_summary
         from .wifi_archive import validate, verdict
 
         sn = _sn(sn)
@@ -933,11 +932,12 @@ class FactoryStore:
             if validate(row, sn, robot) != key:
                 raise ValueError("机器人无线档案编号校验异常")
             if key in history:
+                if wireless_summary(history[key], sn, robot) != row:
+                    raise ValueError("无线原件与机器人摘要不一致，请核对原工位记录")
                 history[key]["on_robot"] = True
             else:
                 history[key] = dict(row, robot_summary=True)
-        return sorted(history.values(), key=lambda r: datetime.fromisoformat(r["saved"].replace("Z", "+00:00")),
-                      reverse=True)
+        return sorted(history.values(), key=wireless_order, reverse=True)
 
     def _check_identity(self, sn, robot_id, source_kind):
         origin = self.db.execute("SELECT robot_id,source_kind FROM manual_sample_origin WHERE sn=?", (sn,)).fetchone()

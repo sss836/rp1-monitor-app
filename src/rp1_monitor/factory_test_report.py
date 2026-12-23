@@ -381,12 +381,15 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         board = store.board_snapshot(sn)
         dof = store.model_dof(sn)
         history = _result_history(store.db, sn)
-        from .inspection import collect, measurement
-        inspection = collect(store.db, sn, rows) if selected_cases is None or "SYS-001" in selected_cases else None
+        from .inspection import collect, wireless_records
+        preview = selected_cases is None and report_uploader is None and motion_files is None
+        inspection = (collect(store.db, sn, rows, legacy=not preview)
+                      if selected_cases is None or "SYS-001" in selected_cases else None)
         wireless = inspection["measurements"] if inspection else []
-        # Legacy unbound samples are local-only and cannot enter a submitted PDF.
-        if not board and selected_cases is None and report_uploader is None and motion_files is None:
-            wireless = [measurement(r, "") for r in store.wifi_history(sn, local_only=True)]
+        # Historical measurements without a verified RP002 are explicitly local preview only.
+        if not inspection and preview and identity.get("source_kind") == "ros2":
+            wireless = [dict(item["record"], origin=item["origin"])
+                        for item in wireless_records(store.db, sn, identity["robot_id"])]
         if store.model_dof(sn) == 28:
             segments = [s for s in segments if s["test_type"] != "stunt"]
     generated = generated or datetime.now().astimezone()
@@ -398,7 +401,12 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         segments = [s for s in segments if MOTION_CASE_CODES[s["test_type"]] in selected_cases]
         if "SYS-008" not in selected_cases:
             observations = []
+    from .factory_result_summary import motor_detail_issue
+
     projects = [r for r in rows if r["level"] == "项目"]
+    for row in projects:
+        if reason := motor_detail_issue(row["row_key"], row.get("actual_result"), row["verdict"]):
+            raise ValueError(reason)
     verdicts = _conclusions(projects, rows)
     totals = Counter(verdicts.values())
     applicable = [v for v in verdicts.values() if v != "不适用"]
@@ -445,15 +453,33 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
     parts.extend(_chapters(rows, board, verdicts))
     if inspection:
         origin = "独立标准" if inspection["profile"] == "image" else "通用标准"
-        parts.append(f"<p>RP002 · {origin} · 无线专项 {_text(inspection['applicability'])} · 本次 {len(wireless)} 条</p>")
+        parts.append(f"<p>RP002 · {origin} · 无线专项 {_text(inspection['applicability'])} · 同镜像 {len(wireless)} 条</p>")
     if wireless:
+        from .factory_test_catalog import WIFI_CASES
         from .inspection import describe
         from .wifi_results import outcome
 
+        def provenance(row):
+            if not preview:
+                return "本机原件 · 本次 RP002"
+            source = "本机原件" if row["origin"] == "local" else "机器人摘要"
+            if not inspection:
+                return source + " · 历史，镜像待核验"
+            return source + (" · 本次 RP002" if row["report_id"] == inspection["report_id"] else " · 同镜像历史")
+
+        if preview and inspection:
+            latest = {}
+            for record in wireless:
+                latest.setdefault(record["code"], record)
+            parts.append("<h2>无线专项 · 当前结果</h2>")
+            parts.append(_table(("编号", "测试内容", "最近实测时间", "结果"),
+                                ((code, name, latest[code]["saved"] if code in latest else "—",
+                                  outcome(latest[code]) if code in latest else "未关联")
+                                 for code, name in WIFI_CASES.items()), ""))
         parts.append("<h2>2.0.5 无线专项 · 实测记录</h2>"
-                     "<p>独立于整机必测结论。网关回包率或热点四段各自回包率 ≥95% 且网络已恢复即通过。时延和吞吐量仅供参考。</p>")
-        parts.append(_table(("项目 / 测量编号", "时间 / UTC", "收发结论", "实测结果"),
-                     ((f"{r['code']} / {r['measurement_id'][:12]}", r["saved"], outcome(r), describe(r))
+                     "<p>网关回包率或热点四段各自回包率 ≥95% 且网络已恢复即通过。时延和吞吐量仅供参考。</p>")
+        parts.append(_table(("项目 / 测量编号", "原始时间 / 来源", "收发结论", "实测结果"),
+                     ((f"{r['code']} / {r['measurement_id'][:12]}", r["saved"] + "\n" + provenance(r), outcome(r), describe(r))
                       for r in wireless), ""))
     if selected_cases is None or set(selected_cases).intersection(MOTION_CASE_CODES.values()):
         parts.append('<section><h2>运动记录与曲线</h2><p>现场结论按动作分别列出。下列片段按原始类型和记录时间保留历次观测。</p>')
