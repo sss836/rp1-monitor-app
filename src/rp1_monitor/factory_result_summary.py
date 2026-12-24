@@ -24,8 +24,8 @@ from .factory_duration_policy import (
     STANDING_REVIEW_START,
     valid_standing_review,
 )
-from .factory_ledger import board_issue
-from .factory_store import hot_swap_soc_summary
+from .factory_ledger import board_issue, result_time
+from .factory_store import _result_order, hot_swap_soc_summary
 from .models import metric_spec
 
 EDITABLE_FIELDS = frozenset({"test_name", "started_at", "ended_at", "operator", "actual_result",
@@ -406,9 +406,16 @@ def _board_rows(store, rows, board):
                 item.update(board_batch=board["board_batch"], board_assessed_at=assessment["assessed_at"])
 
 
+def _motor_time(receipt):
+    attachment, body, detail = receipt
+    stamp = None if isinstance(detail, str) and detail else result_time(body.get("result"))
+    return stamp or _result_order(attachment)
+
+
 def _motor_attachments(store, sn):
     """Read only bounded, native parameter-report attachments, never arbitrary logs."""
-    receipt = next(_motor_receipts(store, sn, _MOTOR_NAME, {"check", "update", "rewrite"}), None)
+    receipt = max(_motor_receipts(store, sn, _MOTOR_NAME, {"check", "update", "rewrite"}),
+                  key=_motor_time, default=None)
     return [receipt] if receipt else []
 
 
@@ -471,7 +478,8 @@ def _motor_firmware_row(store, sn, row, legacy, binding, dof, base_rule):
     if binding and binding["source_kind"] != "ros2":
         return
     check = update = before_update = None
-    for attachment, body, error in _motor_receipts(store, sn, _MOTOR_FIRMWARE_NAME, {"check", "update"}):
+    receipts = _motor_receipts(store, sn, _MOTOR_FIRMWARE_NAME, {"check", "update"})
+    for attachment, body, error in sorted(receipts, key=_motor_time, reverse=True):
         if error:
             continue
         request, result = body["request"], body["result"]
@@ -495,9 +503,9 @@ def _motor_firmware_row(store, sn, row, legacy, binding, dof, base_rule):
         if check and update and before_update:
             break
 
-    previous_check = (legacy[0][0]["created_at"] if legacy and row["source_kind"] == "ros2"
-                      and legacy[0][1].get("result", {}).get("state") == "checked" else "")
-    if check and check[0]["created_at"] >= previous_check:
+    previous_check = (_motor_time(legacy[0]) if legacy and row["source_kind"] == "ros2"
+                      and legacy[0][1].get("result", {}).get("state") == "checked" else None)
+    if check and (not previous_check or _motor_time(check) >= previous_check):
         attachment, body, motors = check
         versions = [_firmware_version(motor.get("before")) for motor in motors]
         readings = [f"{motor['address']}：{version or '未知'}"
@@ -524,12 +532,12 @@ def _motor_firmware_row(store, sn, row, legacy, binding, dof, base_rule):
                         row["verdict"] = "不通过"
                     elif len(versions) == dof and all(value in allowed for value in versions):
                         row["verdict"] = "通过"
-        previous_check = attachment["created_at"]
+        previous_check = _motor_time(check)
 
     if update:
         attachment, body, motors = update
         result = body["result"]
-        if attachment["created_at"] > previous_check:
+        if not previous_check or _motor_time(update) > previous_check:
             row["verdict"] = "待复核"
             row["actual_result"] += "\n更新后请重新读取整机固件，再确认结论。"
         detail = _display(result.get("detail")) if result.get("detail") else ""
@@ -786,8 +794,8 @@ def report_rows(store, sn, *, include_robot_inputs=False):
         identity = board or (segments[0] if segments else soc[0] if soc else None)
         binding = {key: identity[key] for key in ("robot_id", "source_kind")} if identity else store.sn_identity(sn)
         summaries = {segment["segment_id"]: _motion_summary(store, segment) for segment in segments}
-        conclusions = {entry["item"]: json.loads(entry["payload"]) for entry in store.db.execute(
-            "SELECT item,payload FROM results WHERE sn=? ORDER BY rowid", (sn,))}
+        saved_results = store.db.execute("SELECT payload FROM results WHERE sn=? ORDER BY rowid", (sn,))
+        conclusions = {r["item"]: r for r in sorted((json.loads(e[0]) for e in saved_results), key=_result_order)}
         settings = report_settings(store)
         rows = []
         for rule in _rules()["rows"]:
@@ -951,7 +959,13 @@ def report_rows(store, sn, *, include_robot_inputs=False):
         if dof == 28:
             by_key["SYS-011"].update(verdict="不适用", actual_result="本SN本地机型为28轴，UFO特技不适用。")
         edits = {entry["row_key"]: entry for entry in store.db.execute("SELECT row_key,source_token,fields FROM report_edits WHERE sn=?", (sn,))}
-        from .robot_result_sync import board_model_entries, project_row, select_board, source_clocks
+        from .robot_result_sync import (
+            _input_times,
+            board_model_entries,
+            project_row,
+            select_board,
+            source_clocks,
+        )
 
         cached = {}
         mismatched = {}
@@ -1020,6 +1034,8 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 row["source_kind"] = "simulated"
             if dof == 28 and row["row_key"] == "SYS-011":
                 row["verdict"] = "不适用"
+            if include_robot_inputs and not binding:
+                row["_tested_at"] = max(_input_times(inputs, clocks[0]), default=None)
             if clocks is not None and binding:
                 remote = cached.pop(row["row_key"], None)
                 project_row(store, sn, dof, binding["robot_id"], row, inputs, clocks, edit,

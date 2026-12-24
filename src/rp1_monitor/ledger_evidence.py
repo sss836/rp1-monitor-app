@@ -421,8 +421,6 @@ def combine(groups):
             merged[t].sort(key=lambda r: r["observed_at"])
         if t == "results":
             merged[t].sort(key=lambda r: r["created_at"])
-        if t == "robot_result_cache":
-            merged[t].sort(key=lambda r: r["observed_at"], reverse=True)
         if t == "report_edit_history":
             merged[t].sort(key=lambda r: r["changed_at"])
     return merged
@@ -439,8 +437,29 @@ def publish_file(path, target):
 
 
 def _saved_results(store, sn):
-    return {r["row_key"]: (r["source_token"], r["verdict"], r["edited"])
-            for r in store.report_rows(sn) if r["edited"] or r["verdict"] not in {"未测试", "不适用"}}
+    from .factory_result_summary import report_rows
+
+    return {r["row_key"]: (r["source_token"], r["verdict"], r["edited"], r.get("_tested_at"))
+            for r in report_rows(store, sn, include_robot_inputs=True)
+            if r["edited"] or r["verdict"] not in {"未测试", "不适用"}}
+
+
+def _later_result(before, after, key):
+    previous, current = before.get(key), after.get(key)
+    return bool(previous and current and previous[-1] and current[-1] and current[-1] > previous[-1])
+
+
+def _merge_robot_summary(store, sn, row, previous):
+    from .robot_result_sync import _remember, _validate
+
+    entry = json.loads(row["payload"])
+    key = row["row_key"]
+    robot = entry["row"]["robot_id"]
+    if (entry["row_key"] != key or entry["record_id"] != row["record_id"]
+            or (previous and json.loads(previous["payload"])["row"]["robot_id"] != robot)):
+        raise ValueError("机器人摘要归属或记录编号不一致")
+    verified = _validate({"sn": sn, "robot_id": robot, "entries": [entry]}, robot, sn)
+    _remember(store, sn, verified)
 
 
 def merge(store, sn, groups, files):
@@ -493,8 +512,8 @@ def merge(store, sn, groups, files):
     with store.lock:
         with store.db:
             store.db.execute("BEGIN IMMEDIATE")
-            # Several source tables read by insertion order. An older backup must
-            # not become the active result just because it is inserted last.
+            # Retain originals. A restore may change the effective verdict only
+            # when the verified test time advances, never by insertion order.
             before = _saved_results(store, sn)
             local = read_rows(store, sn)
             for t, group in rows.items():
@@ -527,8 +546,12 @@ def merge(store, sn, groups, files):
                         continue
                     if t in KEYS:
                         key = row[KEYS[t]]
+                        if t == "robot_result_cache":
+                            _merge_robot_summary(store, sn, row, ids.get(key))
+                            ids[key] = row
+                            continue
                         if key in ids:
-                            if t in ("report_edits", "robot_result_cache"):
+                            if t == "report_edits":
                                 warnings.append(f"{key} 有不同版本，已保留原值，请在台账核对")
                                 continue
                             if t == "segments" and ids[key]["manifest"] == row["manifest"]:
@@ -543,7 +566,10 @@ def merge(store, sn, groups, files):
             store.report_identity(sn)
             if before:
                 after = _saved_results(store, sn)
-                changed = [key for key, value in before.items() if after.get(key) != value]
+                new_board = _later_result(before, after, "SYS-001")
+                changed = [key for key, value in before.items() if after.get(key) != value
+                           and not _later_result(before, after, key)
+                           and not (new_board and key in ledger.core.BOARD_ROWS and key not in after)]
                 if changed:
                     raise ValueError("取回记录会改变本机已有结果，已保留本机数据，未合并。请核对 " + "、".join(changed))
     return warnings

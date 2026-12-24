@@ -5,6 +5,8 @@ Feishu message. Pending items are listed with their original verdict for the exe
 report distinguishes untested items, retests and reviews and never the word for a failed verdict.
 """
 
+from datetime import datetime
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -598,6 +600,9 @@ class LedgerPanel(QWidget):
                 note = note or "该机型不适用"
             if line.get("summary_hash") and not line.get("has_summary"):
                 note = note or "摘要待取回"
+            if not note and line.get("tested_at") and line.get("result_count", 0) > 1:
+                stamp = datetime.fromisoformat(line["tested_at"]).astimezone()
+                note = f"按最新实测结果 · {stamp:%Y-%m-%d %H:%M:%S %z} · {line['source_station']}"
             for column, content in enumerate((f"{line['row_key']} {line['name']}", line["original"],
                                               line["display"], note)):
                 cell = QTableWidgetItem(content)

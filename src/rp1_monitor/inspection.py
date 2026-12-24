@@ -51,8 +51,9 @@ def selected_rp002(db, sn, batch=None):
         check = db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? AND sha256=?",
                            (sn, batch)).fetchone()
     else:
-        check = db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? ORDER BY sequence DESC LIMIT 1",
-                           (sn,)).fetchone()
+        from .factory_store import latest_board_assessment
+
+        check = latest_board_assessment(db, sn)
     if not check:
         return None
     assessment = json.loads(check[0])

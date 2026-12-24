@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 
 from .factory_test_catalog import BOARD_CASE_CODES
 
@@ -51,8 +52,8 @@ MAX_MOTOR_SUMMARY_BYTES = 2 * 1024**2
 MAX_PARENTS = 32
 MAX_EVIDENCE = 64
 MAX_TEXT = 128
-CONCURRENT_MEASUREMENTS = "并发测量结论不一致，请核对原始记录并复测"
-CONCURRENT_MANUAL = "不同上位机给出相互未知的人工结论，须执行者裁决"
+CONCURRENT_MEASUREMENTS = "实测时间相同或无法核实先后，测量结论不同，请核对原件或复测"
+CONCURRENT_MANUAL = "实测时间相同或无法核实先后，结论不同，请核对原件或复测"
 
 
 class LedgerError(ValueError):
@@ -242,6 +243,67 @@ def _matches_board_ref(event):
             and row.get("verdict") == event["verdict"])
 
 
+def utc_time(value):
+    """A missing or timezone-naive timestamp cannot order two workstations."""
+    if isinstance(value, str) and len(value) <= 64:
+        try:
+            stamp = datetime.fromisoformat(value.removesuffix("Z") + ("+00:00" if value.endswith("Z") else ""))
+            if stamp.tzinfo is not None:
+                return stamp.astimezone(timezone.utc)
+        except (OverflowError, ValueError):
+            return None
+    return None
+
+
+def result_time(record):
+    """Use the measurement inside the receipt before the time it was filed."""
+    if isinstance(record, dict):
+        for key in ("tested_at", "observed_at", "ended_at", "finished_at", "created_at", "saved_at"):
+            if stamp := utc_time(record.get(key)):
+                return stamp
+    return None
+
+
+def entry_time(entry):
+    """Prefer the frozen workstation assessment, then the original result before any edit."""
+    row = entry.get("row")
+    if not isinstance(row, dict):
+        return None
+    if row.get("row_key") in BOARD_GROUP and row.get("board_batch"):
+        return utc_time(row.get("board_assessed_at"))
+    return utc_time(row.get("tested_at", entry.get("observed_at")))
+
+
+def actual_time(event):
+    summary = event.get("summary") or {}
+    entry = summary.get("entry", summary)
+    row = entry.get("row") if isinstance(entry, dict) else None
+    if (not isinstance(row, dict) or row.get("sample_id") != event["sn"]
+            or row.get("row_key") != event["row_key"] or row.get("verdict") != event["verdict"]
+            or entry.get("row_key", event["row_key"]) != event["row_key"]):
+        return None
+    if event["row_key"] in BOARD_GROUP and row.get("board_batch") and event["evidence"] != [row["board_batch"]]:
+        return None
+    return entry_time(entry)
+
+
+def _latest_results(live):
+    """Resolve causality at the same test time, never let an old replay bury a later test."""
+    times = {e["event_id"]: actual_time(e) for e in live}
+    superseded = set()
+    for event in live:
+        stamp = times[event["event_id"]]
+        for parent in event["parents"]:
+            previous = times.get(parent)
+            if previous is None or (stamp is not None and stamp >= previous):
+                superseded.add(parent)
+    candidates = [e for e in live if e["event_id"] not in superseded]
+    latest = max((times[e["event_id"]] for e in candidates if times[e["event_id"]] is not None), default=None)
+    # Missing summaries stay visible until verified. HLC only orders equivalent results.
+    return sorted((e for e in candidates if times[e["event_id"]] in (None, latest)),
+                  key=lambda e: (times[e["event_id"]] is not None, hlc_key(e), e["event_id"]))
+
+
 def project(events, cycle_id) -> dict:
     """Effective state of every row of one cycle that has at least one event."""
     rows = {}
@@ -255,8 +317,7 @@ def project(events, cycle_id) -> dict:
             e["parents"][0] for e in items if e["kind"] == "void" and e["parents"][0] in ids
         }
         live = [e for e in items if e["kind"] != "void" and e["event_id"] not in voided]
-        superseded = {parent for e in live for parent in e["parents"]}
-        frontier = sorted((e for e in live if e["event_id"] not in superseded), key=lambda e: (hlc_key(e), e["event_id"]))
+        frontier = _latest_results(live)
         state = {
             "row_key": row_key,
             "status": "未测试",

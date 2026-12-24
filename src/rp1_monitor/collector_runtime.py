@@ -576,12 +576,29 @@ def board_rank(row):
     return (stamp, batch) if stamp.tzinfo else None
 
 
+def _tested_at(entry, order):
+    stamp = entry["row"].get("tested_at", entry["observed_at"])
+    if stamp == entry["observed_at"]:
+        return order[0]
+    if not isinstance(stamp, str) or len(stamp) > 64:
+        raise ValueError("实测时间无效")
+    parsed = datetime.fromisoformat(stamp.removesuffix("Z") + ("+00:00" if stamp.endswith("Z") else ""))
+    if parsed.tzinfo is None:
+        raise ValueError("实测时间缺少时区")
+    return parsed
+
+
 def prefer_latest(entry, order, previous, previous_order):
-    """A full motor receipt wins over its own legacy projection at the same test time."""
+    """Compare frozen measurements before edits, uploads or receipt completeness."""
+    measured, prior = _tested_at(entry, order), _tested_at(previous, previous_order)
     if entry["row_key"].split("/")[0] == "SYS-001":
         new, old = board_rank(entry["row"]), board_rank(previous["row"])
-        if new != old:
+        measured = new[0] if new else measured
+        prior = old[0] if old else prior
+        if measured == prior and new != old:
             return new is not None and (old is None or new > old)
+    if measured != prior:
+        return measured > prior
     if order[0] == previous_order[0] and entry["row_key"] in MOTOR_RESULT_KEYS:
         row, old = entry["row"], previous["row"]
         if row != old:
@@ -613,6 +630,7 @@ def _latest_order(entry, sn, robot_id):
     limit = MAX_MOTOR_SUMMARY_BYTES if key in MOTOR_RESULT_KEYS else 128 * 1024
     if observed.tzinfo is None or len(_latest_bytes(entry)) > limit:
         raise ValueError(f"测试结果需要带时区时间，并且单项摘要不得超过{limit // 1024} KiB")
+    _tested_at(entry, (observed, record_id))
     return observed, record_id
 
 

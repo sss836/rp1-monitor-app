@@ -217,6 +217,8 @@ def test_concurrent_manual_decisions_block_until_decided_again(tmp_path, monkeyp
     with pytest.raises(ledger_sync.LedgerSyncError) as error:
         ledger_sync.final_submit(a, platform, SN, acknowledged=[])
     assert error.value.code == "ledger_conflict"
+    # An older service supplied only the remote event hash, so first verify its actual time.
+    assert ledger_sync.restore_summaries(a, platform, SN, status["cycle_id"]) == 1
     ledger_sync.record_entries(a, SN, [entry("SYS-004", "a4b", "通过", "2026-12-10T09:30:00+08:00")],
                                origin="PC-01", operator="")
     assert verdicts(a)["SYS-004"] == "通过"
@@ -384,6 +386,7 @@ def test_concurrent_measurements_including_subitems_require_a_causal_retest(desk
     assert {r["row_key"]: r for r in state["rows"]}["SYS-009"]["display"] == "待裁决"
     with pytest.raises(ledger_sync.LedgerSyncError, match="冲突"):
         ledger_sync.final_submit(a, platform, SN, acknowledged=[])
+    assert ledger_sync.restore_summaries(a, platform, SN, state["cycle_id"]) == 2
     ledger_sync.record_entries(a, SN, [entry("SYS-009", "resolve", "通过", kind="ros2"),
                                        entry("SYS-001/RP003", "resolve-x", "通过")], origin="A", operator="")
     resolved = ledger_sync.sync_backend(a, platform, SN)
@@ -716,7 +719,7 @@ def test_truncated_motor_head_blocks_submit_even_across_workstations(desks):
 
 
 @pytest.mark.parametrize("retested", [False, True])
-def test_motor_backfill_only_replaces_the_matching_live_receipt(desks, retested):
+def test_motor_backfill_cannot_revive_a_pass_before_a_failed_retest(desks, retested):
     from rp1_monitor.robot_result_sync import legacy_motor_id
 
     first, second = desks
@@ -731,13 +734,10 @@ def test_motor_backfill_only_replaces_the_matching_live_receipt(desks, retested)
     if not retested:
         ledger_sync.save_events(first, [other])
     created = ledger_sync.record_entries(first, SN, [full], origin="PC-01", operator="")
-    if retested:
-        assert not created
-        assert verdicts(first)["SYS-004"] == "不通过"
-    else:
-        assert created[0]["parents"] == [original["event_id"]]
-        heads = ledger_sync.status(first, SN)["conflicts"][0]["heads"]
-        assert {h["event_id"] for h in heads} == {created[0]["event_id"], other["event_id"]}
+    assert not created
+    assert verdicts(first)["SYS-004"] == "不通过"
+    assert not ledger_sync.status(first, SN)["conflicts"]
+    assert {e["event_id"] for e in ledger_sync.local_events(first, SN)} == {original["event_id"], other["event_id"]}
 
 
 def test_long_motor_record_survives_legacy_limits_and_byte_budget_is_checked(tmp_path, monkeypatch, desks):
@@ -1117,3 +1117,145 @@ def test_unified_bad_receipt_and_retry_do_not_publish_twice(desks, monkeypatch, 
     result = ledger_sync.final_submit(store, platform, SN, **options)
     assert keys[0] == keys[1] and len(platform.submissions) == 1
     assert result["archive_id"] and result["tester_name"] == "张三"
+
+
+@pytest.mark.parametrize("later", ["不通过", "通过", "中断", "待复核"])
+def test_all_rows_use_the_latest_instant_even_after_stale_replay_and_clock_skew(later):
+    core = ledger_sync.core
+    cycle = core.cycle_id_for(SN)
+    keys = {f"SYS-{i:03}" for i in range(1, 16)} | set(core.BOARD_ROWS) | {
+        "SYS-010/walking", "SYS-010/running", "SYS-013/left", "SYS-013/right", "SYS-006/zero_reference"}
+    facts = []
+    expected = {}
+    for key in keys:
+        late = entry(key, "late", later, "2026-12-10T00:00:00.000002Z", kind="ros2")
+        early = entry(key, "early", "不通过" if later == "通过" else "通过", "2026-12-10T08:00:00.000001+08:00")
+        new = ledger_sync.from_v1(late, cycle)
+        old = core.make_event(sn=SN, cycle_id=cycle, row_key=key, origin="other", kind="manual", operator="test",
+                              verdict=early["row"]["verdict"], hlc=[2000000000000, 0, "other"],
+                              summary={"entry": early, "sn_reconciliation": {"original": "old-sn"}},
+                              evidence=["1" * 64, "2" * 64])
+        replay = core.make_event(sn=SN, cycle_id=cycle, row_key=key, origin="replay", kind="manual", operator="test",
+                                 verdict=old["verdict"], hlc=[2100000000000, 0, "replay"],
+                                 parents=[new["event_id"]], summary={"entry": early})
+        facts.extend([old, new, replay])
+        expected[key] = new["event_id"]
+    for events in (facts, reversed(facts), core.merge(facts, facts).values()):
+        projected = core.project(events, cycle)
+        assert {k: s["head"] for k, s in projected.items()} == expected
+        assert {s["verdict"] for s in projected.values()} == {later}
+
+
+def test_remote_comparison_downloads_even_same_verdict_and_confirms_new_failure(desks):
+    a, b = desks
+    platform = Platform(unified=True)
+    later = [entry(key, "late-" + key, "不通过", "2026-12-10T11:00:00+08:00")
+             for key in ("SYS-007", "SYS-012")]
+    later.append(entry("SYS-002", "late-light", "通过", "2026-12-10T11:00:00+08:00"))
+    early = [entry(key, "old-" + key, result) for key, result in [("SYS-007", "通过"), ("SYS-012", "不通过"), ("SYS-002", "通过")]]
+    ledger_sync.record_entries(a, SN, later, origin="A", operator="")
+    ledger_sync.sync_backend(a, platform, SN)
+    ledger_sync.record_entries(b, SN, early, origin="B", operator="")
+    preview = ledger_sync.sync_backend(b, platform, SN, defer_comparison=True)
+    assert len(preview["comparison_ids"]) == 3
+    assert len(preview["conflicts"]) == 1
+    state = ledger_sync.sync_backend(b, platform, SN)
+    assert not state["comparison_ids"] and not state["conflicts"]
+    assert preview["basis_digest"] == state["basis_digest"]
+    assert ledger_sync.review_basis(preview) != ledger_sync.review_basis(state)
+    assert len(platform.events) == 6
+    assert next(r for r in state["rows"] if r["row_key"] == "SYS-002")["source_station"] == "A"
+    for row in state["rows"]:
+        if row["row_key"] in {"SYS-007", "SYS-012"}:
+            assert row["original"] == "不通过" and row["display"] == "需复测"
+            assert row["source_station"] == "A"
+    pending = [r["row_key"] for r in state["readiness"]["pending"]]
+    backup = dict(complete=True, fingerprint="b" * 64,
+                  tables_digest=ledger_evidence.digest(ledger_evidence.encode(ledger_evidence.items(b, SN))))
+    options = dict(acknowledged=pending, note="测试", tester="张三", uploader="李四", backup=backup)
+    with pytest.raises(ledger_sync.LedgerSyncError, match="确认期间"):
+        ledger_sync.final_submit(b, platform, SN, expected=ledger_sync.review_basis(preview), **options)
+    receipt = ledger_sync.final_submit(b, platform, SN, expected=ledger_sync.review_basis(state), **options)
+    assert next(r for r in receipt["report_rows"] if r["row_key"] == "SYS-007")["display"] == "需复测"
+    again = ledger_sync.sync_backend(a, platform, SN)
+    assert again["selection_digest"] == state["selection_digest"]
+    assert not ledger_sync.record_entries(a, SN, early, origin="A", operator="")
+
+
+def test_board_reconciliation_does_not_override_a_newer_failed_assessment(desks):
+    a, b = desks
+    core = ledger_sync.core
+    cycle = core.cycle_id_for(SN)
+    old = entry("SYS-001", "old", "通过")
+    corrected = core.make_event(sn=SN, cycle_id=cycle, row_key="SYS-001", kind="manual", operator="test",
+                                origin="correction", verdict="通过", hlc=[2200000000000, 1, "fix"],
+                                evidence=["a" * 64, "b" * 64], summary={"entry": old, "sn_reconciliation": {}})
+    ledger_sync.save_events(a, [corrected])
+    failed = passing_board()
+    for item in failed:
+        item["observed_at"] = "2026-12-01T09:00:00+08:00"
+        item["row"]["board_assessed_at"] = "2026-12-10T09:00:00+08:00"
+        if item["row_key"] in {"SYS-001", "SYS-001/RP001"}:
+            item["row"]["verdict"] = "不通过"
+    events = ledger_sync.record_entries(a, SN, failed, origin="new", operator="", seen_ids=set())
+    assert len(events) == 18
+    ledger_sync.save_events(b, [*events, corrected])
+    for desk in desks:
+        state = ledger_sync.status(desk, SN)
+        assert not state["conflicts"] and state["board_batch"] == "a" * 64
+        assert state["subitem_verdicts"]["SYS-001/RP001"] == "不通过"
+        assert verdicts(desk)["SYS-001"] == "不通过"
+        assert state["event_count"] == 19
+
+
+def test_late_note_edit_cannot_promote_old_pass_in_robot_or_reopened_cycle(tmp_path, desks):
+    from rp1_monitor import robot_result_sync
+
+    a, _ = desks
+    edited = entry("SYS-007", "edited", "通过", "2026-12-12T08:00:00+08:00")
+    edited["row"].update(tested_at="2026-12-10T08:00:00+08:00", notes="补备注")
+    failed = entry("SYS-007", "failed", "不通过", "2026-12-11T08:00:00+08:00")
+    for index, inputs in enumerate(([failed, edited], [edited, failed])):
+        home = tmp_path / str(index)
+        (home / remote._LATEST_DIRECTORY).parent.mkdir(parents=True)
+        assert remote._merge_latest(home, "RP-1", SN, inputs) == [failed]
+        assert not robot_result_sync._newer(edited, failed)
+    ledger_sync.remember_cycle(a, SN, SN + "#2", "OPEN", "2026-12-11T00:00:00+08:00")
+    created = ledger_sync.record_entries(a, SN, [edited, failed], origin="A", operator="")
+    assert [e["legacy_record_id"] for e in created] == ["failed"]
+
+
+def test_local_manual_record_imported_last_cannot_overwrite_newer_failure(desks, monkeypatch):
+    from rp1_monitor import factory_store, factory_traceability, robot_result_sync
+
+    store, _ = desks
+    with store.db:
+        store.db.execute("INSERT INTO robot_sample_binding(robot_id,sample_id) VALUES(?,?)", ("RP-1", SN))
+    for at, result in [("2026-12-11T08:00:00+08:00", "fail"), ("2026-12-10T08:00:00+08:00", "pass")]:
+        monkeypatch.setattr(factory_store, "_now", lambda: at)
+        store.save_estop_pairing(SN, result)
+    row = next(r for r in store.report_rows(SN) if r["row_key"] == "SYS-012")
+    assert row["verdict"] == "不通过"
+    monkeypatch.setattr(factory_traceability, "now", lambda: "2026-12-12T08:00:00+08:00")
+    store.save_report_edits(SN, [dict(row_key="SYS-012", source_token=row["source_token"],
+                                     fields={"notes": "补备注"}, reason="隔离测试")])
+    check = next(e for e in robot_result_sync._entries(store, SN, "RP-1") if e["row_key"] == "SYS-012")
+    assert check["row"]["tested_at"] == "2026-12-11T00:00:00+00:00"
+    assert check["observed_at"] == "2026-12-12T00:00:00+00:00"
+
+
+def test_restored_robot_cache_compares_real_times_in_both_directions(desks):
+    from rp1_monitor.robot_result_sync import _remember
+
+    a, b = desks
+    for desk, verdict, measured in ((a, "通过", "2026-12-01T08:00:00Z"), (b, "不通过", "2026-12-02T08:00:00Z")):
+        record = entry("SYS-012", verdict, verdict, "2026-12-03T08:00:00Z" if desk is a else measured)
+        record["row"]["tested_at"] = measured
+        with desk.db:
+            desk.db.execute("INSERT INTO robot_sample_binding(robot_id,sample_id) VALUES(?,?)", ("RP-1", SN))
+            _remember(desk, SN, {"SYS-012": record})
+    old, new = (ledger_evidence.items(d, SN) for d in desks)
+    ledger_evidence.merge(a, SN, [new], {})
+    ledger_evidence.merge(b, SN, [old], {})
+    for desk in desks:
+        assert next(r for r in desk.report_rows(SN) if r["row_key"] == "SYS-012")["verdict"] == "不通过"

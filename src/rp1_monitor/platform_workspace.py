@@ -447,7 +447,8 @@ class NativePlatformService:
                     self._ledger_review = None
                     allowed = not self.upload_refused and (not self.update_check or self.update_check.upload_allowed)
                     try:
-                        state = ledger_sync.sync_backend(store, self.client, sn, owner=owner, upload=allowed)
+                        state = ledger_sync.sync_backend(store, self.client, sn, owner=owner, upload=allowed,
+                                                         defer_comparison=True)
                     except (BridgeError, ledger_sync.LedgerSyncError) as exc:
                         ledger_sync.remember_status(store, sn, "platform", {"state": "error", "code": exc.code})
                         raise
@@ -459,7 +460,7 @@ class NativePlatformService:
                     except BridgeError as exc:
                         if exc.code not in {"network_error", "request_deadline_exceeded"}:
                             raise
-                        state["summary_issue"] = ledger_evidence.incident("结论已保留，冲突摘要下载中断，可重新同步台账。")
+                        state["summary_issue"] = ledger_evidence.incident("实测摘要下载中断，请重新同步台账核对复测时间。")
                     except ledger_sync.LedgerSyncError as exc:
                         if exc.code != "ledger_summary_unavailable":
                             raise

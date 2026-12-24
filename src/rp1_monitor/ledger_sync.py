@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -201,14 +202,26 @@ def from_v1(entry, cycle_id):
 
 
 def _in_cycle(entry, opened_at):
-    return opened_at is None or _ms(entry["observed_at"]) >= _ms(opened_at)
+    if opened_at is None:
+        return True
+    opening = core.utc_time(opened_at)
+    if opening is None:
+        raise ValueError("测试轮次缺少有效的开始时间")
+    return _test_time(entry) >= opening
+
+
+def _test_time(entry):
+    stamp = core.entry_time(entry)
+    if stamp is None:
+        raise ValueError("测试记录缺少有效的带时区实测时间")
+    return stamp
 
 
 def record_entries(store, sn, entries, *, origin, operator, seen_ids=None):
     """Turn this desktop's newer row results (schema 1 entries) into events of the current cycle.
 
     Parents are the heads this desktop knows for the row, so a retest or a manual decision made
-    here supersedes what it was based on; two desktops that never saw each other stay concurrent.
+    here links only to known results. Independent retests are ordered by original test time.
     """
     from .robot_result_sync import legacy_motor_id
 
@@ -217,7 +230,7 @@ def record_entries(store, sn, entries, *, origin, operator, seen_ids=None):
     events = local_events(store, sn, cycle_id)
     known = {e["legacy_record_id"] for e in events if e["legacy_record_id"]}
     created = []
-    for entry in sorted(entries, key=lambda e: (_ms(e["observed_at"]), e["record_id"])):
+    for entry in sorted(entries, key=lambda e: (_test_time(e), e["record_id"])):
         if entry["record_id"] in known or entry["row"].get("sample_id") != sn or not _in_cycle(entry, opened_at):
             continue
         states = core.project(events, cycle_id)
@@ -233,30 +246,14 @@ def record_entries(store, sn, entries, *, origin, operator, seen_ids=None):
             if not parents:
                 continue
         elif parents:
-            # A new head discovered during upload has not been reviewed. A stale
-            # source must not supersede a newer observation just by arriving last.
             heads = [e for e in events if e["event_id"] in parents]
-            prior = [(e.get("summary") or {}).get("entry") or {} for e in heads]
-            observed = [old.get("observed_at") for old in prior]
-            if entry["row_key"] in core.BOARD_GROUP and (batch := board_rank(row)):
-                # A new assessment can use older robot clocks. A different, unseen
-                # assessment remains concurrent until the operator has reviewed it.
-                ranks = [board_rank(old.get("row", {})) for old in prior]
-                if any(rank and rank > batch for rank in ranks):
-                    continue
-                if any(e["evidence"] and not rank for e, rank in zip(heads, ranks)):
-                    # Without the prior assessment time we cannot safely order two batches.
-                    continue
-                observed = [t if rank == batch else None for rank, t in zip(ranks, observed)]
-                if seen_ids is not None:
-                    parents = [e["event_id"] for e in heads if e["event_id"] in seen_ids]
-            elif entry["row_key"] in core.BOARD_GROUP and any(e["evidence"] for e in heads):
+            stamp = _test_time(entry)
+            if any((prior := core.actual_time(e)) and prior > stamp for e in heads):
                 continue
-            elif seen_ids is not None:
-                parents = [e["event_id"] for e, stamp in zip(heads, observed)
-                           if e["event_id"] in seen_ids and (stamp or _ms(entry["observed_at"]) > e["hlc"][0])]
-            if any(t and _ms(t) > _ms(entry["observed_at"]) for t in observed):
-                continue
+            # A hash-only pull proves identity, not the time of the test. Never
+            # make it a parent just because it arrived before the local upload.
+            parents = [e["event_id"] for e in heads if core.actual_time(e) is not None
+                       and (seen_ids is None or e["event_id"] in seen_ids)]
         event = core.make_event(
             sn=sn, cycle_id=cycle_id, row_key=entry["row_key"], kind="manual" if manual else "measurement",
             verdict=row["verdict"], hlc=tick(store, origin, events),
@@ -403,12 +400,12 @@ def record_local(store, sn, *, seen_ids=None, client=None):
             return []
         row = (identity["robot_id"],)
     entries = _entries(store, sn, row[0])
-    if client and any(_board_ref(e) for e in entries):
+    if client and entries:
         cycle = current_cycle(store, sn)[0]
         events = local_events(store, sn, cycle)
-        states = core.project(events, cycle)
-        heads = {key for name in core.BOARD_GROUP if name in states for key in states[name]["frontier"]}
-        missing = {e["event_id"] for e in events if e["event_id"] in heads and e["evidence"]
+        known = {e["legacy_record_id"] for e in events}
+        comparing = {e["row_key"] for e in entries if e["record_id"] not in known}
+        missing = {e["event_id"] for e in events if e["row_key"] in comparing
                    and e["summary"] is None and e["summary_sha256"]}
         if missing:
             restore_summaries(store, client, sn, cycle, event_ids=missing)
@@ -488,6 +485,13 @@ def status(store, sn):
         unsent = store.db.execute("SELECT count(*) FROM ledger_events WHERE sample=? AND cycle_id=? AND on_backend=0",
                                   (sn, cycle_id)).fetchone()[0]
     by_id = {e["event_id"]: e for e in events}
+    counts = Counter(e["row_key"] for e in events if e["kind"] != "void")
+    # Include linked ancestors too. Older clients could link a re-upload to a newer test.
+    needed = [e["event_id"] for e in events if counts[e["row_key"]] > 1 and e["kind"] != "void"
+              and e["summary_sha256"] and e["summary"] is None]
+    selected = {key: [s["head"], s["status"], s["verdict"], s.get("board_batch")] for key, s in states.items()}
+    times = {key: stamp.isoformat() for key, s in states.items()
+             if s["head"] and (stamp := core.actual_time(by_id[s["head"]]))}
     # Show conflicting subitems even when they are not stand-alone report rows.
     conflicts = []
     for block in core.readiness(items, states)["hard_blockers"]:
@@ -500,10 +504,12 @@ def status(store, sn):
         row = entry.get("row") if isinstance(entry, dict) else summary.get("row")
         row = row if isinstance(row, dict) else {}
         line.update(has_summary=bool(summary), source_station=head.get("origin"),
+                    tested_at=times.get(line["row_key"]), result_count=counts[line["row_key"]],
                     summary_hash=head.get("summary_sha256"), actual_result=str(row.get("actual_result") or ""))
     board_batch = states.get("SYS-001", {}).get("board_batch")
     return {"sn": sn, "cycle_id": cycle_id, "cycle_state": state, "model": model_of(store, sn),
-            "board_batch": board_batch,
+            "board_batch": board_batch, "tested_at": times,
+            "comparison_ids": needed, "selection_digest": core.sha256_hex(core.canonical(selected)),
             "last_receipt": last_receipt(store, sn), "conflicts": conflicts,
             "missing_summaries": sum(e["summary"] is None and bool(e["summary_sha256"]) for e in events),
             "event_count": len(events), "basis_digest": core.basis_digest(events, cycle_id), "unsent": unsent,
@@ -617,11 +623,12 @@ def restore_summaries(store, client, sn, cycle_id, *, event_ids=None):
 
 
 def restore_conflict_summaries(store, client, state):
-    """Fetch conflict details and effective motor receipts needed for report verification."""
+    """Verify competing test times even when verdicts agree or a legacy link hides a retest."""
     if state.get("review_contract") != 1 or state["problems"] or state["cycle_state"] == "CLOSED":
         return state
     wanted = {head["event_id"] for item in state["conflicts"] for head in item["heads"]
               if head["needs_summary"]}
+    wanted.update(state["comparison_ids"])
     if state.get("unified_submission_contract") == 1:
         wanted.update(r["head"] for r in state["rows"] if r["row_key"] in ("SYS-003", "SYS-004")
                       and r.get("head") and r.get("summary_hash") and not r.get("has_summary"))
@@ -632,7 +639,12 @@ def restore_conflict_summaries(store, client, state):
     refreshed = status(store, sn)
     if any(refreshed[key] != state[key] for key in ("cycle_id", "basis_digest", "model")):
         raise LedgerSyncError("ledger_basis_stale", "取回冲突摘要期间台账已变化，请重新同步。")
-    return state | refreshed
+    if refreshed["comparison_ids"]:
+        raise LedgerSyncError("ledger_summary_unavailable", "尚未取回全部复测时间，请重新同步后核对。")
+    result = state | refreshed
+    _wireless_review(store, result, result.get("wireless_robot"),
+                     int(state.get("wireless_review", {}).get("enabled", False)))
+    return result
 
 
 def _bind_before_upload(store, client, sn, known, station_id):
@@ -737,12 +749,13 @@ def _wireless_review(store, state, robot, contract):
 def review_basis(state):
     basis = {k: state[k] for k in ("sn", "cycle_id", "event_count", "basis_digest", "model",
                                     "catalog_digest", "identity_digest", "review_contract")}
+    basis["selection_digest"] = state.get("selection_digest")
     if state.get("wireless_review", {}).get("enabled"):
         basis["wireless_review"] = state["wireless_review"].copy()
     return basis
 
 
-def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True):
+def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True, defer_comparison=False):
     """Pull the selected SN, verify identity, then require positive confirmation for every batch."""
     ensure(store)
     destination = getattr(client, "base_url", "")
@@ -812,12 +825,19 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True)
         "catalog_digest": core.catalog_digest(model_of(store, sn), items)}
     result["wireless_robot"] = known.get("robot_id")
     _wireless_review(store, result, result["wireless_robot"], remote.get("wireless_report_contract"))
+    if result["comparison_ids"] and not defer_comparison:
+        return restore_conflict_summaries(store, client, result)
     return result
 
 
 def local_review_issue(store, state):
     """A skipped local correction must not silently become the opposite verdict in a report."""
-    from .factory_result_summary import motor_detail_issue
+    from .factory_result_summary import motor_detail_issue, report_rows
+
+    def older(row):
+        latest = core.utc_time(state.get("tested_at", {}).get(row["row_key"]))
+        local = row.get("_tested_at")
+        return latest and local and local < latest
 
     sn = state["sn"]
     for row in state["rows"]:
@@ -847,15 +867,16 @@ def local_review_issue(store, state):
                 "SELECT 1 FROM board_assessments WHERE sn=? UNION ALL "
                 "SELECT 1 FROM robot_result_cache WHERE sn=? AND row_key='SYS-001' LIMIT 1", (sn, sn)).fetchone():
             return
-        rows = store.report_rows(sn)
+        rows = report_rows(store, sn, include_robot_inputs=True)
         parent = next((r for r in rows if r["row_key"] == "SYS-001"), {})
-        if (parent.get("board_batch") and (not opened or _ms(parent["board_assessed_at"]) >= _ms(opened))
+        if (parent.get("board_batch") and not older(parent)
+                and (not opened or _ms(parent["board_assessed_at"]) >= _ms(opened))
                 and (parent["board_batch"] != state.get("board_batch")
                      or parent["verdict"] != effective.get("SYS-001")
                      or any(r["verdict"] != effective.get(r["row_key"], "未测试") for r in rows
                             if r["row_key"] in core.BOARD_ROWS))):
             return "SYS-001 本机自检批次或结论与台账不同，请核对本轮时间、17 项明细并重新同步。"
-        keys = [r["row_key"] for r in rows if r["row_key"] in edits and r["edited"]
+        keys = [r["row_key"] for r in rows if r["row_key"] in edits and r["edited"] and not older(r)
                 and r["verdict"] != r["original_verdict"] and r["verdict"] != effective.get(r["row_key"])]
     if keys:
         return f"{'、'.join(keys)} 本机改判与本轮台账不同，请核对最新记录后再提交。"
@@ -925,6 +946,7 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
         raise LedgerSyncError("ledger_identity_stale", current["problems"][0])
     if current["unsent"]:
         raise LedgerSyncError("ledger_unsent", f"仍有 {current['unsent']} 条记录未上传平台，请联网后重试")
+    current = restore_conflict_summaries(store, client, current)
     if expected is not None and review_basis(current) != expected:
         raise LedgerSyncError("ledger_basis_stale", "确认期间测试记录、无线关联、机型或机器人身份发生变化，请同步后重新确认。")
     if current["readiness"]["hard_blockers"]:

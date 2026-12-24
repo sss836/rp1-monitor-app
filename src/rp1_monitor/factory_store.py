@@ -38,6 +38,7 @@ from .factory_board_profile import (
 from .factory_codec import decode_payload
 from .factory_duration_policy import duration_requirement, duration_status
 from .factory_key_data import SCHEMA as KEY_DATA_SCHEMA
+from .factory_ledger import result_time, utc_time
 from .factory_models import FACTORY_SEGMENT_SCHEMA, FactorySegmentInfo, FactorySegmentManifest
 from .factory_test_catalog import (
     BOARD_CASE_CODES,
@@ -78,6 +79,21 @@ BOARD_RESULTS = {"pass", "fail", "error", "needs_review", "skip"}
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _result_order(record):
+    return result_time(record) or datetime.min.replace(tzinfo=timezone.utc)
+
+
+def latest_board_assessment(db, sn, *, exclude=None):
+    """Imported assessments retain their original workstation clock, regardless of rowid."""
+    rows = db.execute("SELECT sha256,json_extract(payload,'$.assessed_at') FROM board_assessments "
+                      "WHERE sn=? ORDER BY sequence DESC", (sn,))
+    best = max((r for r in rows if r[0] != exclude),
+               key=lambda r: utc_time(r[1]) or datetime.min.replace(tzinfo=timezone.utc), default=None)
+    if best:
+        return db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? AND sha256=?",
+                          (sn, best[0])).fetchone()
 
 
 def is_free_session(value):
@@ -776,7 +792,8 @@ class FactoryStore:
         sn = _sn(sn)
         with self.lock:
             rows = self.db.execute("SELECT * FROM segments WHERE sn=? ORDER BY imported_at,segment_id", (sn,)).fetchall()
-            return [{**json.loads(row["manifest"]), "imported_at": row["imported_at"]} for row in rows]
+            return sorted(({**json.loads(row["manifest"]), "imported_at": row["imported_at"]} for row in rows),
+                          key=_result_order)
 
     def segment_summary(self, segment_id):
         with self.lock:
@@ -1064,7 +1081,7 @@ class FactoryStore:
                     summary = dict(summary, recorded_summary=summary, verdict=verdict,
                                    reason="原始轨迹复核 · " + reason, criterion=RULE)
                 history.append(summary)
-            return history
+            return sorted(history, key=_result_order)
 
     def validate_soc_target(self, sn, robot_id, source_kind):
         """Check the intended SOC archive identity before starting observation."""
@@ -1251,9 +1268,9 @@ class FactoryStore:
 
     def _latest_calibration_check(self, sn, source):
         with self.lock:
-            row = self.db.execute("SELECT payload FROM calibration_checks WHERE sn=? AND json_extract(payload, '$.source_kind')=? ORDER BY sequence DESC LIMIT 1",
-                                  (_sn(sn), source)).fetchone()
-            return json.loads(row["payload"]) if row else None
+            rows = self.db.execute("SELECT payload FROM calibration_checks WHERE sn=? AND json_extract(payload, '$.source_kind')=? ORDER BY sequence DESC",
+                                   (_sn(sn), source))
+            return max((json.loads(row["payload"]) for row in rows), key=_result_order, default=None)
 
     def import_segment(self, manifest_path, data_path):
         manifest = FactorySegmentManifest.model_validate(_read_json(manifest_path)).model_dump(mode="json")
@@ -1348,9 +1365,8 @@ class FactoryStore:
             return payload
 
     def _latest_software_zero(self, sn):
-        row = self.db.execute("SELECT payload FROM results WHERE sn=? AND item=3 ORDER BY rowid DESC LIMIT 1",
-                              (sn,)).fetchone()
-        return json.loads(row[0]).get("software_zero") if row else None
+        rows = self.db.execute("SELECT payload FROM results WHERE sn=? AND item=3 ORDER BY rowid DESC", (sn,))
+        return max((json.loads(row[0]) for row in rows), key=_result_order, default={}).get("software_zero")
 
     def save_software_zero(self, attempt):
         """Store the native receipt for review, never infer the operator's verdict."""
@@ -1601,10 +1617,9 @@ class FactoryStore:
                 raise ValueError("本机没有可核对的整轮原件，请在原工位查看或重新执行整轮。")
             original = latest
             if latest["executed"] == 1 and latest["board_batch"] == partial:
-                prior = self.db.execute("SELECT sha256 FROM board_assessments WHERE sn=? ORDER BY sequence DESC LIMIT 1 OFFSET 1",
-                                        (sn,)).fetchone()
+                prior = latest_board_assessment(self.db, sn, exclude=partial)
                 if prior:
-                    original = self.board_snapshot(sn, assessment_hash=prior[0])
+                    original = self.board_snapshot(sn, assessment_hash=prior["sha256"])
             frozen = original["assessment"] or {}
             if (not original["board_batch"] or original["board_batch"] == partial
                     or original["executed"] != len(BASIC_CHECKS) or set(frozen["inputs"]) != set(BASIC_CHECKS)):
@@ -1656,7 +1671,7 @@ class FactoryStore:
             if binding is None:
                 return None
             if assessment_hash is None:
-                saved = self.db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? ORDER BY sequence DESC LIMIT 1", (sn,)).fetchone()
+                saved = latest_board_assessment(self.db, sn)
             else:
                 saved = self.db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? AND sha256=?",
                                         (sn, assessment_hash)).fetchone()
@@ -1701,8 +1716,9 @@ class FactoryStore:
 
     def light_observations(self, sn):
         with self.lock:
-            return [{"sn": _sn(sn), "observed_at": row["observed_at"], "lit": bool(row["lit"]), "source": "operator"}
-                    for row in self.db.execute("SELECT observed_at,lit FROM light_observations WHERE sn=? ORDER BY sequence", (_sn(sn),))]
+            rows = self.db.execute("SELECT observed_at,lit FROM light_observations WHERE sn=? ORDER BY sequence", (_sn(sn),))
+            return sorted(({"sn": sn, "observed_at": row["observed_at"], "lit": bool(row["lit"]), "source": "operator"}
+                           for row in rows), key=_result_order)
 
     def save_estop_pairing(self, sn, status):
         """Append only an operator answer; never send a pairing or emergency-stop command."""
@@ -1723,6 +1739,7 @@ class FactoryStore:
         with self.lock:
             history = [json.loads(row["payload"]) for row in self.db.execute(
                 "SELECT payload FROM estop_pairing_checks WHERE sn=? ORDER BY sequence", (sn,))]
+            history.sort(key=_result_order)
             latest = history[-1] if history else None
             return dict(kind="remote_estop_pairing", name="远程急停开关对频测试", item=1,
                         case_code=ESTOP_PAIRING_CASE_CODE, history=history, latest=latest,
@@ -1745,8 +1762,9 @@ class FactoryStore:
     def calibration_confirmations(self, sn):
         sn = _sn(sn)
         with self.lock:
-            return [{"sn": sn, "observed_at": row["observed_at"], "completed": bool(row["completed"]), "source": "operator"}
-                    for row in self.db.execute("SELECT observed_at,completed FROM calibration_confirmations WHERE sn=? ORDER BY sequence", (sn,))]
+            rows = self.db.execute("SELECT observed_at,completed FROM calibration_confirmations WHERE sn=? ORDER BY sequence", (sn,))
+            return sorted(({"sn": sn, "observed_at": row["observed_at"], "completed": bool(row["completed"]), "source": "operator"}
+                           for row in rows), key=_result_order)
 
     def save_soc_observation(self, sn, observation, screenshot_path):
         """Append fresh SOC evidence and a verified PC-local PNG; infer no test outcome."""
@@ -1816,6 +1834,7 @@ class FactoryStore:
             answer = {}
             for kind, name in FUNCTIONAL_CHECK_NAMES.items():
                 history = [json.loads(row["payload"]) for row in rows if row["kind"] == kind]
+                history.sort(key=_result_order)
                 if include_robot:
                     remote = self._mirrored_functional_check(sn, kind)
                     if remote and (not history or datetime.fromisoformat(remote["observed_at"]) > datetime.fromisoformat(history[-1]["observed_at"])):
@@ -1858,6 +1877,7 @@ class FactoryStore:
         with self.lock:
             rows = self.db.execute("SELECT payload FROM results WHERE sn=? ORDER BY rowid", (sn,)).fetchall()
             history = [json.loads(row["payload"]) for row in rows]
+            history.sort(key=_result_order)
             answer = []
             for item, name in ITEM_NAMES.items():
                 entries = [entry for entry in history if entry["item"] == item]

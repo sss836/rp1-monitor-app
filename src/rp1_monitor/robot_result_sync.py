@@ -13,12 +13,13 @@ from . import factory_traceability as trace
 from .collector_runtime import MOTOR_RESULT_KEYS, board_rank, legacy_summary_fields, prefer_latest
 from .deploy_policy import station_headers
 from .factory_client import FactoryClient, FactoryClientError, _local_url
+from .factory_ledger import entry_time, result_time
 from .factory_result_summary import VERDICTS, report_rows
 from .factory_store import is_free_session
 
 _FIELDS = ("case_code", "source_id", "test_name", "level", "category", "source_kind", "verdict",
            "actual_result", "started_at", "ended_at", "operator", "notes", "soc_summary",
-           "criterion", "criterion_source", "station_id", "board_batch", "board_assessed_at")
+           "criterion", "criterion_source", "station_id", "board_batch", "board_assessed_at", "tested_at")
 _SOURCES = {"human", "ros2", "socketcan", "hardware", "version_bound_encoder_observation",
             "version_bound_zero_reference_observation"}
 MOTION_ROWS = {
@@ -48,14 +49,12 @@ def _input_times(items, attachments):
             yield from _input_times(item, attachments)
         elif isinstance(item, dict):
             head = item.get("result") if isinstance(item.get("result"), dict) else item
-            for key in ("observed_at", "ended_at", "finished_at", "created_at", "saved_at"):
-                stamp = _utc(head.get(key))
-                if stamp:
-                    yield stamp
+            if stamp := result_time(head):
+                yield stamp
         elif isinstance(item, str) and item in attachments:
             body = items[index + 1] if index + 1 < len(items) else None
             receipt = body.get("result") if isinstance(body, dict) else None
-            if not isinstance(receipt, dict) or not any(_utc(receipt.get(k)) for k in ("observed_at", "ended_at", "finished_at")):
+            if not result_time(receipt):
                 yield attachments[item]
 
 
@@ -92,9 +91,18 @@ def source_clocks(store, sn):
         stamp = _utc(attachment.get("created_at"))
         if stamp:
             attachments[attachment["sha256"]] = stamp
-    edits = {row["row_key"]: row for row in store.db.execute(
-        "SELECT row_key,changed_at FROM report_edit_history "
-        "WHERE sn=? AND origin='local_edit' ORDER BY sequence", (sn,))}
+    edits = {}
+    for row in store.db.execute(
+            "SELECT row_key,changed_at,source_token,json_extract(before_json,'$.verdict') IS NOT "
+            "json_extract(after_json,'$.verdict') AS decided FROM report_edit_history "
+            "WHERE sn=? AND origin='local_edit' ORDER BY sequence", (sn,)):
+        key = (row["row_key"], row["source_token"])
+        prior = edits.get(key)
+        stamp = _utc(row["changed_at"])
+        if not stamp or (prior and _utc(prior["changed_at"]) > stamp):
+            continue
+        decided = row["changed_at"] if row["decided"] or not prior else prior["decided_at"]
+        edits[key] = dict(row, decided_at=decided)
     return attachments, edits
 
 
@@ -150,14 +158,16 @@ def select_board(board, cached, keys):
     remote = board_rank(cached.get("SYS-001", {}).get("row", {}))
     local = board_rank({"board_batch": board.get("board_batch"),
                         "board_assessed_at": (board.get("assessment") or {}).get("assessed_at")}) if board else None
-    if board and board["executed"] and (not remote or (local and local > remote)):
+    legacy = entry_time(cached.get("SYS-001", {})) if not remote else None
+    newer_legacy = bool(local and legacy and legacy > local[0])
+    if board and board["executed"] and not newer_legacy and (not remote or (local and local > remote)):
         for key in keys:
             cached.pop(key, None)
         return board
     for key in keys:
         if key in cached and board_rank(cached[key]["row"]) != remote:
             cached.pop(key)
-    return None if remote and remote != local else board
+    return None if newer_legacy or (remote and remote != local) else board
 
 
 def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, syncing):
@@ -166,14 +176,18 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
     # (or a saved report decision) replaces a previously completed test.
     timed_inputs = inputs[:1] if row["row_key"] == "SYS-008" else inputs
     times = list(_input_times(timed_inputs, attachments))
-    last_edit = edit_times.get(row["row_key"])
+    measured = max(times, default=None)
+    last_edit = edit_times.get((row["row_key"], edit["source_token"])) if edit else None
     if row["edited"] and last_edit:
+        measured = measured or _utc(last_edit["decided_at"])
         stamp = _utc(last_edit["changed_at"])
         if stamp:
             times.append(stamp)
     content = row
     if row["edited"] and not row["source_kind"]:
         content = dict(row, source_kind="human")
+    if measured and max(times, default=measured) > measured and not row.get("board_batch"):
+        content = dict(content, tested_at=measured.isoformat())
     local = _entry(sn, robot_id, dof, content, max(times, default=None))
     motion = _motion_matches(row, inputs, remote) if remote else []
     same_observation = (motion and local and not row["edited"]
@@ -183,9 +197,12 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
         local = None
         if edit and edit["source_token"] in {row["source_token"], prior_token} and last_edit:
             row.update(json.loads(edit["fields"]), edited=True)
-            local = _entry(sn, robot_id, dof, row, _utc(last_edit["changed_at"]))
+            content = row if row.get("board_batch") else dict(
+                row, tested_at=remote["row"].get("tested_at", remote["observed_at"]))
+            local = _entry(sn, robot_id, dof, content, _utc(last_edit["changed_at"]))
     if syncing:
         row["_robot_candidate"] = local
+        row["_tested_at"] = entry_time(local or remote or {})
         row["_robot_inputs"] = inputs
 
 
@@ -353,7 +370,8 @@ def recover_motion_segments(store, sn, relay_url, robot_id):
 
 def _rank(entry):
     stamp = _utc(entry.get("observed_at"))
-    if not stamp or not isinstance(entry.get("record_id"), str):
+    if (not stamp or not isinstance(entry.get("record_id"), str)
+            or ("tested_at" in entry["row"] and not _utc(entry["row"]["tested_at"]))):
         raise ValueError("机器人记录缺少有效时间或编号")
     return stamp, entry["record_id"]
 

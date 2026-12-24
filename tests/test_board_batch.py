@@ -234,7 +234,7 @@ def test_remote_hash_only_fetch_prevents_stale_station_overwriting_newer_batch(s
         checked = ledger_sync.status(store, SN)
         assert checked["board_batch"] == newer["board_batch"]
         assert checked["missing_summaries"] == 0
-        assert "批次" in ledger_sync.local_review_issue(store, checked)
+        assert not ledger_sync.local_review_issue(store, checked)  # old local pass cannot block a newer assessment
 
 
 def test_editor_distinguishes_incomplete_evidence_from_parent_confirmation(store):
@@ -771,3 +771,22 @@ def test_workbench_and_diagnostics_share_parent_until_and_after_review(store, tm
         board.close()
         board.deleteLater()
         app.processEvents()
+
+
+def test_old_backup_of_complete_board_cannot_replace_newer_failed_run(store, tmp_path):
+    from rp1_monitor import ledger_evidence
+
+    old = capture(store, reports(), str(uuid4()))
+    backup = ledger_evidence.items(store, SN)
+    with closing(factory_store.FactoryStore(tmp_path / "next")) as second:
+        second.set_model_dof(SN, 24)
+        data = reports()
+        data["RP001"]["result"] = "fail"
+        failed = capture(second, data, str(uuid4()))
+        newer = ledger_evidence.items(second, SN)
+        ledger_evidence.merge(second, SN, [backup], {})
+        ledger_evidence.merge(store, SN, [newer], {})
+        for desk in (store, second):
+            assert desk.board_snapshot(SN)["board_batch"] == failed["board_batch"]
+            assert desk.board_snapshot(SN, assessment_hash=old["board_batch"])["executed"] == 17
+            assert rows(desk)["SYS-001"]["verdict"] == "不通过"

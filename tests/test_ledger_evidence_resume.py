@@ -20,11 +20,24 @@ def test_older_backup_cannot_replace_newer_pairing_or_manual_result(tmp_path):
         first = next(r for r in current.report_rows(sn) if r["row_key"] == "SYS-012")
         current.save_report_edits(sn, [dict(row_key="SYS-012", source_token=first["source_token"],
                                              edit_token=first["edit_token"], fields={"notes": "本机复核"})])
-        with pytest.raises(ValueError, match="SYS-012"):
-            evidence.merge(current, sn, [backup], {})
+        evidence.merge(current, sn, [backup], {})
+        evidence.merge(current, sn, [backup], {})
         after = next(r for r in current.report_rows(sn) if r["row_key"] == "SYS-012")
         assert after["verdict"] == "通过" and after["notes"] == "本机复核"
-        assert len(current.estop_pairing(sn)["history"]) == 1
+        assert [r["status"] for r in current.estop_pairing(sn)["history"]] == ["fail", "pass"]
+
+
+def test_newer_failed_backup_wins_and_an_older_replay_remains_history(tmp_path):
+    sn = "SYNTHETIC-RESTORE"
+    with closing(FactoryStore(tmp_path / "old")) as old, closing(FactoryStore(tmp_path / "new")) as newer:
+        old.save_estop_pairing(sn, "pass")
+        backup = evidence.items(old, sn)
+        newer.save_estop_pairing(sn, "fail")
+        evidence.merge(old, sn, [evidence.items(newer, sn)], {})
+        evidence.merge(old, sn, [backup], {})
+        assert old.estop_pairing(sn)["status"] == "fail"
+        assert next(r["verdict"] for r in old.report_rows(sn) if r["row_key"] == "SYS-012") == "不通过"
+        assert len(old.estop_pairing(sn)["history"]) == 2
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
