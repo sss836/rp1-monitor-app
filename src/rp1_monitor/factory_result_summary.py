@@ -1071,6 +1071,9 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 parent["verdict"] = "待复核"
                 parent.pop("_robot_candidate", None)
         _resolve_motion_applicability(rows)
+        if include_robot_inputs and binding:
+            from .motion_merge import sync_walking_scope
+            sync_walking_scope(by_key)
         for code in ("SYS-001", "SYS-010"):
             if summary := child_summary(rows, code):
                 by_key[code]["child_summary"] = summary

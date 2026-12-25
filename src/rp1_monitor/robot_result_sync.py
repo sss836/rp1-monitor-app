@@ -206,6 +206,14 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
     if measured and max(times, default=measured) > measured and not row.get("board_batch"):
         content = dict(content, tested_at=measured.isoformat())
     local = _entry(sn, robot_id, dof, content, max(times, default=None))
+    # Only an exact copy of the locally reconstructed parent can prove which
+    # segments are behind a station-specific cache token.
+    if (syncing and row["row_key"] == "SYS-010" and not row["edited"] and local and remote
+            and remote["row"].get("source_kind") == "ros2"
+            and dict(local["row"], station_id=remote["row"].get("station_id")) == remote["row"]
+            and local["observed_at"] == remote["observed_at"]
+            and remote["record_id"] == _record_id(remote["observed_at"], remote["row"])):
+        row["_verified_parent_source"] = row["source_token"]
     motion = _motion_matches(row, inputs, remote) if remote else []
     same_observation = (motion and local and not row["edited"]
                         and max(times) == _utc(remote["row"].get("ended_at")))
@@ -228,6 +236,8 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
               and remote["record_id"] == _record_id(remote["observed_at"], remote["row"])):
             # _remote_source linked verified segments to this same unedited summary.
             row["_restored_summary_token"] = prior_token
+        if row["row_key"].startswith("SYS-010/") and not local and row.get("robot_summary"):
+            row["_motion_summary"] = remote
         row["_robot_candidate"] = local
         row["_tested_at"] = entry_time(local or remote or {})
         row["_robot_inputs"] = inputs

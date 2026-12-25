@@ -471,12 +471,15 @@ def publish_file(path, target):
         os.link(path, target)
 
 
-def _saved_results(store, sn, candidates=None, restored=None):
+def _saved_results(store, sn, candidates=None, restored=None, verified=None):
     from .factory_result_summary import report_rows
 
     rows = report_rows(store, sn, include_robot_inputs=True)
     if candidates is not None:
         candidates.update({r["row_key"]: r["_robot_candidate"] for r in rows if r.get("_robot_candidate")})
+    if verified is not None:
+        verified.update({r["row_key"]: r["_verified_parent_source"] for r in rows
+                         if r.get("_verified_parent_source")})
     if restored is not None:
         restored.update({r["row_key"]: r["_restored_summary_token"] for r in rows
                          if r.get("_restored_summary_token")})
@@ -503,6 +506,41 @@ def _merge_robot_summary(store, sn, row, previous):
     _remember(store, sn, verified)
 
 
+def _historical_motor_edits(store, sn, key, versions, head, measured):
+    """A newer verified robot receipt can leave multiple inapplicable forms in the archive."""
+    from .factory_traceability import encoded
+    from .motion_merge import snapshot
+    from .robot_result_sync import _input_times, _record_id, source_clocks
+
+    if key not in ("SYS-003", "SYS-004") or not head or head["kind"] != "measurement":
+        return False
+    receipt = (head["summary"] or {}).get("entry")
+    latest = ledger.core.actual_time(head)
+    if not latest or not receipt or not receipt.get("observed_at"):
+        return False
+    row = receipt["row"]
+    rid = head["legacy_record_id"]
+    if (row.get("source_kind") != "ros2" or not row.get("robot_id")
+            or receipt.get("record_id") != rid or _record_id(receipt["observed_at"], row) != rid
+            or digest(("robot:" + rid).encode()) != measured):
+        return False
+    attachments, _ = source_clocks(store, sn)
+    for edit in versions:
+        token = edit["source_token"]
+        old = snapshot(store, sn, key, token)
+        inputs = old.get("evidence_inputs")
+        if (not isinstance(inputs, list) or len(inputs) < 2 or not isinstance(inputs[1], dict)
+                or not isinstance(inputs[1].get("result"), dict)
+                or inputs[1]["result"].get("robot_id") != row["robot_id"]
+                or old.get("source_kind") != "ros2" or old.get("model") != f"{row.get('model_dof')}轴"):
+            return False
+        identity = [sn, key, row["model_dof"], "ros2", inputs, old["criterion"], old["criterion_source"]]
+        stamp = max(_input_times(inputs, attachments), default=None)
+        if not stamp or stamp >= latest or digest(encoded(identity).encode()) != token:
+            return False
+    return True
+
+
 def _matching_edits(store, sn, cid, edits, warnings):
     """An edit is scoped to its measured input. A replaced source is history, not a vote."""
     grouped = {}
@@ -522,6 +560,9 @@ def _matching_edits(store, sn, cid, edits, warnings):
         matching = [r for r in versions if r["source_token"] == measured.get(key)]
         if not matching:
             head = by_id.get(states.get(key, {}).get("head"))
+            if _historical_motor_edits(store, sn, key, versions, head, measured.get(key)):
+                # Source and edit history have already been imported. No old form is current.
+                continue
             if head:
                 original = ledger.core._row(head)
                 matching = [r for r in versions if all(json.loads(r["fields"]).get(k) == original.get(k)
@@ -591,7 +632,8 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
             # Retain originals. A restore may change the effective verdict only
             # when the verified test time advances, never by insertion order.
             prior_entries, current_entries = {}, {}
-            before = _saved_results(store, sn, prior_entries)
+            verified = {}
+            before = _saved_results(store, sn, prior_entries, verified=verified)
             local = read_rows(store, sn)
             # Source tokens are only meaningful once measurements, cache and binding are loaded.
             for t in sorted(rows, key=lambda name: name == "report_edits"):
@@ -665,7 +707,8 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                 from .motion_merge import older_only
                 expanded = {key for key, value in before.items()
                             if key in after and value[-1] and after[key][1:] == value[1:]
-                            and older_only(store, sn, key, value[0], after[key][0], decision=value[2])}
+                            and older_only(store, sn, key, verified.get(key, value[0]),
+                                           after[key][0], decision=value[2])}
                 for key in expanded:
                     # A longer description of an unchanged observation is not a new event.
                     if key in current_entries and key in prior_entries and cid:

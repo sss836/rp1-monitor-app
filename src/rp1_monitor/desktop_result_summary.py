@@ -435,7 +435,11 @@ class ResultSummaryPanel(QWidget):
             parts.append(ledger["summary_issue"])
         backup = ledger.get("backup") or {}
         if backup.get("complete") is False:
-            parts.append("原件备份不完整，请重试同步")
+            if (ledger.get("recovery_notes") and backup.get("fingerprint")
+                    and backup.get("missing") == ["历史原件待核对，尚未完成本轮合并"]):
+                parts.append("本机原件已备份，历史合并待核对")
+            else:
+                parts.append("原件备份未完成 · " + "、".join(backup.get("missing", [])[:2] or ["请重试同步"]))
         self.ledger_status.setToolTip("\n".join(backup.get("missing", [])))
         if ledger.get("last_receipt"):
             from .desktop_ledger import delivery_text

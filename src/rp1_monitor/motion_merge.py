@@ -152,3 +152,99 @@ def remember_observations(store, sn, cid, entries, after, history):
                 (prefix + entries[key]["record_id"], event["legacy_record_id"]),
             )
             break
+
+
+def sync_walking_scope(rows):
+    """Export the same scoped result the operator sees, at the actual walk time."""
+    from .factory_bridge import RUNNING_NOT_APPLICABLE_NOTE, running_not_applicable
+    from .factory_result_summary import _motion_description
+    from .robot_result_sync import _entry
+
+    parent, walk, run = (rows[k] for k in ("SYS-010", "SYS-010/walking", "SYS-010/running"))
+    if (
+        not running_not_applicable(run)
+        or run["_robot_inputs"]
+        or parent["edited"]
+        or parent["verdict"] not in ("通过", "不通过")
+        or parent["verdict"] != walk["verdict"]
+        or parent["source_kind"] != "ros2"
+    ):
+        return
+    stamp = walk["_tested_at"]
+    w = walk["_robot_candidate"] or walk.get("_motion_summary")
+    r = run["_robot_candidate"] or run.get("_motion_summary")
+    if not stamp or stamp != parent["_tested_at"] or not w or not r:
+        return
+    measured, decision = w["row"], r["row"]
+    if (
+        measured["source_kind"] != "ros2"
+        or decision["source_kind"] != "human"
+        or any(measured[k] != decision[k] for k in ("robot_id", "sample_id", "model_dof"))
+    ):
+        return
+    matches = [s for s in _segments(walk["_robot_inputs"]) if utc_time(s["ended_at"]) == stamp]
+    if (
+        len(matches) != 1
+        or matches[0]["state"] != "sealed"
+        or matches[0]["summary"]["error"]
+        or matches[0]["robot_id"] != measured["robot_id"]
+        or utc_time(matches[0]["started_at"]) != utc_time(measured.get("started_at"))
+    ):
+        return
+    # A later retrieval of older segments must not change the identity of this conclusion.
+    last = matches[0]
+    description = _motion_description([last], {last["segment_id"]: last["summary"]})
+    # Keep the reason even if the legacy protocol truncates long descriptions.
+    content = dict(
+        parent,
+        tested_at=stamp.isoformat(),
+        station_id=decision.get("station_id", ""),
+        notes=RUNNING_NOT_APPLICABLE_NOTE,
+        actual_result="行走：" + description + "\n" + RUNNING_NOT_APPLICABLE_NOTE,
+    )
+    parent["_robot_candidate"] = _entry(
+        measured["sample_id"],
+        measured["robot_id"],
+        measured["model_dof"],
+        content,
+        max(utc_time(w["observed_at"]), utc_time(r["observed_at"])),
+    )
+
+
+def scoped_parent(entry):
+    from .factory_bridge import RUNNING_NOT_APPLICABLE_NOTE
+
+    return (
+        entry["row_key"] == "SYS-010" and entry["row"].get("notes") == RUNNING_NOT_APPLICABLE_NOTE
+    )
+
+
+def matches_children(entry, events, states):
+    """Never resolve an ambiguous or superseded pair just from a local form."""
+    from . import factory_ledger as core
+    from .factory_bridge import running_not_applicable
+
+    by_id = {e["event_id"]: e for e in events}
+
+    def head(key):
+        return by_id.get(states.get(key, {}).get("head"))
+
+    walk, run = head("SYS-010/walking"), head("SYS-010/running")
+    current = states.get("SYS-010")
+    if current and current["status"] == "冲突":
+        return False
+    if not walk or not run or not walk["summary"] or not run["summary"]:
+        return False
+    wr, rr, row = core._row(walk), core._row(run), entry["row"]
+    return (
+        walk["verdict"] == row["verdict"]
+        and core.actual_time(walk) == core.entry_time(entry)
+        and run["kind"] == "manual"
+        and rr.get("case_code") == "SYS-010"
+        and rr.get("level") == "子项"
+        and rr.get("verdict") == "不适用"
+        and running_not_applicable(rr)
+        and all(
+            wr.get(k) == rr.get(k) == row.get(k) for k in ("robot_id", "sample_id", "model_dof")
+        )
+    )

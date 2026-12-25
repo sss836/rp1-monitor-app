@@ -42,7 +42,7 @@ class NativePlatformError(BridgeError):
             "ledger_basis_stale": "提交依据已变化，请重新同步、核对后再提交。",
             "ledger_conflict": "本轮有结论冲突，请点击同步，核对候选记录和原件。",
             "ledger_catalog_stale": "机型或目录已变化，请点击同步，核对机型和适用项目。",
-            "ledger_stale_pass": "存在同时或更晚的未通过实测，请核对实测时间和复核证据，重新同步。",
+            "ledger_stale_pass": "实测与复核记录需要核对，请在本轮台账查看对应项目。",
             "ledger_motor_incomplete": "电机回执不完整。请先从原工位同步同次原件，仍有缺项时再做只读检查。",
             "ledger_backup_stale": "本次判定的台账和备份不一致，请同步后重新核对。",
             "ledger_backup_identity": "原件的机器人、机型或轮次与当前样品不符，请核对原工位备份。",

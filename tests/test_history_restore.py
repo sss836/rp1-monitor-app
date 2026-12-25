@@ -131,3 +131,60 @@ def test_copy_only_if_verified_and_identical_except_station(key, kind):
         assert not results._same_station_copy(make("01", **{attr: val}), remote)
     remote["record_id"] = "a" * 64
     assert not results._same_station_copy(make("01"), remote)
+
+
+@pytest.mark.parametrize(
+    "case", ["older", "same_time", "newer", "other_robot", "unverified", "no_clock"]
+)
+def test_motor_edits_retired_only_for_a_provably_newer_current_receipt(tmp_path, case):
+    import hashlib
+
+    from rp1_monitor import factory_traceability as trace
+
+    with closing(FactoryStore(tmp_path / "station")) as store:
+        ledger.ensure(store)
+        key = "SYS-003"
+        receipt = entry(key, "id", "通过", at="2026-12-20T04:00:00Z", kind="ros2")
+        rid = results._record_id(receipt["observed_at"], receipt["row"])
+        receipt["record_id"] = rid
+        head = ledger.from_v1(receipt, SN + "#1")
+        token = hashlib.sha256(("robot:" + rid).encode()).hexdigest()
+        versions = []
+        for i in (1, 2):
+            stamp = (
+                "2026-12-10T01:00:00Z"
+                if i == 1
+                else {
+                    "same_time": receipt["observed_at"],
+                    "newer": "2026-12-24T01:00:00Z",
+                    "no_clock": None,
+                }.get(case, "2026-12-19T04:00:00Z")
+            )
+            source = dict(
+                robot_id="RP-2" if i == 2 and case == "other_robot" else "RP-1", observed_at=stamp
+            )
+            inputs = [str(i) * 64, dict(result=source), ""]
+            identity = [SN, key, 28, "ros2", inputs, "规则", "版本"]
+            previous = hashlib.sha256(trace.encoded(identity).encode()).hexdigest()
+            if case == "unverified" and i == 2:
+                previous = "a" * 64
+            trace.remember_source(
+                store.db,
+                SN,
+                dict(
+                    row_key=key,
+                    sample_id=SN,
+                    record_id=f"old-{i}",
+                    model="28轴",
+                    source_kind="ros2",
+                    criterion="规则",
+                    criterion_source="版本",
+                    source_token=previous,
+                    evidence_inputs=inputs,
+                ),
+            )
+            versions.append(dict(source_token=previous))
+        assert evidence._historical_motor_edits(store, SN, key, versions, head, token) == (
+            case == "older"
+        )
+        assert not evidence._historical_motor_edits(store, SN, key, versions, head, "other")

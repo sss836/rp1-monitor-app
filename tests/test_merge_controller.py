@@ -184,3 +184,91 @@ def test_single_sync_merges_originals_without_promoting_old_motion(
     again = svc._ledger("ledger_sync", dict(sn=sn))["ledger"]
     assert not again["problems"] and not again.get("recovered")
     assert len(api.events) == count and not api.submissions
+
+
+@pytest.mark.parametrize("verdict", ["通过", "不通过"])
+def test_scoped_walk_reconciles_cache_and_older_history(lab, tmp_path, verdict):
+    from rp1_monitor import robot_result_sync as results
+    from rp1_monitor.factory_bridge import RUNNING_NOT_APPLICABLE_NOTE
+    from rp1_monitor.factory_result_summary import report_rows
+
+    api, svc = lab
+    sn, cid = "SIM-REPORT", "SIM-REPORT#1"
+    parent, walking, running = "SYS-010", "SYS-010/walking", "SYS-010/running"
+    with closing(FactoryStore(tmp_path / "old")) as old:
+        old.set_model_dof(sn, 28)
+        sync.ensure(old)
+        earlier = imported(old, tmp_path, "walking", source_kind="ros2", summary=True)
+        sync.record_local(old, sn)
+        state = sync.sync_backend(old, api, sn)
+        assert evidence.sync(old, api, sn, state, "tester")["complete"]
+    with closing(FactoryStore(tmp_path / "new")) as store:
+        store.set_model_dof(sn, 28)
+        sync.ensure(store)
+        walk = imported(
+            store, tmp_path, "walking", source_kind="ros2", summary=True, start_offset=7200
+        )
+        pending = next(
+            x for x in results._entries(store, sn, "SIM-PRINT") if x["row_key"] == parent
+        )
+
+        # An exact copy from the old station outranks the local summary on an ID tie.
+        def copy_at(name):
+            row = dict(pending["row"], station_id=name)
+            return dict(pending, row=row, record_id=results._record_id(pending["observed_at"], row))
+
+        copies = [copy_at(f"desk-{i}") for i in range(20)]
+        cached = max(copies, key=lambda x: x["record_id"])
+        station = min(copies, key=lambda x: x["record_id"])["row"]["station_id"]
+        with store.db:
+            results._remember(store, sn, {parent: cached})
+        sync.record_entries(store, sn, [cached], origin="first", operator="")
+        rows = {r["row_key"]: r for r in store.report_rows(sn)}
+        store.save_report_edits(
+            sn,
+            [
+                dict(
+                    row_key=walking,
+                    source_token=rows[walking]["source_token"],
+                    fields=dict(verdict=verdict),
+                ),
+                dict(
+                    row_key=running,
+                    source_token=rows[running]["source_token"],
+                    fields=dict(verdict="不适用"),
+                ),
+            ],
+            station_id=station,
+        )
+        projected = next(
+            x for x in report_rows(store, sn, include_robot_inputs=True) if x["row_key"] == parent
+        )
+        assert projected["robot_summary"] and projected["_verified_parent_source"]
+        assert projected["_robot_candidate"]["row"]["verdict"] == verdict
+        forged = dict(cached, record_id="f" * 64)
+        with store.db:
+            results._remember(store, sn, {parent: forged})
+        assert not next(
+            x for x in report_rows(store, sn, include_robot_inputs=True) if x["row_key"] == parent
+        ).get("_verified_parent_source")
+        with store.db:
+            store.db.execute("DELETE FROM robot_result_cache WHERE row_key=?", (parent,))
+            results._remember(store, sn, {parent: cached})
+    result = svc._ledger("ledger_sync", dict(sn=sn))["ledger"]
+    assert not result["problems"] and result["backup"]["complete"]
+    assert result["transfer"]["segments"] == 1
+    states = sync.core.project(api.events.values(), cid)
+    assert states[parent]["verdict"] == states[walking]["verdict"] == verdict
+    assert states[running]["verdict"] == "不适用"
+    current = api.events[states[parent]["head"]]
+    assert sync.core.actual_time(current) == sync.core.utc_time(walk["ended_at"])
+    assert sync.core._row(current)["notes"] == RUNNING_NOT_APPLICABLE_NOTE
+    count = len(api.events)
+    again = svc._ledger("ledger_sync", dict(sn=sn))["ledger"]
+    assert not again["problems"] and again["backup"]["complete"]
+    assert len(api.events) == count and not api.submissions
+    with closing(FactoryStore(tmp_path / "new")) as store:
+        assert {s["segment_id"] for s in store.list_segments(sn)} == {
+            earlier["segment_id"],
+            walk["segment_id"],
+        }

@@ -226,6 +226,7 @@ def record_entries(store, sn, entries, *, origin, operator, seen_ids=None):
     Parents are the heads this desktop knows for the row, so a retest or a manual decision made
     here links only to known results. Independent retests are ordered by original test time.
     """
+    from .motion_merge import matches_children, scoped_parent
     from .robot_result_sync import legacy_motor_id
 
     ensure(store)
@@ -233,11 +234,14 @@ def record_entries(store, sn, entries, *, origin, operator, seen_ids=None):
     events = local_events(store, sn, cycle_id)
     known = {e["legacy_record_id"] for e in events if e["legacy_record_id"]}
     created = []
-    for entry in sorted(entries, key=lambda e: (_test_time(e), e["record_id"])):
+    # A scoped parent depends on both child decisions, even if the walk was measured earlier.
+    for entry in sorted(entries, key=lambda e: (scoped_parent(e), _test_time(e), e["record_id"])):
         if entry["record_id"] in known or entry["row"].get("sample_id") != sn or not _in_cycle(entry, opened_at):
             continue
         states = core.project(events, cycle_id)
         row = entry["row"]
+        if scoped_parent(entry) and not matches_children(entry, events, states):
+            continue
         if entry["row_key"].split("/")[0] in {"SYS-009", "SYS-010", "SYS-011"}:
             with store.lock:
                 stable = store.db.execute("SELECT value FROM ledger_meta WHERE key=?",
@@ -443,6 +447,8 @@ def record_local(store, sn, *, seen_ids=None, client=None):
         events = local_events(store, sn, cycle)
         known = {e["legacy_record_id"] for e in events}
         comparing = {e["row_key"] for e in entries if e["record_id"] not in known}
+        if "SYS-010" in comparing:
+            comparing.update(("SYS-010/walking", "SYS-010/running"))
         missing = {e["event_id"] for e in events if e["row_key"] in comparing
                    and e["summary"] is None and e["summary_sha256"]}
         if missing:
