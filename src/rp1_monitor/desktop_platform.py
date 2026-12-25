@@ -2955,6 +2955,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if self.defer_motor_maintenance_close(event):
             return
         self._platform_closing = True
+        self.mtbf_panel.shutdown()
         self.mtbf_flush_timer.stop()
         self._stop_display_presence()
         if self._marker_worker is not None and self._marker_worker.isRunning():
@@ -2979,6 +2980,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
     def finish_platform_workers(self):
         """Safety net after the Qt event loop, including direct QApplication.quit()."""
         self._platform_closing = True
+        self.mtbf_panel.shutdown()
         self.mtbf_flush_timer.stop()
         self._stop_display_presence()
         self.platform_service.cancel_current()

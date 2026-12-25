@@ -212,3 +212,15 @@ def test_packaged_recorder_pause_is_time_bounded_and_read_only(tmp_path, monkeyp
         assert row["state"] == "interrupted" and row["end_fault"] == "inference_paused"
         assert row["duration_seconds"] == 45 and not row["issues"]
         assert row["raw"]["bytes"] > 0
+
+
+def test_close_before_deferred_sync_does_not_reopen_service(desktop, app):  # noqa: F811
+    panel, service, _, requests = desktop
+    panel._flow_saved()
+    assert panel._sync_after_save.isActive()
+    before = len(requests)
+    panel.close()
+    service.close()
+    app.processEvents()
+    assert not panel._sync_after_save.isActive()
+    assert len(requests) == before

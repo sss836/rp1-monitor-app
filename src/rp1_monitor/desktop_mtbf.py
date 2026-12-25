@@ -488,13 +488,34 @@ class MtbfPanel(QWidget):
         self._show_metrics(None, False)
         self.plan.editTextChanged.connect(lambda _: self._update_buttons())
         self.action.currentIndexChanged.connect(self._highlight_action)
+        self._stopped = False
+        self._sync_after_save = QTimer(self)
+        self._sync_after_save.setSingleShot(True)
+        self._sync_after_save.timeout.connect(self.sync)
+        self._conflict_prompt = QTimer(self)
+        self._conflict_prompt.setSingleShot(True)
+        self._conflict_prompt.timeout.connect(lambda: self._show_conflict(True))
         self.timer = QTimer(self)
         self.timer.setInterval(1000)
         self.timer.timeout.connect(self.tick)
         self.timer.start()
         self.tick()
 
+    def shutdown(self):
+        # close() can precede deferred deletion and a final round of Qt events.
+        self._stopped = True
+        self._source_generation += 1
+        self.timer.stop()
+        self._sync_after_save.stop()
+        self._conflict_prompt.stop()
+
+    def closeEvent(self, event):
+        self.shutdown()
+        super().closeEvent(event)
+
     def reset_account(self):
+        self._sync_after_save.stop()
+        self._conflict_prompt.stop()
         self._source_generation += 1
         self._shown_conflicts.clear()
         self.conflict_button.hide()
@@ -737,7 +758,7 @@ class MtbfPanel(QWidget):
                 return False
             target={k:conflict[k] for k in ("plan_code","robot_id","sn","segment_id","end_event","conflict_id")}
             return self._request("mtbf_resolve",dict(target,decision=decision,reason=reason),
-                                 lambda _: QTimer.singleShot(0,self.sync))
+                                 lambda _: self._sync_after_save.start(0))
         dialog=desktop_mtbf_flow.compare(self,conflict,submit)
         self._compare_dialog=dialog
         dialog.finished.connect(lambda _: setattr(self,"_compare_dialog",None))
@@ -757,7 +778,7 @@ class MtbfPanel(QWidget):
     def _flow_saved(self):
         self.receipt.setText("登记已保存在本机，研发同步以平台回执为准")
         self.receipt.show()
-        QTimer.singleShot(0,self.sync)
+        self._sync_after_save.start(0)
 
     def _task_op(self,op):
         task=(self.view or {}).get("offline_task")
@@ -801,7 +822,7 @@ class MtbfPanel(QWidget):
                         self.segments.item(index, 4).setText(self._state_text(item))
                 self._update_buttons()
                 self._next_sync = 0
-                QTimer.singleShot(0,self.sync)
+                self._sync_after_save.start(0)
 
         dialog = self.result_dialog = ResultDialog(row, clock(row["duration_seconds"]), submit, self)
         dialog.finished.connect(lambda _: setattr(self, "result_dialog", None))
@@ -1030,6 +1051,8 @@ class MtbfPanel(QWidget):
         return False
 
     def sync(self):
+        if self._stopped:
+            return False
         self._observe_source(self._robot())
         return self._run_request("mtbf_sync")
 
@@ -1152,7 +1175,7 @@ class MtbfPanel(QWidget):
         self.conflict_button.setVisible(bool(conflicts and view.get("can_upload")))
         if conflicts and view.get("can_upload"):
             self.conflict_button.setText(f"处理冲突（{len(conflicts)}）")
-            QTimer.singleShot(0,lambda:self._show_conflict(True))
+            self._conflict_prompt.start(0)
         if task and view.get("connected"):
             self._set_mode("mtbf")
             self.plan.blockSignals(True)
@@ -1396,6 +1419,8 @@ class MtbfPanel(QWidget):
             self.status.setText("正在读取实机登记与运行记录…" if robot else "已断开 · 保留本机记录")
 
     def tick(self):
+        if self._stopped:
+            return
         if self._transfer:
             self._copy_progress()
         robot = self._robot()
