@@ -318,7 +318,7 @@ def station_exchange(context, *, sn=None, entries=()):
         body["sn"] = sn
     with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as client:
         response = client.post(_local_url(context["station_url"]) + "/api/v1/station/factory-latest",
-                               headers=station_headers(context), json=body)
+                               headers={**station_headers(context), "x-rp1-observer-version": "1"}, json=body)
         if response.status_code != 200:
             try:
                 detail = response.json().get("detail")
@@ -414,6 +414,36 @@ def synchronize(store, context, *, exchange=station_exchange, ledger_exchange=No
         return result, 0
     if store.validate_sn(sn) != sn or is_free_session(sn):
         raise ValueError("机器人登记的样品SN无效")
+    if store.canonical_sn(sn) != sn:
+        raise ValueError("此编号已更正，请核对机器人当前登记和正式铭牌再连接")
+    from . import ledger_sync
+
+    # Check the live header before importing a portable summary. Reuse this read for
+    # the event exchange. Legacy stations without a ledger retain their old path.
+    ledger_sync.ensure(store)
+    if ledger_exchange or context.get("station_url"):
+        transport = ledger_exchange or ledger_sync.station_ledger
+        query = {"op": "read", "cycle_id": ledger_sync.current_cycle(store, sn)[0]}
+        try:
+            live = transport(context, query)
+        except (ValueError, OSError, httpx.HTTPError) as exc:
+            from .ledger_evidence import incident
+            issue = incident("机器人台账读取失败")
+            if (ledger_sync.robot_archive(store, sn) or {}).get("hw_fingerprint"):
+                raise ValueError(issue) from exc
+            # The compatibility path reports the original error via robot_step.
+            def unavailable(*args, error=exc):
+                raise error
+            ledger_exchange = unavailable
+        else:
+            def cached_read(ctx, body):
+                return live if body == query else transport(ctx, body)
+            ledger_exchange = cached_read
+            header = live.get("header") or {}
+            if (ledger_sync.hardware_mismatch(store, sn, robot_id, live)
+                    or header.get("sn", sn) != sn or live.get("installed_sn") not in (None, sn)):
+                paused = ledger_sync.robot_step(store, context, sn, [], exchange=cached_read)
+                return dict(result, entries=[], ledger=paused), generation(store, sn)
     with store.lock, store.db:
         store.db.execute("BEGIN IMMEDIATE")
         store._check_identity(sn, robot_id, "ros2")
@@ -427,8 +457,6 @@ def synchronize(store, context, *, exchange=station_exchange, ledger_exchange=No
         local = _entries(store, sn, robot_id)
         version = generation(store, sn)
     # Schema 2 event archive first, so its schema 1 view already holds these entries; best effort.
-    from . import ledger_sync
-
     ledger = ledger_sync.robot_step(store, context, sn, local,
                                     **({"exchange": ledger_exchange} if ledger_exchange else {}))
     # A schema-2 registration conflict also forbids the legacy write path. Keep local

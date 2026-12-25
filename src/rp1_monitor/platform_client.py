@@ -35,18 +35,29 @@ class NativePlatformError(BridgeError):
             "sn_plan_model_mismatch": "工单机型与这份结果的机型不符，请核对机身 SN、实物机型和结果文件。",
             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
             "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
+            "backup_read_denied": "平台拒绝读取原件，请核对账号权限、轮次和备份状态。",
             "ledger_names_required": "请分别填写实际测试人和报告提交人的中文姓名。",
             "ledger_evidence_incomplete": "本轮实测原件不完整，请在原工位补齐证据后重新同步台账。",
             "ledger_submission_unavailable": "量产平台暂未支持统一提交，请联系管理员升级。",
             "ledger_basis_stale": "提交依据已变化，请重新同步、核对后再提交。",
-            "ledger_conflict": "存在并发测量或人工结论冲突，请核对原记录并复测。",
+            "ledger_conflict": "本轮有结论冲突，请点击同步，核对候选记录和原件。",
+            "ledger_catalog_stale": "机型或目录已变化，请点击同步，核对机型和适用项目。",
+            "ledger_stale_pass": "存在同时或更晚的未通过实测，请核对实测时间和复核证据，重新同步。",
+            "ledger_motor_incomplete": "电机回执不完整。请先从原工位同步同次原件，仍有缺项时再做只读检查。",
+            "ledger_backup_stale": "本次判定的台账和备份不一致，请同步后重新核对。",
+            "ledger_backup_identity": "原件的机器人、机型或轮次与当前样品不符，请核对原工位备份。",
+            "ledger_originals_missing": "所选结论缺少对应原件，请在产生这条实测的工位完成同步。",
+            "ledger_board_evidence": "自检批次或证据不完整，请同步该批次的 17 项原件。",
+            "ledger_row_mismatch": "有项目缺少完整的同机实测摘要，请回原工位核对并同步。",
             "ledger_ack_mismatch": "待测试项目已变化，请重新确认后再提交。",
             "ledger_cycle_closed": "该 SN 的测试轮次已关闭；返修复测须由测试管理员在平台开启新轮次。",
             "ledger_cycle_open": "该 SN 已有进行中的测试轮次。",
             "ledger_cycle_unknown": "平台没有该测试轮次，请先同步。",
             "ledger_identity_stale": "机器人档案身份已被其他上位机更新，请重新读取机器人后再试。",
             "task_owner_or_destination_mismatch": "当前账号和平台下找不到对应任务。请核对原提交账号及平台。新报告请在「结果与提交」中提交。",
-            "ledger_hw_bound_elsewhere": "该硬件此前登记为其他 SN，请核对铭牌，确属更换后填写原因再登记。",
+            "ledger_hw_bound_elsewhere": "该主控已登记到其他 SN，无法自动归并。请核对铭牌并联系平台管理员。",
+            "ledger_robot_bound": "该机器人已有正式 SN，请连接实机，在同步时核对铭牌。",
+            "ledger_sn_retired": "已更正的历史编号不能单独同步，请连接实机并使用正式 SN。",
             "ledger_reason_required": "更换主板或机器人编号需要填写原因。",
             "ledger_integrity": "测试事件内容与编号不符，已拒绝；请保留本机记录并联系管理员。",
             "ledger_summary_mismatch": "测试事件摘要与哈希不符，已拒绝；请保留本机记录并联系管理员。",
@@ -129,6 +140,7 @@ class PlatformSessionClient(JsonHttpClient):
             raise NativePlatformError("cancelled")
 
     def clear(self):
+        self._ledger_inventory = None
         self.cookies.clear()
         self.workstation = None
         self.user, self.expires_at = None, None
@@ -197,6 +209,11 @@ class PlatformSessionClient(JsonHttpClient):
         if "data" not in response:
             raise NativePlatformError("invalid_platform_envelope")
         return response["data"]
+
+    def backup_reader(self, route):
+        from .ledger_download import BatchReader
+
+        return BatchReader(self, route)
 
     def _adopt(self, response):
         user = response.get("user") if isinstance(response, dict) else None

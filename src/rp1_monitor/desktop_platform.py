@@ -277,6 +277,7 @@ class LazyPlatformService:
 
 
 class PlatformJob(QThread):
+    sync_progress = Signal(object)
     succeeded = Signal(object)
     failed = Signal(object)
 
@@ -567,6 +568,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.platform_stack.setCurrentWidget(self.local_workbench)
         summary = getattr(self.factory_panel, "result_summary", None)
         self._ledger_summary = summary if summary and self.workstation_type == "MFG" and not summary.store.free_test else None
+        self._probed_archive = None
+        if self._ledger_summary:
+            self.factory_panel.on_backup_check = self._check_historical_files
         self._syncing_sn = None
         if self._ledger_summary:
             self.factory_panel.local_records.use_unified_submission()
@@ -1317,6 +1321,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if not isinstance(value, dict):
             return
         old_identity = self._session_identity(self.session)
+        if (old_identity != self._session_identity(value) or self.session.get("generation") != value.get("generation")
+                or not value.get("can_submit_factory")):
+            self.ledger_panel.submission_draft = None
         if self._ledger_summary and (old_identity != self._session_identity(value)
                 or self.session.get("generation") != value.get("generation") or not value.get("can_submit_factory")):
             self._ledger_summary.clear_ledger()
@@ -1526,12 +1533,37 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self.ledger_panel.sn.setText(self.factory_panel.sn)
         self.ledger_panel.find_backup()
 
+    def _check_historical_files(self, sn, connection, archive):
+        key = (sn, connection, archive, self.session.get("generation"), self._identity_epoch)
+        if (not self._ledger_summary or self._probed_archive == key or self.platform_worker is not None
+                or self._platform_closing or not self.session.get("can_submit_factory")
+                or not self._valid_session() or sn != self._ledger_summary.sn):
+            return
+
+        def checked(value):
+            result = value.get("probe") or {}
+            if result.get("sn") != sn or self._ledger_summary.sn != sn or self._probed_archive != key:
+                return
+            if result.get("controller_check"):
+                message = "检测到主控指纹变化，请点击同步，核对铭牌后合并历史记录。"
+                self._ledger_summary.notice.setText(message)
+                self.platform_notice.setText(message)
+            elif result["changed"] or result["missing"] or result["reimaged"]:
+                message = "已识别系统重刷。" if result["reimaged"] else ""
+                message += f"平台有 {result['backups']} 份历史备份，缺 {result['missing']} 份日志或附件。点同步核对并恢复。"
+                self._ledger_summary.notice.setText(message)
+                self.platform_notice.setText(message)
+
+        if self.request("ledger_probe", {"sn": sn}, checked):
+            self._probed_archive = key
+
     def _ledger_request(self, action, payload, callback):
         # A selection dialog may return before the previous worker's finished signal.
         generation = self.session.get("generation")
         epoch = self._source_epoch
         owner = self._session_identity(self.session)
         summary = self._ledger_summary
+        follow_up = action in {"ledger_recover", "ledger_final_submit"} or "ledger_decision" in payload
 
         def start():
             if (not self._valid_session() or not self.session.get("can_submit_factory")
@@ -1539,13 +1571,16 @@ class PlatformMonitorWindow(AppMonitorWindow):
                     or epoch != self._source_epoch or owner != self._session_identity(self.session)):
                 self.platform_notice.setText("账号或样品已变化，请重新核对。")
                 return
-            if action in {"ledger_recover", "ledger_final_submit"} and summary:
+            if "ledger_decision" in payload and self.ledger_panel.selected_sn() != payload["sn"]:
+                self.platform_notice.setText("当前样品已变化，请重新同步核对。")
+                return
+            if follow_up and summary:
                 if summary.busy or summary.pending_count(payload["sn"]) or self.factory_panel.busy:
                     self.platform_notice.setText("请先保存当前修改，再取回记录或提交报告。草稿已保留。")
                     return
             self.request(action, payload, callback)
 
-        if self.platform_worker and action in {"ledger_recover", "ledger_final_submit"}:
+        if self.platform_worker and follow_up:
             self._deferred_platform_action = start
         else:
             start()
@@ -1581,6 +1616,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 self._ledger_summary.clear_ledger("正在同步当前轮次的台账…")
             if getattr(panel, "sn", "") == frozen.get("sn") and hasattr(panel, "_motion_target"):
                 target = panel._motion_target()
+                if not panel.busy and not panel.closing and not panel.store.free_test and hasattr(panel, "robot_results"):
+                    _, live = panel.robot_results._connection()
+                    if live:
+                        frozen["live_controller"] = {k: live.get(k) for k in
+                            ("robot_id", "relay_url", "station_url", "station_token_file", "generation")}
                 if target and not panel.busy and not panel.closing and not panel.store.free_test:
                     frozen["observer"] = list(target[:3])
         if local_operation is None and action not in public:
@@ -1590,6 +1630,14 @@ class PlatformMonitorWindow(AppMonitorWindow):
         execute = local_operation or (lambda: self.platform_service.operation(action, frozen))
 
         def operation():
+            if action == "ledger_sync":
+                from .ledger_progress import track
+
+                def notify(text, preview):
+                    worker.sync_progress.emit((ticket, frozen.get("sn"), text, preview))
+
+                with track(notify, worker.isInterruptionRequested):
+                    return execute()
             value = execute()
             if action in {"login", "change_password", "profile"} and hasattr(self.platform_service, "display_session"):
                 try:
@@ -1603,6 +1651,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
         worker.setObjectName("RP1NativePlatformTask")
         self.platform_worker = worker
         _WORKERS.add(worker)
+        if action == "ledger_sync":
+            worker.sync_progress.connect(self._sync_progress)
+            if hasattr(self.factory_panel, "robot_results"):
+                self.factory_panel.robot_results.merging = True
         worker.succeeded.connect(self._platform_succeeded)
         worker.failed.connect(self._platform_failed)
         worker.finished.connect(self._platform_finished)
@@ -1650,6 +1702,26 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if callback:
             try:
                 action = self._request_action
+                if action == "ledger_sync" and value.get("identity_check"):
+                    self._queue_controller_review(value["identity_check"], ticket, callback)
+                    return
+                if action == "ledger_sync" and value.get("corrected_sn"):
+                    primary, original = value["corrected_sn"], self._syncing_sn
+                    self._syncing_sn = None
+                    def resume():
+                        if (self._platform_closing or self.factory_panel.busy or self.factory_panel.sn != original
+                                or ticket != (self._identity_epoch, self._source_epoch, self.domain, self._ticket_serial)
+                                or self.session.get("generation") != self._sync_generation):
+                            self.platform_notice.setText(f"编号已更正，请打开 {primary} 继续同步原件。")
+                            return
+                        self.factory_panel.robot_results.disconnected()
+                        self.factory_panel.activate_sn(primary)
+                        if self.factory_panel.sn == primary:
+                            self.ledger_panel.sn.setText(primary)
+                            self.platform_notice.setText(f"已更正为 {primary}，正在核对合并结果与原件。")
+                            self.ledger_panel.resume_sync(callback)
+                    self._deferred_platform_action = resume
+                    return
                 if action == "ledger_sync" and self._syncing_sn:
                     ledger = value["ledger"]
                     if self.session.get("generation") != self._sync_generation or not self.session.get("can_submit_factory"):
@@ -1660,6 +1732,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
                             or self._ledger_summary.pending_count(self._syncing_sn)):
                         self.platform_notice.setText("样品或本机记录已变化，请重新同步。")
                         return
+                    if ledger.get("recovered") or ledger.get("transfer", {}).get("segments"):
+                        self.factory_panel.refresh_local()
                     self._ledger_summary.show_ledger(ledger)
                     self._syncing_sn = None
                     self.platform_notice.setText("已读取当前轮次台账，请核对未上传记录和冲突项。")
@@ -1675,12 +1749,51 @@ class PlatformMonitorWindow(AppMonitorWindow):
                     if restored.get("history_report"):
                         self.select_domain("FACTORY")
                     elif restored["sn"] == self._ledger_summary.sn:
+                        if not self._ledger_summary.busy and not self._ledger_summary.pending_count(restored["sn"]):
+                            self.factory_panel.refresh_local()
                         self._ledger_summary.show_ledger(restored)
                         self._ledger_summary.notice.setText(f"已取回并校验 {restored['recovered']} 份原件。")
             except (ValueError, TypeError, KeyError, AttributeError):
                 self.platform_notice.setText("平台响应无法完整显示，请刷新台账核对。已提交任务不会自动重复创建。")
         else:
             self.platform_notice.setText("平台操作已完成。")
+
+    def _queue_controller_review(self, check, ticket, callback):
+        from .desktop_ledger import ControllerReviewDialog, SerialReviewDialog
+
+        sn = check["sn"]
+        revision, generation = self._sync_revision, self._sync_generation
+        self._syncing_sn = None
+        status = "已暂停同步，等待核对整机编号。" if check.get("primary") else "已暂停同步，等待核对主控变更。"
+        self.platform_notice.setText(status)
+        self._ledger_summary.clear_ledger(status)
+
+        def current():
+            return (not self._platform_closing and not self.platform_worker and self._valid_session()
+                    and self.session.get("can_submit_factory") and self.session.get("generation") == generation
+                    and ticket == (self._identity_epoch, self._source_epoch, self.domain, self._ticket_serial)
+                    and sn == self.factory_panel.sn == self._ledger_summary.sn == self.ledger_panel.selected_sn()
+                    and self._ledger_summary.revision == revision and not self._ledger_summary.pending_count(sn)
+                    and not self.factory_panel.busy and not self._ledger_summary.busy)
+
+        def review():
+            if not current():
+                self.platform_notice.setText("账号、样品或本机记录已变化，请重新同步。")
+                return
+            dialog = (SerialReviewDialog if check.get("primary") else ControllerReviewDialog)(check, self)
+            try:
+                if dialog.exec() != QDialog.DialogCode.Accepted:
+                    self._ledger_summary.clear_ledger("已取消身份变更，未上传本机记录。")
+                    self.platform_notice.setText("已取消身份变更，保留原登记和本机记录。")
+                    return
+                if not current() or not dialog.proceed.isEnabled():
+                    self.platform_notice.setText("身份或记录已变化，请重新同步核对。")
+                    return
+                self.request("ledger_sync", {"sn": sn, "controller_confirmation": dialog.confirmation()}, callback)
+            finally:
+                dialog.deleteLater()
+
+        self._deferred_platform_action = review
 
     @Slot(object)
     def _platform_failed(self, result):
@@ -1706,9 +1819,30 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self.platform_notice.setText(f"本机登录凭据已清除。平台未确认注销。{message}")
         else:
             self.platform_notice.setText(message + " 本地已有记录保留；未自动更换提交身份或幂等任务。")
+            if (self._request_action in {"ledger_final_submit", "ledger_sync"} and not self._cancel_requested
+                    and result["ticket"] == self._current_ticket and self.isVisible()):
+                self.ledger_panel.show_issue(message + "\n本机记录已保留。请先同步查看最新台账和报告回执，再继续操作。")
+
+    @Slot(object)
+    def _sync_progress(self, payload):
+        ticket, sn, text, preview = payload
+        if (self._platform_closing or self._cancel_requested or ticket != self._current_ticket
+                or ticket != (self._identity_epoch, self._source_epoch, self.domain, self._ticket_serial)
+                or self._request_action != "ledger_sync" or not self.session.get("can_submit_factory")):
+            return
+        if self._syncing_sn:
+            panel = self._ledger_summary
+            if (sn != self._syncing_sn or sn != panel.sn or self.session.get("generation") != self._sync_generation
+                    or self._sync_revision != panel.revision or panel.pending_count(sn)):
+                return
+            panel.show_sync_progress(text, preview)
+        self.platform_notice.setText(text + " · 同步尚未完成")
 
     @Slot()
     def _platform_finished(self):
+        if getattr(self, "_request_action", "") == "ledger_sync" and hasattr(self.factory_panel, "robot_results"):
+            self.factory_panel.robot_results.merging = False
+            self.factory_panel.robot_results.next_read = 0
         if self._syncing_sn:
             if self._ledger_summary.sn == self._syncing_sn:
                 self._ledger_summary.clear_ledger("未确认同步结果。请核对窗口上方提示后重新同步。")
@@ -1840,6 +1974,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
         elif self.session.get("system") == "RD":
             self.domain = "RESEARCH"
         self.account_dialog.hide()
+        # The first robot read may already have completed before the user signed in.
+        if self.session.get("can_submit_factory") and hasattr(self.factory_panel, "robot_results"):
+            self.factory_panel.robot_results.next_read = 0
         self._deferred_platform_action = self.update_dialog.check
         if not self._first_login_emitted:
             self._first_login_emitted = True
@@ -1982,7 +2119,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._next_cursor = None
         rows_into(self.results_table, [])
         self.domain_heading.setText("研发测试" if domain == "RESEARCH" else "工厂平台")
-        self.domain_description.setText("从已有记录建立可追溯的测试结果" if domain == "RESEARCH" else "查报告回执、取回历史原件或补传证据。日常修改和同步请在「结果与提交」操作。")
+        self.domain_description.setText("从已有记录建立可追溯的测试结果" if domain == "RESEARCH" else "在「结果与提交」点击同步，合并本机和平台的本轮记录。这里可查询其他轮次或查看报告回执。")
         self.workspace_tabs.setTabText(0, "本次测试" if domain == "RESEARCH" else "导入结果 CSV")
         self.domain_forms.setCurrentIndex(0 if domain == "RESEARCH" else 1)
         self.platform_stack.setCurrentWidget(self.workspace)
@@ -2117,6 +2254,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
 
     def _source_changed(self, *_args):
         self._source_epoch += 1
+        self.ledger_panel.submission_draft = None
         self.ledger_panel.clear_review()
         self._reset_factory_confirmation()
 

@@ -1,27 +1,26 @@
 """Portable, immutable per-SN evidence. Never transfer a workstation DB or its settings."""
 
 import base64
-import fcntl
 import hashlib
 import json
 import logging
 import os
-import re
 import sqlite3
-import stat
 import tempfile
 from collections import Counter
 from pathlib import Path
 from urllib.parse import quote, urlencode
 from uuid import UUID
 
+from . import ledger_progress as progress
 from . import ledger_sync as ledger
 from .factory_motion_report import motion_report
 from .factory_store import _open_evidence
+from .ledger_chart_cache import verified_chart
+from .ledger_download import BLOCK, partial_file, prefetch, validate
 from .logging_setup import new_incident
 from .motion_sync import MotionSync
 
-BLOCK = 512 * 1024
 # Tables are local constants. Never use SQL identifiers supplied by a backup.
 TABLES = """sn_models manual_sample_origin board_snapshots board_evidence board_assessments
 calibration_checks light_observations calibration_confirmations wifi_tests dexhand_checks
@@ -41,7 +40,6 @@ KEYS = dict(
     manual_sample_origin="sn",
     dexhand_capture_hashes="capture_id",
 )
-HEX = re.compile("[0-9a-f]{64}")
 
 
 def encode(data):
@@ -181,9 +179,22 @@ def prepare(store, sn, cid, tmp):
         projection = []
         missing.append(incident("实测明细生成失败，已保留可读的原始记录"))
     tables = items(store, sn)
+    history = []
+    with store.lock:
+        links = list(store.db.execute("SELECT source,robot_id,proof FROM sn_corrections WHERE target=? ORDER BY source", (sn,)))
+    for source, robot, proof in links:
+        if cid != sn + "#1":
+            continue
+        if identity.get("robot_id") != robot or store.sn_domain(source)["system"] != "MFG":
+            raise ValueError("更正记录的机器人、轮次或量产平台不匹配")
+        with store.lock:
+            wireless = [json.loads(row[0]) for row in store.db.execute(
+                "SELECT payload FROM robot_wifi_cache WHERE sample=? ORDER BY rowid",(sn,))]
+        history.append(dict(sn=source, robot_id=robot, proof=proof, tables=items(store, source),
+                            events=ledger.local_events(store, source, source+"#1"), rows=[], wireless=wireless))
     current = {r["record_id"] for r in projection}
-    for history in tables["report_source_history"]:
-        raw = json.loads(history["snapshot"])
+    for prior_row in tables["report_source_history"]:
+        raw = json.loads(prior_row["snapshot"])
         if raw.get("record_id") in current or raw.get("verdict") in (None, "未测试", "不适用"):
             continue
         projection.append({k: raw.get(k) for k in fields})
@@ -191,7 +202,11 @@ def prepare(store, sn, cid, tmp):
         ("segments", "segment", "segment_id", "manifest"),
         ("attachments", "attachment", "attachment_id", "payload"),
     ):
-        for row in tables[t]:
+        originals = [(sn, row) for row in tables[t]]
+        originals.extend((item["sn"], row) for item in history for row in item["tables"][t])
+        for index, (original_sn, row) in enumerate(originals, 1):
+            label = "运动日志及曲线" if kind == "segment" else "附件"
+            progress.stage("prepare", f"核对{label} {index}/{len(originals)}")
             uid = checked_id(row[id_name])
             data = json.loads(row[data_name])
             try:
@@ -200,7 +215,7 @@ def prepare(store, sn, cid, tmp):
                     if t == "segments"
                     else store.attachments / uid
                 )
-                if path.parent.is_symlink() or data["sn"] != sn or data[id_name] != uid:
+                if path.parent.is_symlink() or data["sn"] != original_sn or data[id_name] != uid:
                     raise ValueError("原件身份不符")
                 raw = file_info(
                     path, kind, uid, data.get("name", "segment.sqlite"), row["item"], blocks
@@ -216,7 +231,7 @@ def prepare(store, sn, cid, tmp):
             if t == "segments":
                 try:
                     chart = tmp / (uid + ".json")
-                    report = motion_report(store, data)
+                    report = verified_chart(store, cid, data, raw, motion_report)
                     with _open_evidence(path) as db:
                         report["events"] = [
                             dict(at=at, detail=json.loads(payload))
@@ -225,6 +240,7 @@ def prepare(store, sn, cid, tmp):
                             )
                         ]
                     report["fault"] = data.get("fault", "")
+                    report["sn"] = sn
                     chart.write_bytes(encode(report))
                     files.append(
                         file_info(chart, "chart", uid, "运动统计与趋势.json", row["item"], blocks)
@@ -258,7 +274,16 @@ def prepare(store, sn, cid, tmp):
     ):
         missing.append("本机只有摘要或尚无可备份的实测原件，请在原测试工位同步")
     facts = tmp / "facts.json"
-    facts.write_bytes(encode(dict(sn=sn, cycle_id=cid, tables=tables, rows=projection)))
+    from . import reimage
+    doc = dict(sn=sn, cycle_id=cid, tables=tables, rows=projection)
+    if history:
+        for old in history:
+            if tags := reimage.acquisitions(store, old["sn"], old["sn"] + "#1"):
+                old["acquisitions"] = tags
+        doc["sn_history"] = history
+    if tags := reimage.acquisitions(store, sn, cid):
+        doc["acquisitions"] = tags
+    facts.write_bytes(encode(doc))
     files.append(file_info(facts, "facts", "index", "实测记录.json", 0, blocks))
     return dict(
         version=1,
@@ -271,7 +296,7 @@ def prepare(store, sn, cid, tmp):
     ), blocks
 
 
-def sync(store, client, sn, state, owner, observer_issues=()):
+def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
     if state.get("backup_contract") != 1:
         return {"complete": False, "missing": ["平台未开通过程备份，仅同步了台账摘要"]}
     cid = state["cycle_id"]
@@ -287,6 +312,7 @@ def sync(store, client, sn, state, owner, observer_issues=()):
         manifest["missing"].extend(observer_issues)
         if any("本机只有摘要" in w for w in manifest["missing"]):
             return {"complete": False, "missing": manifest["missing"]}
+        progress.stage("upload", "比对平台缺失的原件分块")
         sent = 0
         keys = list(dict.fromkeys(k for f in manifest["files"] for k in f["parts"]))
         for start in range(0, len(keys), 1024):
@@ -294,7 +320,8 @@ def sync(store, client, sn, state, owner, observer_issues=()):
             needed = client.call("POST", route + "/missing", payload=page)["missing"]
             if not set(needed).issubset(page):
                 raise ValueError("分块请求不符")
-            for key in needed:
+            for pos, key in enumerate(needed, 1):
+                progress.stage("upload", f"补传原件 · 本批 {pos}/{len(needed)}")
                 path, offset = blocks[key]
                 with path.open("rb") as stream:
                     stream.seek(offset)
@@ -305,6 +332,8 @@ def sync(store, client, sn, state, owner, observer_issues=()):
                 ):
                     raise ValueError("原件上传校验失败")
                 sent += 1
+                progress.count("uploaded_bytes", len(data))
+        progress.stage("receipt", "正在核对平台备份回执")
         result = client.call("POST", route, payload=manifest)
         if result.get("fingerprint") != digest(encode(manifest)):
             raise ValueError("平台回执与本机原件清单不一致")
@@ -315,6 +344,12 @@ def sync(store, client, sn, state, owner, observer_issues=()):
         tables = json.loads((Path(d) / "facts.json").read_bytes())["tables"]
         if items(store, sn) != tables:
             missing.append("同步期间有本机新记录，请再次同步")
+        elif checked is not None and not missing:
+            # Include this workstation's own acknowledged manifest, never a concurrent upload.
+            marker = _coverage([*checked, result["fingerprint"]], tables)
+            with store.lock, store.db:
+                store.db.execute("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)",
+                                 ("restored:" + cid, marker))
         return dict(
             complete=not missing,
             counts=dict(counts),
@@ -344,13 +379,10 @@ def guard_cycle(store, sn, cid):
             raise ValueError("本机已有其他轮次，请使用独立的记录目录，不能跨轮合并")
 
 
-def fetch(client, route, f, cache):
+def fetch(client, route, f, cache, *, batched=False):
     sha = f["sha256"]
     size = f["size"]
-    if (not HEX.fullmatch(sha) or type(size) is not int or not 0 <= size <= 8 * 1024**3
-            or len(f["parts"]) != (size + BLOCK - 1) // BLOCK
-            or any(not HEX.fullmatch(key) for key in f["parts"])):
-        raise ValueError("下载清单无效")
+    validate(f, BLOCK)
     target = cache / sha
     if target.is_symlink():
         raise ValueError("缓存路径异常")
@@ -361,13 +393,7 @@ def fetch(client, route, f, cache):
     # Keep the private staging file across cancellations. Only a complete, verified
     # object is ever linked into the evidence cache under its content hash.
     partial = cache / (sha + ".partial")
-    fd = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-    with os.fdopen(fd, "r+b") as out:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_mode & 0o077):
-            raise ValueError("下载临时文件异常")
+    with partial_file(partial) as out:
         h = hashlib.sha256()
         for i, key in enumerate(f["parts"]):
             offset = i * BLOCK
@@ -375,7 +401,12 @@ def fetch(client, route, f, cache):
             out.seek(offset)
             buf = out.read(length)
             if len(buf) != length or digest(buf) != key:
+                if batched:
+                    raise ValueError("已取回的原件分块发生变化，请重新核对")
+                progress.stage("download", f"正在取回原件 · 当前文件第 {i+1}/{len(f['parts'])} 块")
                 data = client.call("GET", route + f"/files/{sha}/{i}")
+                progress.count("download_bytes", length)
+                progress.count("single_requests")
                 buf = base64.b64decode(data["data"], validate=True)
                 if len(buf) != length or digest(buf) != key:
                     raise ValueError("下载分块校验失败")
@@ -388,7 +419,7 @@ def fetch(client, route, f, cache):
         out.flush()
         os.fsync(out.fileno())
         os.link(partial, target, follow_symlinks=False)
-        os.fchmod(fd, 0o400)
+        os.fchmod(out.fileno(), 0o400)
         partial.unlink()
     return target
 
@@ -436,11 +467,14 @@ def publish_file(path, target):
         os.link(path, target)
 
 
-def _saved_results(store, sn):
+def _saved_results(store, sn, candidates=None):
     from .factory_result_summary import report_rows
 
+    rows = report_rows(store, sn, include_robot_inputs=True)
+    if candidates is not None:
+        candidates.update({r["row_key"]: r["_robot_candidate"] for r in rows if r.get("_robot_candidate")})
     return {r["row_key"]: (r["source_token"], r["verdict"], r["edited"], r.get("_tested_at"))
-            for r in report_rows(store, sn, include_robot_inputs=True)
+            for r in rows
             if r["edited"] or r["verdict"] not in {"未测试", "不适用"}}
 
 
@@ -462,7 +496,42 @@ def _merge_robot_summary(store, sn, row, previous):
     _remember(store, sn, verified)
 
 
-def merge(store, sn, groups, files):
+def _matching_edits(store, sn, cid, edits, warnings):
+    """An edit is scoped to its measured input. A replaced source is history, not a vote."""
+    grouped = {}
+    for edit in edits:
+        grouped.setdefault(edit["row_key"], []).append(edit)
+    if not any(len(v) > 1 for v in grouped.values()):
+        return edits
+    measured = {r["row_key"]: r["source_token"] for r in store.report_rows(sn)}
+    events = ledger.local_events(store, sn, cid) if cid else []
+    states = ledger.core.project(events, cid) if events else {}
+    by_id = {e["event_id"]:e for e in events}
+    selected = []
+    for key, versions in grouped.items():
+        if len(versions) == 1:
+            selected.extend(versions)
+            continue
+        matching = [r for r in versions if r["source_token"] == measured.get(key)]
+        if not matching:
+            head = by_id.get(states.get(key, {}).get("head"))
+            if head:
+                original = ledger.core._row(head)
+                matching = [r for r in versions if all(json.loads(r["fields"]).get(k) == original.get(k)
+                                                         for k in ("verdict", "actual_result"))]
+                if key in ledger.core.BOARD_GROUP and original.get("board_batch"):
+                    tokens = {token for token, payload in store.db.execute(
+                        "SELECT source_token,snapshot FROM report_source_history WHERE sn=? AND row_key=?", (sn, key))
+                        if json.loads(payload).get("board_batch") == original["board_batch"]}
+                    matching = [r for r in matching if r["source_token"] in tokens]
+        if len(matching) == 1:
+            selected.extend(matching)
+        else:
+            warnings.append(f"{key} 有多份人工修改，无法确认有效来源，已保留本机值，请核对")
+    return selected
+
+
+def merge(store, sn, groups, files, *, cid=None, documents=()):
     from .factory_models import FactorySegmentManifest
     from .factory_store import _validate_database
 
@@ -514,9 +583,14 @@ def merge(store, sn, groups, files):
             store.db.execute("BEGIN IMMEDIATE")
             # Retain originals. A restore may change the effective verdict only
             # when the verified test time advances, never by insertion order.
-            before = _saved_results(store, sn)
+            prior_entries, current_entries = {}, {}
+            before = _saved_results(store, sn, prior_entries)
             local = read_rows(store, sn)
-            for t, group in rows.items():
+            # Source tokens are only meaningful once measurements, cache and binding are loaded.
+            for t in sorted(rows, key=lambda name: name == "report_edits"):
+                group = rows[t]
+                if t == "report_edits":
+                    group = _matching_edits(store, sn, cid, group, warnings)
                 columns = [
                     r[1]
                     for r in store.db.execute(f"PRAGMA table_info({t})")
@@ -564,10 +638,39 @@ def merge(store, sn, groups, files):
                         f"INSERT INTO {t}({names}) VALUES({args})", [row[k] for k in columns]
                     )
             store.report_identity(sn)
+            if cid:
+                from . import reimage
+                reimage.import_tags(store, sn, cid, documents)
+                old_tokens = {r["source_token"] for r in local["report_source_history"]}
+                store.db.executemany("INSERT OR IGNORE INTO ledger_restored VALUES(?,?,?)",
+                                     [(sn, cid, r["source_token"]) for r in rows["report_source_history"]
+                                      if r["source_token"] not in old_tokens])
+            if cid or before:
+                after = _saved_results(store, sn, current_entries)
+                if cid:
+                    from .motion_merge import remember_observations
+                    remember_observations(store, sn, cid, current_entries, after, rows["report_source_history"])
+                    store.db.executemany("INSERT OR IGNORE INTO ledger_restored VALUES(?,?,?)",
+                                         [(sn, cid, value[0]) for key, value in after.items()
+                                          if key not in before or _later_result(before, after, key)])
             if before:
-                after = _saved_results(store, sn)
+                from .motion_merge import older_only
+                expanded = {key for key, value in before.items()
+                            if key in after and value[-1] and after[key][1:] == value[1:]
+                            and older_only(store, sn, key, value[0], after[key][0], decision=value[2])}
+                for key in expanded:
+                    # A longer description of an unchanged observation is not a new event.
+                    if key in current_entries and key in prior_entries and cid:
+                        old = prior_entries[key]["record_id"]
+                        new = current_entries[key]["record_id"]
+                        if new != old:
+                            prefix = "motion-history:" + cid + ":"
+                            prior = store.db.execute("SELECT value FROM ledger_meta WHERE key=?", (prefix + old,)).fetchone()
+                            store.db.execute("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)",
+                                             (prefix + new, prior[0] if prior else old))
                 new_board = _later_result(before, after, "SYS-001")
                 changed = [key for key, value in before.items() if after.get(key) != value
+                           and key not in expanded
                            and not _later_result(before, after, key)
                            and not (new_board and key in ledger.core.BOARD_ROWS and key not in after)]
                 if changed:
@@ -645,9 +748,10 @@ def _sync_restore_cycle(store, client, sn, cid, sources, owner):
     current = ledger.sync_backend(store, client, sn, owner=owner, upload=False)
     if current["cycle_id"] != cid or current["cycle_state"] == "CLOSED":
         raise ValueError("平台轮次已变化，请重新选择")
+    return current
 
 
-def restore(store, client, sn, n, owner):
+def restore(store, client, sn, n, owner, *, inventory=None, expected=None):
     from .factory_store import FactoryStore
 
     ledger.ensure(store)
@@ -657,12 +761,18 @@ def restore(store, client, sn, n, owner):
     route = base(sn, n)
     if store.free_test or store.sn_domain(sn)["system"] != "MFG":
         raise ValueError("仅支持量产记录")
-    inventory = client.call("GET", route)["items"]
+    if inventory is None:
+        inventory = client.call("GET", route)["items"]
     if not inventory:
         raise ValueError("该轮只有摘要，没有原件备份，请在原工位同步")
-    remote = client.call("GET", ledger.BASE + quote(sn, safe="") + f"?cycle={n}&summaries=false")
+    remote = (ledger.read_inventory(client, sn) if expected else
+              client.call("GET", ledger.BASE + quote(sn, safe="") + f"?cycle={n}&summaries=false"))
     if remote["sn"] != sn or remote["cycle"]["cycle_id"] != cid:
         raise ValueError("平台返回了不同的机器人或轮次")
+    if expected and (remote["cycle"]["state"] not in ("OPEN", "SUBMITTED")
+                     or ledger.core.identity_digest(remote.get("identity")) != expected["identity_digest"]
+                     or remote["basis_digest"] != expected["basis_digest"]):
+        raise ValueError("同步期间平台轮次、实测或机器人身份变化，请重新同步")
     site = getattr(client, "base_url", "")
     with store.lock:
         bound = store.db.execute(
@@ -675,6 +785,7 @@ def restore(store, client, sn, n, owner):
         raise ValueError("恢复路径异常")
     archive.mkdir(parents=True, exist_ok=True, mode=0o700)
     files, groups, notes, pending = {}, [], [], set()
+    documents = []
     sources = set()
     for snapshot in inventory:
         m = snapshot["manifest"]
@@ -688,10 +799,33 @@ def restore(store, client, sn, n, owner):
     if not closed:
         # A cancelled multi-file download must not lose the platform's event inventory.
         _sync_restore_cycle(store, client, sn, cid, sources, owner)
+    batched = (remote.get("block_batch_contract") == 1 and hasattr(client, "backup_reader")
+               and os.getenv("RP1_LEDGER_DISABLE_BATCH") != "1")
+    wanted = {}
+    for snapshot in inventory:
+        for f in snapshot["manifest"]["files"]:
+            if expected and f["kind"] == "chart":
+                continue  # Regenerated locally from the verified segment.
+            validate(f, BLOCK)
+            sha = f["sha256"]
+            known = wanted.setdefault(sha, f)
+            if known["size"] != f["size"] or known["parts"] != f["parts"]:
+                raise ValueError("同一原件的分块清单不一致")
+            if expected and (existing := _original(store, f)):
+                path = archive / sha
+                if not path.exists():
+                    os.link(existing, path)
+    if batched:
+        prefetch(client, route, wanted.values(), archive, BLOCK)
     for snapshot in inventory:
         m = snapshot["manifest"]
         for f in m["files"]:
-            path = files.get(f["sha256"]) or fetch(client, route, f, archive)
+            if expected and f["kind"] == "chart":
+                continue
+            path = files.get(f["sha256"])
+            if not path:
+                progress.stage("verify", f"核验历史文件 {len(files)+1}/{len(wanted)}")
+                path = fetch(client, route, f, archive, batched=batched)
             if f["kind"] == "partial":
                 pending.add((f["ref"], path))
             files[f["sha256"]] = path
@@ -699,6 +833,7 @@ def restore(store, client, sn, n, owner):
                 doc = json.loads(path.read_bytes())
                 if doc["sn"] != sn or doc["cycle_id"] != cid:
                     raise ValueError("记录不属于所选样品")
+                documents.append(doc)
                 groups.append(doc["tables"])
         receipt = archive / (snapshot["fingerprint"] + ".json")
         if not receipt.exists():
@@ -710,8 +845,16 @@ def restore(store, client, sn, n, owner):
     try:
         ledger.ensure(dest)
         if not closed:
-            _sync_restore_cycle(dest, client, sn, cid, sources, owner)
-        notes.extend(merge(dest, sn, groups, files))
+            current = _sync_restore_cycle(dest, client, sn, cid, sources, owner)
+            if expected:
+                if any(current[k] != expected[k] for k in ("cycle_id","basis_digest","identity_digest")):
+                    raise ValueError("下载期间平台实测或身份发生变化，已保留缓存，请重新同步")
+            if expected:
+                ledger.restore_summaries(dest, client, sn, cid)
+        progress.stage("merge", "正在合并已校验的历史记录，保留本机修改")
+        from .sn_correction import restore_history
+        notes.extend(restore_history(dest, sn, documents, remote, files, owner))
+        notes.extend(merge(dest, sn, groups, files, cid=cid, documents=documents))
         notes.extend(restore_pending(dest, sn, pending))
         pin(dest, sn, cid)
         dest.lock_sn_domain(sn, "MFG", owner)
@@ -726,6 +869,10 @@ def restore(store, client, sn, n, owner):
             state["history_path"] = str(dest.directory)
             report = dest.export_test_report(sn, archive / "report")
             state["history_report"] = str(report)
+        if not closed and not notes:
+            marker = _marker(dest, sn, inventory)
+            with dest.lock, dest.db:
+                dest.db.execute("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)", ("restored:" + cid, marker))
         state["recovered"] = len(files)
         state["recovery_notes"] = notes
         return state
@@ -748,7 +895,7 @@ def collect_robot(store, sn, target, *, factory=None):
         "source_kind": kind,
     }:
         raise ValueError("机器人身份与记录不一致")
-    local = {s["segment_id"] for s in store.list_segments(sn)}
+    local = {s["segment_id"]: s for s in store.list_segments(sn)}
     cache = MotionSync(store)
     _, state, opened = ledger.current_cycle(store, sn)
     missing = []
@@ -757,10 +904,15 @@ def collect_robot(store, sn, target, *, factory=None):
     if listing.get("fault"):
         missing.append("采集端存在异常，请核对原始记录")
     for row in listing["segments"]:
+        progress.stage("robot", "正在检查机器人上的新增日志")
         uid = row["segment_id"]
-        if row["sn"] != sn or uid in local:
+        if row["sn"] != sn:
             continue
         if opened and not ledger._in_cycle({"observed_at": row["started_at"]}, opened):
+            continue
+        if uid in local:
+            if any(local[uid].get(k) != value for k, value in row.items()):
+                missing.append(f"{uid} 机器人与本机的同编号片段不一致，已保留本机，请核对")
             continue
         if (row["robot_id"], row["source_kind"]) != (robot, kind):
             missing.append(f"{uid} 采集身份不匹配")
@@ -774,3 +926,111 @@ def collect_robot(store, sn, target, *, factory=None):
         except (OSError, ValueError, sqlite3.Error):
             missing.append(incident(f"{uid} 原始日志取回失败"))
     return missing
+
+
+def _original(store, f):
+    if f["kind"] not in ("attachment", "segment"):
+        return None
+    uid = checked_id(f["ref"])
+    path = store.attachments / uid if f["kind"] == "attachment" else store.packages / uid / "segment.sqlite"
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("原件路径异常")
+    if not path.exists():
+        return None
+    info = file_info(path, "", "", "", 0, {})
+    if any(info[k] != f[k] for k in ("sha256", "parts", "size")):
+        raise ValueError(f"{uid} 本机与平台原件内容不同，已保留本机，请核对")
+    return path
+
+
+def inventory_check(store, client, sn, cid, identity):
+    """Read-only. A cached manifest alone is not proof that a local original still exists."""
+    guard_cycle(store, sn, cid)
+    _, n = ledger.core.parse_cycle(cid)
+    snapshots = client.call("GET", base(sn, n))["items"]
+    archive = ledger.robot_archive(store, sn) or {}
+    for field in ("hw_fingerprint", "robot_id"):
+        if identity.get(field) and archive.get(field) and identity[field] != archive[field]:
+            raise ValueError("主控或机器人身份与平台不一致，已暂停恢复")
+    with store.lock:
+        site = store.db.execute("SELECT value FROM ledger_meta WHERE key=?", ("site:" + sn,)).fetchone()
+        marker = store.db.execute("SELECT value FROM ledger_meta WHERE key=?", ("restored:" + cid,)).fetchone()
+    if site and site[0] != getattr(client, "base_url", ""):
+        raise ValueError("样品与当前平台不匹配")
+    missing, seen = set(), set()
+    for snap in snapshots:
+        m = snap["manifest"]
+        if m["cycle_id"] != cid or digest(encode(m)) != snap["fingerprint"]:
+            raise ValueError("历史清单与轮次或摘要不符")
+        if identity.get("robot_id") and m.get("robot_id") and m["robot_id"] != identity["robot_id"]:
+            raise ValueError("历史原件机器人身份不符")
+        for f in m["files"]:
+            if f["kind"] in ("segment", "attachment") and (f["ref"], f["sha256"]) not in seen:
+                if not _original(store, f):
+                    missing.add(f["sha256"])
+                seen.add((f["ref"], f["sha256"]))
+    changed = bool(snapshots) and (not marker or not _covered(marker[0], _marker(store, sn, snapshots)))
+    return snapshots, len(missing), changed
+
+
+def _coverage(fingerprints, tables):
+    # Local appends must not trigger a full re-import. A deletion, different source,
+    # edited immutable row or different remote inventory always requires reconciliation.
+    rows = Counter()
+    for name, records in tables.items():
+        for record in records:
+            if name == "report_edits":
+                # Current fields may be edited locally. The immutable edit history is
+                # included in full and the token changes when the measured input changes.
+                record = [record["row_key"], record["source_token"]]
+            rows[digest(encode([name, record]))] += 1
+    return encode([sorted(set(fingerprints)), rows]).decode()
+
+
+def _covered(saved, current):
+    if not saved.startswith("[") or os.getenv("RP1_LEDGER_DISABLE_INCREMENTAL") == "1":
+        return saved == current
+    try:
+        prior, required = json.loads(saved)
+        active, available = json.loads(current)
+        return prior == active and Counter(required) <= Counter(available)
+    except (ValueError, TypeError, RecursionError):
+        incident("本机恢复标记无效，将重新核对平台原件")
+        return False
+
+
+def _marker(store, sn, snapshots):
+    return _coverage([s["fingerprint"] for s in snapshots], items(store, sn))
+
+
+def probe(store, client, sn):
+    remote = ledger.read_inventory(client, sn)
+    cycle = remote["cycle"]
+    cid = ledger.core.cycle_id_for(sn, cycle["n"])
+    if remote["sn"] != sn or cycle["cycle_id"] != cid:
+        raise ValueError("样品或轮次不一致")
+    if cycle["state"] not in ("OPEN", "SUBMITTED") or remote.get("backup_contract") != 1:
+        return {}
+    identity = remote.get("identity") or {}
+    local = ledger.robot_archive(store, sn) or {}
+    if (identity.get("hw_fingerprint") and local.get("hw_fingerprint")
+            and identity["hw_fingerprint"] != local["hw_fingerprint"]):
+        return dict(sn=sn, controller_check=True)
+    snapshots, missing, changed = inventory_check(store, client, sn, cid, identity)
+    before, after = (ledger.core.instance_tag(sn, x) for x in (identity, local))
+    new_os = bool(before and after and before != after)
+    return dict(sn=sn, missing=missing, changed=changed, backups=len(snapshots),
+                reimaged=new_os or bool(after and remote.get("reimage_instance") == after))
+
+
+def automatic(store, client, sn, state, owner, *, checked=None):
+    cid = state["cycle_id"]
+    snapshots, missing, changed = inventory_check(store, client, sn, cid, state["identity"])
+    if checked is not None:
+        checked.extend(s["fingerprint"] for s in snapshots)
+    if not missing and not changed:
+        return {}
+    result = restore(store, client, sn, ledger.core.parse_cycle(cid)[1], owner,
+                     inventory=snapshots, expected=state)
+    return dict(recovered=result["recovered"], recovered_originals=missing,
+                recovery_notes=result["recovery_notes"])

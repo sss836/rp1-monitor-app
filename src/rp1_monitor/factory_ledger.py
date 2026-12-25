@@ -233,10 +233,11 @@ def board_issue(rows):
 
 
 def _matches_board_ref(event):
-    # Hash-only pulls preserve evidence. When materialized, the row must confirm it.
+    if len(event["evidence"]) != 1:
+        return False
     if event["summary"] is None:
         return bool(event["summary_sha256"])
-    entry = event["summary"].get("entry")
+    entry = event["summary"].get("entry", event["summary"])
     row = entry.get("row") if isinstance(entry, dict) else None
     return (isinstance(row, dict) and row.get("board_batch") == event["evidence"][0]
             and row.get("row_key") == event["row_key"] and row.get("sample_id") == event["sn"]
@@ -287,37 +288,109 @@ def actual_time(event):
     return entry_time(entry)
 
 
+
+def _row(event):
+    data = event.get("summary") or {}
+    entry = data.get("entry", data)
+    row = entry.get("row") if isinstance(entry, dict) else None
+    return row if isinstance(row, dict) else {}
+
+
+def _invalid_identity(e, robot):
+    row = _row(e)
+    return (any(row.get(k) and row[k] != e["sn"] for k in ("sample_id", "sn"))
+            or row.get("row_key", e["row_key"]) != e["row_key"]
+            or row.get("verdict", e["verdict"]) != e["verdict"]
+            or (robot and row.get("robot_id") and robot != row["robot_id"])
+            or (e["row_key"] in BOARD_GROUP and row.get("board_batch") and not _matches_board_ref(e))
+            or (e["row_key"] in BOARD_ROWS and row.get("source_id", e["row_key"][8:]) != e["row_key"][8:]))
+
+
 def _latest_results(live):
-    """Resolve causality at the same test time, never let an old replay bury a later test."""
+    """An edge can resolve the same test. It cannot conceal a later or unread test."""
+    by_id = {e["event_id"]: e for e in live}
     times = {e["event_id"]: actual_time(e) for e in live}
+    latest = max((v for v in times.values() if v is not None), default=None)
+    missing = {e["event_id"] for e in live if e["summary_sha256"] and e["summary"] is None}
     superseded = set()
-    for event in live:
-        stamp = times[event["event_id"]]
-        for parent in event["parents"]:
-            previous = times.get(parent)
-            if previous is None or (stamp is not None and stamp >= previous):
-                superseded.add(parent)
-    candidates = [e for e in live if e["event_id"] not in superseded]
-    latest = max((times[e["event_id"]] for e in candidates if times[e["event_id"]] is not None), default=None)
-    # Missing summaries stay visible until verified. HLC only orders equivalent results.
-    return sorted((e for e in candidates if times[e["event_id"]] in (None, latest)),
-                  key=lambda e: (times[e["event_id"]] is not None, hlc_key(e), e["event_id"]))
+    for e in live:
+        stamp = times[e["event_id"]]
+        for p in e["parents"]:
+            if p in missing or e["event_id"] in missing:
+                continue
+            prior = by_id.get(p)
+            if (prior and stamp is not None and stamp == times[p] and e["kind"] == "measurement"
+                    and prior["verdict"] in ("不通过", "中断") and e["verdict"] in PASSING):
+                continue
+            if stamp == times.get(p) or (stamp and times.get(p) and stamp > times[p]):
+                superseded.add(p)
+    # A stable ID only breaks ties between equivalent copies, never between distinct tests.
+    return sorted((e for e in live if times[e["event_id"]] in (None, latest)
+                   and e["event_id"] not in superseded), key=lambda e: e["event_id"])
 
 
-def project(events, cycle_id) -> dict:
-    """Effective state of every row of one cycle that has at least one event."""
+def _observed(event):
+    entry = (event["summary"] or {}).get("entry")
+    return entry.get("observed_at") if isinstance(entry,dict) else None
+
+
+def _complete_motor_copies(frontier):
+    """Only the exact old lossy encoding of the very same receipt can be superseded."""
+    if len(frontier) < 2 or frontier[0]["row_key"] not in ("SYS-003", "SYS-004"):
+        return frontier
+    copies = set()
+    for event in frontier:
+        entry = (event["summary"] or {}).get("entry")
+        if not isinstance(entry, dict) or not actual_time(event):
+            continue
+        short = dict(entry["row"])
+        for key, value in entry["row"].items():
+            limit = 4000 if key in {"actual_result", "criterion", "notes", "soc_summary"} else 256
+            if isinstance(value, str) and len(value) > limit:
+                short[key] = value[:limit - 10] + "…（摘要已截短）"
+        if short != entry["row"]:
+            copies.add(canonical([entry.get("observed_at"), short]))
+    return [e for e in frontier if canonical([_observed(e),
+                                              _row(e)]) not in copies]
+
+
+def _ambiguous(frontier):
+    if len(frontier) < 2 or frontier[0]["row_key"] == "SYS-001/deploy-version":
+        return False
+    if any(e["summary_sha256"] and e["summary"] is None for e in frontier):
+        return True
+    return len({(e["summary_sha256"], tuple(e["evidence"])) for e in frontier}) > 1
+
+
+def selection_digest(states):
+    return sha256_hex(canonical({k: [s["head"], s["status"], s["verdict"], s.get("board_batch")]
+                                  for k, s in states.items()}))
+
+
+def project(events, cycle_id, *, reviewed=(), robot=None, strict=False) -> dict:
+    """Project only checked events. Reviewed IDs come from trusted evidence, never the wire."""
     rows = {}
-    for event in events:
-        if event["cycle_id"] == cycle_id:
-            rows.setdefault(event["row_key"], []).append(event)
+    for event in merge(e for e in events if e["cycle_id"] == cycle_id).values():
+        rows.setdefault(event["row_key"], []).append(event)
     states = {}
     for row_key, items in sorted(rows.items()):
-        ids = {e["event_id"] for e in items}
-        voided = {
-            e["parents"][0] for e in items if e["kind"] == "void" and e["parents"][0] in ids
-        }
+        voided = {e["parents"][0] for e in items if e["kind"] == "void"}
         live = [e for e in items if e["kind"] != "void" and e["event_id"] not in voided]
-        frontier = _latest_results(live)
+        robots = {r for e in live if isinstance((r := _row(e).get("robot_id")), str) and r}
+        invalid = len(robots) > 1 or any(_invalid_identity(e, robot) for e in live)
+        frontier = sorted(live, key=lambda e: e["event_id"]) if invalid else _latest_results(live)
+        if not invalid:
+            frontier = _complete_motor_copies(frontier)
+        unread = strict and row_key != "SYS-001/deploy-version" and any(
+            (e["summary_sha256"] and e["summary"] is None)
+            or (_row(e).get("robot_id") and _row(e).get("sample_id") and actual_time(e) is None)
+            for e in frontier)
+        if reviewed and not invalid and row_key == "SYS-001":
+            decision = [e for e in frontier if e["event_id"] in reviewed]
+            if (len(decision) == 1 and all(e["evidence"] == decision[0]["evidence"]
+                    and actual_time(e) == actual_time(decision[0])
+                    and (e in decision or e["verdict"] == "待复核") for e in frontier)):
+                frontier = decision
         state = {
             "row_key": row_key,
             "status": "未测试",
@@ -337,7 +410,7 @@ def project(events, cycle_id) -> dict:
                 if len(refs) == 1 and len(head["evidence"]) == 1 and all(_matches_board_ref(e) for e in frontier):
                     state["board_batch"] = head["evidence"][0]
             verdicts = {e["verdict"] for e in frontier}
-            if len(verdicts) == 1:
+            if len(verdicts) == 1 and not invalid and not unread and not _ambiguous(frontier):
                 state.update(
                     status="有效",
                     verdict=head["verdict"],
@@ -349,7 +422,34 @@ def project(events, cycle_id) -> dict:
             else:
                 automatic = all(e["kind"] == "measurement" for e in frontier)
                 state.update(status="冲突", warning=CONCURRENT_MEASUREMENTS if automatic else CONCURRENT_MANUAL)
+                if invalid:
+                    state["warning"] = "机器人、项目或证据身份不一致，请核对原件"
+                elif unread:
+                    state["warning"] = "缺少可核验的实测时间或摘要，请取回原件"
+                elif len(verdicts) == 1:
+                    state["warning"] = "实测时间相同或缺失，明细不同，请核对原件"
         states[row_key] = state
+    # Never fill an interrupted batch with older passing child rows.
+    by_id = {e["event_id"]: e for k in BOARD_GROUP for e in rows.get(k, ())}
+    parent = states.get("SYS-001", {})
+    batch = parent.get("board_batch")
+    anchor = by_id.get(parent.get("head"))
+    if batch and anchor and (stamp := actual_time(anchor)):
+        for key in BOARD_ROWS:
+            child = states.get(key, {})
+            selected = by_id.get(child.get("head"))
+            if selected and (child_time := actual_time(selected)):
+                if child_time < stamp and child.get("board_batch") != batch:
+                    # Keep the lineage for a subsequent real test, never its measured values.
+                    child.update(status="未测试", verdict=None, head=None, kind=None, hlc=None, origin=None)
+                    child.pop("board_batch", None)
+                elif child_time != stamp:
+                    # A newer partial batch cannot silently keep any child of the old batch.
+                    if child_time > stamp:
+                        parent.update(status="冲突", head=None, verdict=None,
+                                      warning="新自检缺少同批次主项，请取回完整原件")
+                    else:
+                        child.pop("board_batch", None)
     return states
 
 
@@ -361,6 +461,11 @@ def head_ids(state):
 
 def basis_digest(events, cycle_id) -> str:
     return sha256_hex(canonical(sorted(e["event_id"] for e in events if e["cycle_id"] == cycle_id)))
+
+
+def instance_tag(sn, identity):
+    fields = [(identity or {}).get(k) for k in ("robot_id", "hw_fingerprint", "os_instance_id")]
+    return sha256_hex(canonical([sn, *fields])) if all(fields) else None
 
 
 def identity_digest(identity):
@@ -447,12 +552,13 @@ def report_lines(catalog, states):
     return lines, overall
 
 
-def check_final_submission(events, cycle_id, *, basis, catalog, acknowledged):
+def check_final_submission(events, cycle_id, *, basis, catalog, acknowledged, reviewed=(), robot=None, strict=False):
     """Raise LedgerError unless the client saw exactly these events and acknowledged every pending row."""
+    events = list(events)
     current = basis_digest(events, cycle_id)
     if basis != current:
         raise LedgerError("ledger_basis_stale", "平台已有本机未同步的记录，请先同步再提交")
-    states = project(events, cycle_id)
+    states = project(events, cycle_id, reviewed=reviewed, robot=robot, strict=strict)
     ready = readiness(catalog, states)
     if ready["hard_blockers"]:
         raise LedgerError("ledger_conflict", ready["hard_blockers"][0]["reason"])

@@ -543,3 +543,50 @@ def test_lazy_service_refuses_the_other_channel_before_creating_a_client(app, tm
     assert not created
     service.operation("configure", {"url": "https://platform.invalid", "system": station, "workstation_type": station})
     assert created[0].calls == [("configure", {"url": "https://platform.invalid", "system": station, "workstation_type": station})]
+
+
+@pytest.mark.parametrize("choice", ["cancel", "confirm", "changed"])
+def test_single_sync_controller_dialog_checks_snapshot(app, tmp_path, station_file, monkeypatch, choice):  # noqa: F811
+    from test_desktop_ledger import ledger
+
+    from rp1_monitor.desktop_ledger import ControllerReviewDialog
+
+    station_file('workstation_type = "MFG"\nplatform_url = "https://mfg.invalid"\n')
+    service = MockPlatform()
+    service.login_session = {**session(), "system": "MFG", "can_submit_factory": True}
+    window = open_window(tmp_path, service)
+    shown = []
+    try:
+        sign_in(app, window)
+        window.open_local_workbench(9)
+        panel = window.factory_panel
+        panel.activate_sn("RP1-0001")
+        panel.work_tabs.setCurrentIndex(2)
+        summary = panel.result_summary
+        service.replies["ledger_sync"] = {"identity_check": dict(sn=panel.sn, robot="robot",
+            cycle=panel.sn+"#1", token="t", count=33, os_changed=True, old="old", new="new")}
+
+        def review(dialog):
+            shown.append(dialog.windowTitle())
+            assert not dialog.proceed.isEnabled()
+            dialog.mode.setCurrentIndex(2)
+            dialog.confirm.setChecked(True)
+            dialog.reason.setText("铭牌相符，核对了受影响的测试")
+            assert not dialog.proceed.isEnabled()
+            dialog.review.setChecked(True)
+            assert dialog.proceed.isEnabled()
+            if choice == "changed":
+                panel.activate_sn("RP1-other")
+            service.replies["ledger_sync"] = ledger()
+            return dialog.DialogCode.Rejected if choice == "cancel" else dialog.DialogCode.Accepted
+
+        monkeypatch.setattr(ControllerReviewDialog, "exec", review)
+        summary.sync_button.click()
+        wait_for(app, lambda: shown and window.platform_worker is None, timeout=10)
+        calls=[p for a,p in service.calls if a == "ledger_sync"]
+        assert len(calls) == (2 if choice == "confirm" else 1)
+        if choice == "confirm":
+            assert calls[1]["controller_confirmation"]["mode"] == "controller_replaced"
+        assert not any(a == "ledger_final_submit" for a,p in service.calls)
+    finally:
+        close(app, window)

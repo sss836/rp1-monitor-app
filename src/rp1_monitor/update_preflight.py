@@ -16,7 +16,7 @@ class Blocker:
     action: str
 
 
-def preflight(window):
+def preflight(window, *, collector=False):
     blockers = []
     try:
         presence = getattr(window, "workbench_presence", None)
@@ -55,6 +55,9 @@ def preflight(window):
         blockers.append(Blocker("本地工厂数据正在保存或读取", "请等待保存队列与片段下载结束。"))
     if window.platform_worker or pending_desktop_workers():
         blockers.append(Blocker("平台或本机后台任务运行中", "请等待当前传输或后台操作结束。"))
+    if collector:
+        # The native station checks the selected live tunnel and recorder under its locks.
+        return blockers
     if window.station_url or window.station_token_file:
         try:
             origin = base_url(window.station_url, local=True)

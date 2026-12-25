@@ -94,6 +94,11 @@ class NativeRobotRequest(BaseModel):
     relay_url: str = Field(min_length=10, max_length=256)
 
 
+class ObserverUpdateRequest(NativeRobotRequest):
+    version: str = Field(min_length=1, max_length=80)
+    sn: str | None = Field(default=None, min_length=1, max_length=96)
+
+
 class WifiInventoryRequest(NativeRobotRequest):
     image: dict[str, str | None] = Field(max_length=3)
     scan: bool
@@ -114,10 +119,15 @@ class FactoryLatestRequest(NativeRobotRequest):
 
 
 class FactoryLedgerRequest(NativeRobotRequest):
-    op: Literal["read", "bind", "append", "note_submission", "wireless"] = "read"
+    op: Literal["read", "bind", "append", "note_submission", "wireless", "review_sn", "correct_sn"] = "read"
+    source_sn: str | None = Field(default=None, min_length=1, max_length=64)
+    proof: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    review_archive_change: bool = False
     sn: str | None = Field(default=None, min_length=1, max_length=96)
     cycle_id: str | None = Field(default=None, min_length=3, max_length=110)
     expected_archive_id: str | None = Field(default=None, max_length=64)
+    expected_hw_fingerprint: str | None = Field(default=None, max_length=128)
+    expected_os_instance_id: str | None = Field(default=None, max_length=128)
     reset: bool = False
     bound_by: str | None = Field(default=None, max_length=128)
     events: list[dict] = Field(default_factory=list, max_length=256)
@@ -458,7 +468,7 @@ class StationManager:
             raise ValueError("所选实机没有匹配的已认证SSH连接，请在设备设置重新连接")
         return connection
 
-    def factory_latest(self, query):
+    def factory_latest(self, query, *, include_version=False):
         from .collector_manager import CollectorManager
         from .factory_client import FactoryClient
 
@@ -470,6 +480,7 @@ class StationManager:
             raise ValueError("采集端的机器人身份或来源已变更，请重新连接后读取测试结果")
         result = CollectorManager.request_over_ssh(tunnel.transport, {
             "action": "factory-latest", "robot_id": query.robot_id, "sn": query.sn, "entries": query.entries,
+            "include_version": include_version,
         })
         if (result.get("robot_id") != query.robot_id or (query.sn is not None and result.get("sn") != query.sn)
                 or "sn" not in result or not isinstance(result.get("entries"), list)):
@@ -532,13 +543,16 @@ class StationManager:
         if (identity.get("robot_id"), identity.get("source_kind")) != (query.robot_id, "ros2"):
             raise ValueError("采集端的机器人身份或来源已变更，请重新连接后读取测试档案")
         request = {"action": "factory-ledger", "robot_id": query.robot_id, "op": query.op}
-        for key in ("sn", "cycle_id", "expected_archive_id", "bound_by", "submission"):
+        for key in ("sn", "cycle_id", "expected_archive_id", "bound_by", "submission", "source_sn", "proof",
+                    "expected_hw_fingerprint", "expected_os_instance_id"):
             if getattr(query, key) is not None:
                 request[key] = getattr(query, key)
         if query.op != "read":
             request["expected_archive_id"] = query.expected_archive_id
         if query.op in ("append", "wireless"):
             request["events"] = query.events
+        if query.op in ("review_sn", "correct_sn") and query.review_archive_change:
+            request["review_archive_change"] = True
         if query.reset:
             request["reset"] = True
         result = CollectorManager.request_over_ssh(tunnel.transport, request)
@@ -954,10 +968,22 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
             raise failure("disconnect_robot", "E-STATION-DISCONNECT", 422, str(exc), robot_id) from None
         return manager.status(robot_id)
 
-    @app.post("/api/v1/station/factory-latest", dependencies=[Depends(reader)])
-    def factory_latest(query: FactoryLatestRequest):
+    @app.post("/api/v1/station/observer-update", dependencies=[Depends(reader)])
+    def update_observer(query: ObserverUpdateRequest):
+        from .observer_update import install
+
         try:
-            return manager.factory_latest(query)
+            return install(manager, query)
+        except ValueError as exc:
+            raise failure("observer_update", "E-OBSERVER-UPDATE", 409, str(exc), query.robot_id) from None
+        except Exception:
+            raise failure("observer_update", "E-OBSERVER-UPDATE", 503,
+                          "未确认采集端更新，请在设备设置核对实际状态", query.robot_id) from None
+
+    @app.post("/api/v1/station/factory-latest", dependencies=[Depends(reader)])
+    def factory_latest(query: FactoryLatestRequest, request: Request):
+        try:
+            return manager.factory_latest(query, include_version=request.headers.get("x-rp1-observer-version") == "1")
         except ValueError as error:
             raise failure("factory_latest", "E-FACTORY-LATEST", 409, str(error), query.robot_id) from None
         except Exception:

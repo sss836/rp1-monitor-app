@@ -158,6 +158,8 @@ class CollectorManager:
         archive = request["action"] in {"factory-latest", "factory-ledger", "mtbf-journal"}
         limit = (9 if archive else 2) * 1024**2
         reply_limit = 18 * 1024**2 if request["action"] == "factory-ledger" else limit
+        if request.get("op") in ("review_sn", "correct_sn"):
+            reply_limit = 48 * 1024**2
         body = json.dumps(request, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
         if len(body) > limit:
             raise ValueError("采集端管理请求超过上限")
@@ -170,7 +172,7 @@ class CollectorManager:
                 channel.settimeout(15)
             channel.sendall(body)
             channel.shutdown_write()
-            timeout = 240 if request["action"] in {"install", "update"} else 45
+            timeout = 340 if request["action"] == "auto-update" else 240 if request["action"] in {"install", "update"} else 45
             deadline = time.monotonic() + (150 if capture else timeout)
             while True:
                 if channel.recv_ready():

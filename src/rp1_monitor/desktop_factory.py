@@ -915,11 +915,6 @@ class FactoryPanel(QScrollArea):
             logging.getLogger(__name__).error("factory.board.review", exc_info=exc, extra={"incident": incident})
             self.notice.setText(f"未切换批次。{scrub(str(exc))}（诊断编号 {incident}）")
 
-        def saved(snapshot):
-            self.refresh_local()
-            self.board_saved.emit(sn, snapshot)
-            self.notice.setText("已采用本机同一批次的 17 份原件。请点「复核 17 个子项」核对后再确认主项。")
-
         if not ready():
             return
         try:
@@ -929,16 +924,10 @@ class FactoryPanel(QScrollArea):
             return
         stamp = datetime.fromisoformat(choice["original_time"]).astimezone()
         kind = "模拟数据 · 非实机" if choice["source"] == "simulated" else "ROS 2"
-        answer = QMessageBox.question(
-            self, "核对本机完整批次",
-            f"{sn} · {choice['robot_id']} · {choice['model']} · {kind}\n"
-            f"当前记录仅含 {len(choice['received'])}/17 项。\n"
-            f"本机整轮判定时间 {stamp:%Y-%m-%d %H:%M:%S %z} · 批次 {choice['original'][:12]}\n"
-            "请核对是否为本次实测的完整批次。采用后保留原始时间和其他批次，主项仍需人工确认。\n"
-            "采用这 17 份同批原件进行复核？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
-        if answer == QMessageBox.StandardButton.Yes and ready():
-            self._job(lambda: self.store.review_full_board(sn, confirmed=choice), saved, failed)
+        self.notice.setText(
+            f"{sn} · {choice['robot_id']} · {choice['model']} · {kind}。当前批次仅有 {len(choice['received'])}/17 项。"
+            f"历史完整批次 {choice['original'][:12]}，实测 {stamp:%Y-%m-%d %H:%M:%S %z}，仅供核对。"
+            "请补齐当前批次或重新执行整轮自检。")
 
     def confirm_case(self, key, verdict):
         """One explicit answer for the visible question. Never save other drafts."""
@@ -1162,6 +1151,7 @@ class FactoryPanel(QScrollArea):
 
     def activate_sn(self, sn):
         if not self.store.free_test:
+            sn = self.store.canonical_sn(sn)
             self.store.sn_domain(sn)
         if not self.result_summary.set_sn(sn):
             self.notice.setText("正在保存或导出当前结果，请完成后再切换SN。")

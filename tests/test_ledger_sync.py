@@ -267,10 +267,14 @@ def test_robot_sync_does_not_write_legacy_results_when_archive_paused(desks, mon
     result, _ = synchronize(a, CONTEXT, exchange=latest, ledger_exchange=archive)
     assert result["ledger"]["state"] == reason
     assert calls == [{}]
-    assert a.db.execute("SELECT synced_generation FROM robot_sample_binding WHERE sample_id=?", (SN,)).fetchone()[0] is None
+    binding = a.db.execute("SELECT synced_generation FROM robot_sample_binding WHERE sample_id=?", (SN,)).fetchone()
     if reason == "identity_conflict":
+        assert binding is None  # Reject before even importing this robot's portable cache.
+        assert not a.db.execute("SELECT 1 FROM robot_result_cache WHERE sn=?", (SN,)).fetchone()
         assert "诊断编号" in result["ledger"]["message"]
         assert not ledger_sync.local_events(a, SN)
+    else:
+        assert binding[0] is None
 
 
 def test_robot_sync_keeps_schema_1_working_when_the_ledger_is_unavailable(tmp_path, monkeypatch, desks):
@@ -387,7 +391,9 @@ def test_concurrent_measurements_including_subitems_require_a_causal_retest(desk
     with pytest.raises(ledger_sync.LedgerSyncError, match="冲突"):
         ledger_sync.final_submit(a, platform, SN, acknowledged=[])
     assert ledger_sync.restore_summaries(a, platform, SN, state["cycle_id"]) == 2
-    ledger_sync.record_entries(a, SN, [entry("SYS-009", "resolve", "通过", kind="ros2"),
+    ledger_sync.record_entries(a, SN, [entry("SYS-009", "replay", "通过", kind="ros2")], origin="A", operator="")
+    assert ledger_sync.status(a, SN)["conflicts"][0]["row_key"] == "SYS-009"
+    ledger_sync.record_entries(a, SN, [entry("SYS-009", "resolve", "通过", at="2026-12-10T08:00:00.000001+08:00", kind="ros2"),
                                        entry("SYS-001/RP003", "resolve-x", "通过")], origin="A", operator="")
     resolved = ledger_sync.sync_backend(a, platform, SN)
     assert not resolved["conflicts"]

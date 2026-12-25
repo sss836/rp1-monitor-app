@@ -128,6 +128,9 @@ class LocalRecordIndex:
             with store.lock:
                 dirty = list(store.db.execute("SELECT sn,generation FROM record_dirty ORDER BY sn"))
             for sn, generation in dirty:
+                if store.canonical_sn(sn) != sn:
+                    db.execute("DELETE FROM summaries WHERE sn=?", (sn,))
+                    continue
                 if cached.get(sn) == generation:
                     continue
                 store.sn_domain(sn)

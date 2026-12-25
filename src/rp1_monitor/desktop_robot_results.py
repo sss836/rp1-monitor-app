@@ -22,6 +22,11 @@ class RobotResultsPanel(QWidget):
         super().__init__(host)
         self.host = host
         self.worker = None
+        self.merging = False
+        self.observer_pending = None
+        self.observer_attempts = set()
+        self.observer_retry = 0
+        self.observer_note = ""
         self.key = None
         self.sample = ""
         self.entries = {}
@@ -111,6 +116,8 @@ class RobotResultsPanel(QWidget):
         return key, dict(context)
 
     def disconnected(self):
+        self.observer_pending = None
+        self.observer_retry = 0
         self.key = None
         self.sample = ""
         self.next_read = self.retry_at = 0
@@ -132,11 +139,63 @@ class RobotResultsPanel(QWidget):
         self.status.setText(f"SN {sn} · 待同步到机器人。请在设备设置接回登记此 SN 的机器人。"
                             if pending else "连接机器人后读取已登记的样品 SN 和最新测试结果。")
 
+    def _update_observer(self, key, context):
+        from . import observer_update
+        from .desktop_factory import _WORKERS, FactoryJob
+        from .ledger_evidence import incident
+        from .update_preflight import preflight
+
+        window = self.window()
+        version, sn = self.observer_pending
+        identity = (key[0], version, sn)
+        self.observer_retry = time.monotonic() + 10
+        if identity in self.observer_attempts or not hasattr(window, "joint_inspection_panel"):
+            self.observer_pending = None
+            return False
+        if (not window.isEnabled() or preflight(window, collector=True)
+                or getattr(getattr(window, "operations_panel", None), "board_panel", None)
+                and window.operations_panel.board_panel.batch_active):
+            self.status.setText(f"采集端 {version} 有更新，等待测试、保存、上传或维护结束。")
+            return False
+        self.observer_attempts.add(identity)
+        self.observer_pending = None
+        window.setEnabled(False)
+        self.status.setText(f"正在更新 {key[0]} 采集端 {version} → {observer_update.TARGET}，请保持连接…")
+        worker = FactoryJob(lambda: observer_update.request(context, version, sn))
+        self.worker = worker
+        _WORKERS.add(worker)
+
+        def done(reply):
+            if reply.get("deferred"):
+                self.observer_attempts.discard(identity)
+                self.observer_pending = (version, sn)
+                self.observer_note = "记录或维护未结束，采集端更新已延后"
+            else:
+                self.observer_note = f"采集端 {reply['version']} 已重启并验证重连"
+            self.status.setText(self.observer_note)
+
+        def failed(exc):
+            self.observer_note = incident(f"采集端自动更新未确认，请核对设备设置。{exc}")
+            self.status.setText(self.observer_note)
+
+        def finished():
+            self.worker = None
+            self.next_read = 0
+            _WORKERS.discard(worker)
+            worker.deleteLater()
+            window.setEnabled(True)
+
+        worker.completed.connect(done)
+        worker.failed.connect(failed)
+        worker.finished.connect(finished)
+        worker.start()
+        return True
+
     def poll(self):
         from .desktop_factory import FactoryJob
 
         host = self.host
-        if host.closing or host.closed or host.busy or host.result_summary.busy or self.worker:
+        if self.merging or host.closing or host.closed or host.busy or host.result_summary.busy or self.worker:
             return
         key, context = self._connection()
         if not key:
@@ -148,8 +207,11 @@ class RobotResultsPanel(QWidget):
         if key != self.key:
             self.disconnected()
             self.key = key
+            self.observer_note = ""
             self.status.setText(f"{key[0]} · 正在读取机器人登记的 SN 和最新测试结果…")
         now = time.monotonic()
+        if self.observer_pending and now >= self.observer_retry and self._update_observer(key, context):
+            return
         if now < self.retry_at:
             return
         if now < self.next_read:
@@ -166,6 +228,13 @@ class RobotResultsPanel(QWidget):
             if not current():
                 return
             result, self.version = value
+            if version := result.get("observer_version"):
+                from .ledger_evidence import incident
+                from .observer_update import outdated
+                try:
+                    self.observer_pending = (version, result["sn"]) if outdated(version) else None
+                except ValueError as exc:
+                    self.observer_note = incident(str(exc))
             self.next_read = time.monotonic() + 45
             sn = result["sn"] or ""
             self.sample = sn
@@ -197,8 +266,11 @@ class RobotResultsPanel(QWidget):
                 info += f" · 无线历史 {ledger['wireless_count']} 条"
             elif ledger and "wireless_count" not in ledger:
                 info += " · 无线档案待同步"
-            self.status.setText(info)
+            self.status.setText(info + (" · " + self.observer_note if self.observer_note else ""))
             host.refresh_case_status()
+            check = getattr(host, "on_backup_check", None)
+            if check and host.sn == sn and not host.busy and ledger.get("archive_id"):
+                check(sn, key, ledger["archive_id"])
 
         def failed(exc):
             if current():

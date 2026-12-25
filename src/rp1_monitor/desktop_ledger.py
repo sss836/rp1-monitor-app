@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -43,6 +44,8 @@ def conflict_details(conflict, *, can_restore=False):
     lines = []
     for e in conflict["heads"]:
         lines.append(f"{e['origin']}  ·  {e['operator'] or '自动测量'}  ·  {e['verdict']}  ·  {e['event_id'][:16]}")
+        if e.get("tested_at"):
+            lines.append(f"实测时间 {e['tested_at']}")
         if e.get("observed_at"):
             lines.append(f"原记录时间 {e['observed_at']}")
         if e.get("needs_summary"):
@@ -120,6 +123,198 @@ def delivery_text(receipt, basis=None, wireless=None):
                 result = f"未关联（{link['reason']}）" if link.get("reason") else link.get("verdict", "待核对")
                 text += f"  ·  {code} {result}"
     return text
+
+
+class SerialReviewDialog(QDialog):
+    def __init__(self, check, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("核对整机编号和铭牌")
+        self.setMinimumWidth(540)
+        self.check = check
+        layout = QVBoxLayout(self)
+        layout.addWidget(_label(f"机器人 {check['robot']}  ·  第 1 轮", "cardTitle"))
+        layout.addWidget(_label(f"正式 SN　{check['primary']}　平台 {check['count']} 条\n"
+                                f"原编号　{check['source']}　工位事件 {check['local']} 条，"
+                                f"机器人事件 {check['device']} 条，无线 {check['wireless']} 条"))
+        changes = [label for key, label in (
+            ("hw_changed", "主控指纹与平台不同"),
+            ("os_changed", "系统实例与平台不同"),
+            ("header_changed", "机器人存档标识与当前实机不同"),
+        ) if check.get(key)]
+        status = "，".join(changes) if changes else "主控和系统标识与平台匹配"
+        layout.addWidget(_label(status + "。请现场核对整机编号和实物铭牌。"
+                                "确认后会更正机器人登记，合并本机、机器人和平台记录。"
+                                "保留原件，按最新实测判定，不自动提交报告。"))
+        self.change = QComboBox() if check.get("hw_changed") else None
+        if self.change is not None:
+            self.change.addItem("请选择核实后的主控变化情况", None)
+            self.change.addItem("同一台整机，原主控指纹变化", "fingerprint_changed")
+            self.change.addItem("同一台整机，已更换主控", "controller_replaced")
+            layout.addWidget(self.change)
+            self.change.currentIndexChanged.connect(self._update)
+        if changes:
+            layout.addWidget(_label("若无法确认同机，请取消。合并后按当前系统的实测证据核对基础自检和 Wi-Fi。"))
+        self.nameplate = QLineEdit()
+        self.nameplate.setPlaceholderText("请按机身铭牌输入完整正式 SN")
+        self.reason = QLineEdit()
+        self.reason.setPlaceholderText("请填写更正原因和同机核对依据")
+        self.reason.setMaxLength(400)
+        self.confirm = QCheckBox("已核对同一整机、铭牌及上述标识变化，同意更新登记并合并"
+                                 if changes else "已核对为同一台整机，只更正过编号，同意合并")
+        for control in (self.nameplate, self.reason, self.confirm):
+            layout.addWidget(control)
+        buttons = QDialogButtonBox()
+        buttons.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole).setDefault(True)
+        self.proceed = buttons.addButton("更正并合并", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.proceed.setAutoDefault(False)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+        self.nameplate.textChanged.connect(self._update)
+        self.reason.textChanged.connect(self._update)
+        self.confirm.toggled.connect(self._update)
+        self._update()
+
+    def _update(self):
+        self.proceed.setEnabled(self.nameplate.text().strip() == self.check["primary"]
+                                and (self.change is None or bool(self.change.currentData()))
+                                and self.confirm.isChecked() and len(self.reason.text().strip()) >= 2)
+
+    def confirmation(self):
+        return dict(token=self.check["token"], mode="sn_correction", nameplate=self.nameplate.text().strip(),
+                    identity_change=self.change.currentData() if self.change is not None else
+                    ("os_reimaged" if self.check.get("os_changed") else None),
+                    archive_checked=self.confirm.isChecked(),
+                    reason=self.reason.text().strip())
+
+
+class ControllerReviewDialog(QDialog):
+    def __init__(self, check, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("核对主控变更")
+        self.setMinimumWidth(520)
+        self.token = check["token"]
+        layout = QVBoxLayout(self)
+        layout.addWidget(_label("主控指纹已变化，请核对整机铭牌", "cardTitle"))
+        layout.addWidget(_label(f"机器人 {check['robot']}　整机 SN {check['sn']}\n"
+                                f"第 {check['cycle'].rsplit('#', 1)[-1]} 轮　平台台账 {check['count']} 条\n"
+                                f"原指纹 {check['old'][:12]}…　当前 {check['new'][:12]}…　"
+                                + ("系统实例已变化" if check["os_changed"] else "系统实例未变")))
+        layout.addWidget(_label("确认后会登记身份变更并双向合并记录。原件和历史报告保留。"
+                                "本次主控需核实基础自检和 Wi-Fi，其他受影响项目请按实际情况复测。"))
+        self.mode = QComboBox()
+        self.mode.addItem("请选择核对结果", None)
+        self.mode.addItem("同一台整机，主控未更换", "fingerprint_changed")
+        self.mode.addItem("同一台整机，已更换主控", "controller_replaced")
+        layout.addWidget(self.mode)
+        self.reason = QLineEdit()
+        self.reason.setMaxLength(400)
+        self.reason.setPlaceholderText("填写核对依据或更换记录（必填）")
+        layout.addWidget(self.reason)
+        self.confirm = QCheckBox("已核对铭牌、SN 和机器人编号，确认是同一台整机")
+        self.review = QCheckBox("已核对更换主控影响的测试项目，并在说明中记录")
+        layout.addWidget(self.confirm)
+        layout.addWidget(self.review)
+        buttons = QDialogButtonBox()
+        cancel = buttons.addButton("取消并核对", QDialogButtonBox.ButtonRole.RejectRole)
+        cancel.setDefault(True)
+        self.proceed = buttons.addButton("确认同一台并同步", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.proceed.setAutoDefault(False)
+        buttons.rejected.connect(self.reject)
+        buttons.accepted.connect(self.accept)
+        layout.addWidget(buttons)
+        self.mode.currentIndexChanged.connect(self._update)
+        self.reason.textChanged.connect(self._update)
+        self.confirm.toggled.connect(self._update)
+        self.review.toggled.connect(self._update)
+        self._update()
+
+    def _update(self):
+        replacement = self.mode.currentData() == "controller_replaced"
+        self.review.setVisible(replacement)
+        self.proceed.setEnabled(bool(self.mode.currentData() and self.confirm.isChecked()
+                                     and len(self.reason.text().strip()) >= 2
+                                     and (not replacement or self.review.isChecked())))
+
+    def confirmation(self):
+        return dict(token=self.token, mode=self.mode.currentData(), reason=self.reason.text().strip())
+
+
+class LedgerDecisionDialog(QDialog):
+    """Nothing is selected by default. Only existing evidence can be selected."""
+
+    def __init__(self, ledger, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("核对台账冲突")
+        self.resize(740, 520)
+        layout = QVBoxLayout(self)
+        offer = ledger["decision_review"]
+        self.model = offer["model"]
+        layout.addWidget(_label(f"{ledger['cycle_id']}  ·  {ledger.get('wireless_robot') or ''}  ·  "
+                                f"{ledger['event_count']} 条记录", "cardTitle"))
+        layout.addWidget(_label("确认后平台会保存判定依据，保留原记录，再同步一次。提交报告仍需单独确认。"))
+        self.fields = {}
+        if offer["needs_model"]:
+            counts = offer["counts"]
+            layout.addWidget(_label(f"历史记录含 24 轴 {counts['24轴']} 条、28 轴 {counts['28轴']} 条。"
+                                    f"当前有效记录与本机均为 {self.model}。请核对实物，若不一致请返回。"))
+            self.axis = QComboBox()
+            self.axis.addItem("请选择实际机型")
+            self.axis.addItem(f"已核实本机为 {self.model}", self.model)
+            self.axis.setAccessibleName("实际机型")
+            self.axis.currentIndexChanged.connect(self._update)
+            layout.addWidget(self.axis)
+        else:
+            self.axis = None
+        if offer["choices"]:
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            items = QWidget()
+            column = QVBoxLayout(items)
+            scroll.setWidget(items)
+            layout.addWidget(scroll, 1)
+            conflicts = {c["row_key"]: c for c in ledger["conflicts"]}
+            for key, ids in offer["choices"].items():
+                item = conflicts[key]
+                column.addWidget(_label(f"{key}  ·  {item['reason']}", "cardTitle"))
+                details = QPlainTextEdit()
+                details.setReadOnly(True)
+                details.setPlainText(conflict_details(item))
+                details.setMinimumHeight(140)
+                column.addWidget(details)
+                field = QComboBox()
+                field.setAccessibleName(key)
+                field.addItem("请选择本次应采用的记录")
+                for e in item["heads"]:
+                    if e["event_id"] in ids:
+                        field.addItem(f"{e['verdict']}  ·  工位 {e['origin']}  ·  {e['event_id'][:16]}", e["event_id"])
+                self.fields[key] = field
+                field.currentIndexChanged.connect(self._update)
+                column.addWidget(field)
+        self.reason = QLineEdit()
+        self.reason.setMaxLength(400)
+        self.reason.setPlaceholderText("填写判定依据，至少 2 个字")
+        self.reason.setAccessibleName("判定依据")
+        self.reason.textChanged.connect(self._update)
+        layout.addWidget(self.reason)
+        buttons = QDialogButtonBox()
+        back = buttons.addButton("返回核对", QDialogButtonBox.ButtonRole.RejectRole)
+        self.proceed = buttons.addButton("保存判定并继续同步", QDialogButtonBox.ButtonRole.AcceptRole)
+        self.proceed.setAutoDefault(False)
+        back.setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._update()
+
+    def _update(self):
+        self.proceed.setEnabled(len(self.reason.text().strip()) >= 2
+            and (self.axis is None or self.axis.currentData() == self.model)
+            and all(field.currentData() for field in self.fields.values()))
+
+    def decision(self):
+        return dict(model=self.model, reason=self.reason.text().strip(),
+                    choices={k: f.currentData() for k, f in self.fields.items()})
 
 
 class LedgerReminderDialog(QDialog):
@@ -205,6 +400,7 @@ class LedgerPanel(QWidget):
         self.before_sync = None
         self._current_sn = current_sn
         self._ask = ask or (lambda ledger: self._ask_dialog(ledger))
+        self.submission_draft = None
         self.ledger = None
         self._rows = []
         self._available = True
@@ -219,14 +415,14 @@ class LedgerPanel(QWidget):
         self.view_history = QPushButton("打开历史报告")
         self.view_history.clicked.connect(self.open_history)
         self.view_history.hide()
-        self.recover = QPushButton("取回记录…")
+        self.recover = QPushButton("查找其他轮次…")
         self.recover.setToolTip("按机器人编号或整机 SN 查找已备份的原始日志、曲线、附件和历史记录。")
         self.recover.clicked.connect(self.find_backup)
         self.on_recovered = None
         self.sync_button = QPushButton("同步台账")
         self.sync_button.setObjectName("secondary")
         self.recover.setObjectName("secondary")
-        self.sync_button.setToolTip("拉取其他工位已上传的结论，补传当前 SN 待上传的记录，不发送飞书。")
+        self.sync_button.setToolTip("双向合并本轮实测、运动片段和原件。保留人工修改，冲突时提示核对，不提交报告。")
         self.sync_button.clicked.connect(self.sync)
         self.final_button = QPushButton("提交整机报告…")
         self.final_button.setObjectName("primary")
@@ -344,6 +540,9 @@ class LedgerPanel(QWidget):
         self._sync_for(self._review)
 
     def _sync_for(self, done):
+        self.resume_sync(lambda value: self._after_sync(value, done))
+
+    def resume_sync(self, callback):
         sn = self.selected_sn()
         if not sn:
             self.status.setText("请先填写整机 SN。")
@@ -351,40 +550,109 @@ class LedgerPanel(QWidget):
         def start():
             if self.selected_sn() == sn and self._available:
                 self.status.setText(f"正在同步 {sn}，请稍候…")
-                self._request("ledger_sync", {"sn": sn}, done)
+                self._request("ledger_sync", {"sn": sn}, callback)
         if self.before_sync:
             self.before_sync(sn, start)
         else:
             start()
 
+    def show_issue(self, text):
+        self.status.setText(text)
+        if self.window().isVisible():
+            box = QMessageBox(self.window())
+            box.setWindowTitle("请核对本轮记录")
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(text)
+            back = box.addButton("返回核对", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(back)
+            sn = self.selected_sn()
+            if sn:
+                retry = box.addButton("重新同步", QMessageBox.ButtonRole.ActionRole)
+                retry.clicked.connect(lambda: self.sync() if self.selected_sn() == sn and self._available else None)
+            box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            box.open()
+
+    def _after_sync(self, value, done):
+        state = value.get("ledger") or {}
+        offer = state.get("decision_review")
+        if not offer:
+            if state.get("model_unresolved"):
+                self.show_ledger(value)
+                self.show_issue("本轮机型未确定。请核对样品 SN、实际轴数、最新实测和原件后重新同步。")
+                return
+            if done == self.show_ledger and state.get("readiness", {}).get("hard_blockers"):
+                self.show_ledger(value)
+                self._show_blockers(state)
+                return
+            done(value)
+            return
+        self.show_ledger(value)
+        if state.get("problems") or state.get("summary_issue") or state.get("upload_allowed") is False:
+            self.show_issue(state.get("summary_issue") or "，".join(state["problems"]) or "请先升级后重新同步。")
+            return
+        if issue := submission_issue(state, state.get("backup")):
+            self.show_issue(issue + "\n" + "\n".join((state.get("backup") or {}).get("missing", [])[:4]))
+            return
+        heads = {c["row_key"]: sorted(h["event_id"] for h in c["heads"] if not h["needs_summary"])
+                 for c in state.get("conflicts", [])}
+        if (state["unsent"] or not state.get("review_token") or state.get("model") != offer["model"]
+                or state.get("selection_digest") != offer["selection_digest"]
+                or any(heads.get(k) != ids for k, ids in offer["choices"].items())):
+            self.show_issue("本机与平台候选项或机型不一致，请核对 SN、轴数并重新同步完整原件。")
+            return
+        dialog = LedgerDecisionDialog(state, self.window())
+        accepted = dialog.exec() == QDialog.DialogCode.Accepted
+        dialog.deleteLater()
+        if not accepted:
+            self.status.setText("未保存判定。原记录已保留，可再次点击同步核对。")
+            return
+        if self.ledger is not state or self.selected_sn() != state["sn"]:
+            self.show_issue("样品或账号已变化，请重新同步。")
+            return
+        def confirmed(reply):
+            current = reply.get("ledger") or {}
+            if current.get("decision_review") or current.get("model_unresolved"):
+                self.show_ledger(reply)
+                self.show_issue("判定后仍有待核对的记录，请重新同步查看最新依据。")
+                return
+            done(reply)
+        self._request("ledger_sync", {"sn": state["sn"], "review_token": state["review_token"],
+                                     "ledger_decision": dialog.decision()}, confirmed)
+
+    def _show_blockers(self, ledger):
+        reasons = [f"{item['row_key']}  {item.get('reason') or '存在结论冲突'}"
+                   for item in ledger["readiness"]["hard_blockers"]]
+        for index, row in enumerate(self._rows):
+            if row.get("conflict"):
+                self.table.setCurrentCell(index, 0)
+                break
+        self.show_issue(f"待裁决 {len(reasons)} 项\n" + "\n".join(reasons)
+                        + "\n请核对选中项目的实测时间、来源及原件，再同步。")
+
     def _review(self, value):
         self.show_ledger(value)
         ledger = self.ledger
         if ledger.get("upload_allowed") is False:
-            self.status.setText("当前版本只允许读取台账，请先完成软件更新，再补传本机记录。")
+            self.show_issue("当前版本只允许读取台账，请先完成软件更新，再补传本机记录。")
             return
         if ledger.get("problems"):
-            self.status.setText("，".join(ledger["problems"]))
+            self.show_issue("，".join(ledger["problems"]))
             return
         if ledger["unsent"]:
-            self.status.setText(f"仍有 {ledger['unsent']} 条记录未上传平台，请联网后重试。")
+            self.show_issue(f"仍有 {ledger['unsent']} 条记录未上传平台，请联网后重试。")
             return
         if ledger["cycle_state"] == "CLOSED":
-            self.status.setText("该 SN 最近一轮测试已关闭；返修复测须由测试管理员在平台开启新轮次。")
+            self.show_issue("该 SN 最近一轮测试已关闭；返修复测须由测试管理员在平台开启新轮次。")
             return
         if ledger["readiness"]["hard_blockers"]:
-            reasons = [item.get("reason") or item["row_key"] + " 存在结论冲突" for item in ledger["readiness"]["hard_blockers"]]
-            self.status.setText(self.status.text() + "\n" + "；".join(reasons))
-            for index, row in enumerate(self._rows):
-                if row.get("conflict"):
-                    self.table.setCurrentCell(index, 0)
-                    break
+            self._show_blockers(ledger)
             return
         if not ledger.get("review_token"):
-            self.status.setText("提交核对信息已失效，请重新同步台账。")
+            self.show_issue("提交核对信息已失效，请重新同步台账。")
             return
         if issue := submission_issue(ledger, ledger.get("backup")):
-            self.status.setText(issue)
+            self.show_issue(issue)
             return
         decision = self._ask(ledger)
         if decision is None:
@@ -396,16 +664,29 @@ class LedgerPanel(QWidget):
             return
         payload = {"sn": ledger["sn"], "acknowledged_rows": acknowledged, "note": note,
                    "tester_name": tester, "report_uploader": uploader, "review_token": ledger["review_token"]}
+        self.submission_draft = (self._draft_key(ledger), tester, uploader, note)
         self._request("ledger_final_submit", payload, self._submitted)
+
+    @staticmethod
+    def _draft_key(ledger):
+        return tuple(ledger.get(k) for k in ("sn", "cycle_id", "identity_digest", "basis_digest", "selection_digest"))
 
     def _ask_dialog(self, ledger):
         dialog = LedgerReminderDialog(ledger, self)
+        if self.submission_draft and self.submission_draft[0] == self._draft_key(ledger):
+            _, tester, uploader, note = self.submission_draft
+            dialog.tester.setText(tester)
+            dialog.uploader.setText(uploader)
+            dialog.note.setPlainText(note)
         if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog.deleteLater()
             return None
+        dialog.deleteLater()
         return (dialog.acknowledged(), dialog.note_text(),
                 dialog.tester.text().strip(), dialog.uploader.text().strip())
 
     def _submitted(self, value):
+        self.submission_draft = None
         receipt = value.get("receipt") or {}
         if value.get("ledger"):
             self.show_ledger(value)
@@ -544,7 +825,7 @@ class LedgerPanel(QWidget):
                     continue
                 seen.add(record["measurement_id"])
                 lines.append(f"{record['code']} · {record['saved']} · {outcome(record)} · {describe(record)}")
-        self.inspection.setPlainText("平台归档历史（只读，未导入本机本轮实测）\n" + "\n".join(lines))
+        self.inspection.setPlainText("平台归档历史（只读，已取回原件见本机结果）\n" + "\n".join(lines))
         self.inspection.setVisible(bool(lines))
         robot = (ledger.get("last_sync") or {}).get("robot") or {}
         parts = [ledger["cycle_id"], ledger.get("model") or "机型待核对",
@@ -560,6 +841,12 @@ class LedgerPanel(QWidget):
         if robot:
             parts.append(ROBOT_STATES.get(robot.get("state"), robot.get("state", "")))
         problems = list(ledger.get("problems") or ())
+        if ledger.get("recovered"):
+            parts.append(f"历史恢复完成，已校验 {ledger['recovered']} 份文件")
+        if move := ledger.get("transfer"):
+            parts.append(f"本次拉取台账 {move['pulled']} 条，上传 {move['uploaded']} 条，本机新增运动片段 {move['segments']} 段")
+        if ledger.get("reimage_notice"):
+            parts.append(ledger["reimage_notice"])
         if ledger.get("summary_issue"):
             problems.append(ledger["summary_issue"])
         backup = ledger.get("backup")

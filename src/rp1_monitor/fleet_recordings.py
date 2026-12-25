@@ -25,6 +25,7 @@ class FleetRecorder:
         self._allow_sqlite = allow_sqlite
         self._store = store
         self.recorders = {}
+        self.upgrading = set()
         self._known = set()
         self._legacy_robot_id = None
         self.legacy = Recorder(
@@ -164,6 +165,8 @@ class FleetRecorder:
 
     def start(self, query):
         with self.lock:
+            if query.robot_id in self.upgrading:
+                raise ValueError("采集端正在更新，恢复连接后再开始记录")
             if self._closed:
                 raise ValueError("记录后台正在退出，请稍后重试")
             recorder = self.recorders.get(query.robot_id)

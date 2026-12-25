@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -26,6 +27,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from . import factory_ledger as core
+from . import ledger_progress as progress
 from .collector_runtime import board_rank
 from .deploy_policy import station_headers
 from .factory_client import _local_url
@@ -94,8 +96,9 @@ def _ms(stamp):
 
 
 def ensure(store):
+    from . import reimage
     with store.lock:
-        store.db.executescript(SCHEMA)
+        store.db.executescript(SCHEMA + reimage.SCHEMA)
 
 
 def model_of(store, sn):
@@ -235,6 +238,12 @@ def record_entries(store, sn, entries, *, origin, operator, seen_ids=None):
             continue
         states = core.project(events, cycle_id)
         row = entry["row"]
+        if entry["row_key"].split("/")[0] in {"SYS-009", "SYS-010", "SYS-011"}:
+            with store.lock:
+                stable = store.db.execute("SELECT value FROM ledger_meta WHERE key=?",
+                    ("motion-history:" + cycle_id + ":" + entry["record_id"],)).fetchone()
+            if stable and stable[0] in known:
+                continue
         manual = row.get("source_kind") == "human"
         parents = core.head_ids(states[entry["row_key"]]) if entry["row_key"] in states else []
         legacy_id = legacy_motor_id(entry)
@@ -299,6 +308,17 @@ def robot_archive(store, sn):
     return dict(zip(("robot_id", "archive_id", "os_instance_id", "hw_fingerprint"), row)) if row else None
 
 
+def hardware_mismatch(store, sn, robot, result):
+    """A wiped archive must not erase this desk's last verified hardware binding."""
+    header = result.get("header") or {}
+    with store.lock:
+        cached = store.db.execute("SELECT value FROM ledger_meta WHERE key=?", ("controller:" + sn,)).fetchone()
+    identities = (header, robot_archive(store, sn) or {}, json.loads(cached[0]) if cached else {})
+    return any((x.get("robot_id") and x["robot_id"] != robot)
+               or (x.get("hw_fingerprint") and x["hw_fingerprint"] != result.get("hw_fingerprint"))
+               for x in identities)
+
+
 def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=station_ledger):
     """Union this desktop's events with the robot archive; return what happened for the UI."""
     ensure(store)
@@ -315,9 +335,8 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
     if header and header.get("sn") != sn:
         raise LedgerSyncError("ledger_identity_stale", f"机器人档案 SN 为 {header.get('sn')}，当前样品为 {sn}。"
                               "请按铭牌核对。可在本机历史中按原 SN 查看记录。")
-    if (header and header.get("hw_fingerprint") and result.get("hw_fingerprint")
-            and header["hw_fingerprint"] != result["hw_fingerprint"]):
-        raise LedgerSyncError("ledger_identity_stale", "机器人档案与当前主控硬件不一致，请核对铭牌及主控更换记录。")
+    if hardware_mismatch(store, sn, robot_id, result):
+        raise LedgerSyncError("ledger_identity_stale", "主控身份变化或缺失，已暂停回写。请登录量产平台，点击同步核对整机铭牌。")
     newer = max((core.parse_cycle(c)[1] for c in result.get("cycles", ()) if c.startswith(sn + "#")), default=0)
     if newer > core.parse_cycle(cycle_id)[1]:
         # Another desktop already tests a reopened cycle; learn its opening time from the platform first.
@@ -386,6 +405,25 @@ def bind_robot(store, context, sn, *, origin, reset=False, exchange=station_ledg
     _remember_archive(store, context["robot_id"], sn, result)
     remember_status(store, sn, "robot", {"state": "bound", "archive_id": result["header"]["archive_id"]})
     return result
+
+
+def complete_motor_copies(store, sn):
+    """Restore only a full copy whose legacy encoding matches an existing motor head."""
+    from .robot_result_sync import _entries, legacy_motor_id
+
+    cid = current_cycle(store, sn)[0]
+    events = [e for e in local_events(store, sn, cid) if e["row_key"] in ("SYS-003", "SYS-004")]
+    states = core.project(events, cid)
+    ids = {s["head"] for s in states.values() if s.get("head")}
+    short = {e["legacy_record_id"] for e in events if e["event_id"] in ids and e["legacy_record_id"]
+             and "摘要已截短" in str(e.get("summary"))}
+    if not short:
+        return []
+    identity = store.report_identity(sn) or {}
+    if identity.get("source_kind") != "ros2":
+        return []
+    entries = [entry for entry in _entries(store,sn,identity["robot_id"]) if legacy_motor_id(entry) in short]
+    return record_entries(store,sn,entries,origin=origin_of(store),operator="",seen_ids=ids)
 
 
 def record_local(store, sn, *, seen_ids=None, client=None):
@@ -467,6 +505,7 @@ def _conflict_head(event):
     row = row if isinstance(row, dict) else {}
     return {key: event[key] for key in ("event_id", "origin", "operator", "verdict", "hlc")} | {
         "observed_at": entry.get("observed_at") or "",
+        "tested_at": stamp.isoformat() if (stamp := core.actual_time(event)) else "",
         "actual_result": str(row.get("actual_result") or ""),
         "notes": str(row.get("notes") or ""),
         "needs_summary": event.get("summary") is None and bool(event.get("summary_sha256")),
@@ -479,7 +518,23 @@ def status(store, sn):
     cycle_id, state, _ = current_cycle(store, sn)
     events = local_events(store, sn, cycle_id)
     items = catalog(store, sn)
-    states = core.project(events, cycle_id)
+    from . import board_review
+    with store.lock:
+        row = store.db.execute("SELECT value FROM ledger_meta WHERE key=?", ("projection:" + cycle_id,)).fetchone()
+        meta = json.loads(row[0]) if row else {}
+        robot = meta.get("robot")
+        states = core.project(events, cycle_id, robot=robot, strict=meta.get("contract") == 1)
+        candidate = board_review.candidate(events, states)
+        if candidate:
+            verified = (meta.get("basis") == core.basis_digest(events, cycle_id)
+                        and candidate["event_id"] in meta.get("reviewed", []))
+            if not verified:
+                tables = {t: [dict(r) for r in store.db.execute(f"SELECT * FROM {t} WHERE sn=?", (sn,))]
+                          for t in ("board_assessments", "board_evidence", "report_edit_history",
+                                    "report_source_history", "report_edits", "robot_result_cache")}
+                verified = board_review.verified(core, candidate, states, tables, robot)
+            if verified:
+                states = core.project(events, cycle_id, reviewed=[candidate["event_id"]], robot=robot, strict=meta.get("contract") == 1)
     lines, overall = core.report_lines(items, states)
     with store.lock:
         unsent = store.db.execute("SELECT count(*) FROM ledger_events WHERE sample=? AND cycle_id=? AND on_backend=0",
@@ -487,7 +542,7 @@ def status(store, sn):
     by_id = {e["event_id"]: e for e in events}
     counts = Counter(e["row_key"] for e in events if e["kind"] != "void")
     # Include linked ancestors too. Older clients could link a re-upload to a newer test.
-    needed = [e["event_id"] for e in events if counts[e["row_key"]] > 1 and e["kind"] != "void"
+    needed = [e["event_id"] for e in events if (meta.get("contract") == 1 or counts[e["row_key"]] > 1) and e["kind"] != "void"
               and e["summary_sha256"] and e["summary"] is None]
     selected = {key: [s["head"], s["status"], s["verdict"], s.get("board_batch")] for key, s in states.items()}
     times = {key: stamp.isoformat() for key, s in states.items()
@@ -496,6 +551,8 @@ def status(store, sn):
     conflicts = []
     for block in core.readiness(items, states)["hard_blockers"]:
         heads = [by_id[key] for key in states[block["row_key"]]["frontier"]]
+        if len({e["verdict"] for e in heads}) == 1 and any(e["event_id"] in needed for e in heads):
+            continue  # Still blocked, awaiting original details instead of an operator decision.
         conflicts.append({**block, "heads": [_conflict_head(e) for e in heads]})
     for line in lines:
         head = by_id.get(line.get("head")) or {}
@@ -545,12 +602,54 @@ def _newer_receipt(candidate, previous):
         raise _invalid() from error
 
 
+def read_inventory(client, sn):
+    """Only reuse the exact event array. All mutable fields come from the current GET."""
+    path = BASE + quote(sn, safe="") + "?summaries=false"
+    scope = (getattr(client, "base_url", ""), getattr(client, "generation", None), sn)
+    cached = getattr(client, "_ledger_inventory", None)
+    enabled = os.getenv("RP1_LEDGER_DISABLE_INCREMENTAL") != "1"
+    if not enabled or not cached or cached[0] != scope:
+        cached = None
+    if cached:
+        path += f"&inventory_count={cached[3]}&inventory_digest={cached[1]}"
+    remote = client.call("GET", path)
+    progress.count("ledger_reads")
+    if not isinstance(remote, dict):
+        raise _invalid()
+    token = remote.get("inventory_digest")
+    if "inventory_prefix" in remote:
+        prefix = remote["inventory_prefix"]
+        if (not cached or type(prefix) is not int or prefix != cached[3] or not token
+                or not isinstance(remote.get("events"), list)):
+            raise _invalid()
+        remote = dict(remote, events=json.loads(cached[2]) + remote["events"])
+        progress.count("inventory_delta")
+    if remote.get("inventory_unchanged"):
+        if not cached or token != cached[1] or "events" in remote:
+            raise _invalid()
+        remote = dict(remote, events=json.loads(cached[2]))
+        progress.count("inventory_hits")
+    elif enabled and token is not None:
+        if not isinstance(remote.get("events"), list):
+            raise _invalid()
+        raw = core.canonical(remote["events"])
+        if token != core.sha256_hex(raw):
+            raise _invalid()
+        if hasattr(client, "__dict__"):
+            client._ledger_inventory = (scope, token, raw, len(remote["events"]))
+    return remote
+
+
 def _pull(store, client, sn):
-    remote = client.call("GET", BASE + quote(sn, safe="") + "?summaries=false")
+    remote = read_inventory(client, sn)
     if (not isinstance(remote, dict) or remote.get("sn") != sn
             or not isinstance(remote.get("cycle"), dict) or not isinstance(remote.get("events"), list)):
         raise _invalid()
     cycle = remote["cycle"]
+    known_robot = (remote.get("identity") or {}).get("robot_id")
+    local_robot = (store.report_identity(sn) or {}).get("robot_id")
+    if known_robot and local_robot and local_robot != known_robot:
+        raise LedgerSyncError("ledger_identity_stale", "该 SN 的本机机器人编号与平台不一致，已暂停合并。")
     cycle_id, n = cycle.get("cycle_id"), cycle.get("n")
     if (type(n) is not int or not 1 <= n <= 9999 or cycle_id != core.cycle_id_for(sn, n)
             or cycle.get("state") not in {"NEW", "OPEN", "SUBMITTED", "CLOSED"}):
@@ -582,7 +681,21 @@ def _pull(store, client, sn):
     remember_cycle(store, sn, cycle_id, cycle["state"], cycle.get("opened_at") if n > 1 else None, latest)
     save_events(store, events.values(), on_backend=True)
     # Reconcile against the actual inventory, including a platform restored from an earlier backup.
-    absent = [e["event_id"] for e in local_events(store, sn, cycle_id) if e["event_id"] not in events]
+    missing = set(remote.get("missing_summary_ids", []))
+    if not missing.issubset(events):
+        raise _invalid()
+    absent = [e["event_id"] for e in local_events(store, sn, cycle_id)
+              if e["event_id"] not in events or (e["event_id"] in missing and e["summary"] is not None)]
+    meta = dict(contract=remote.get("measurement_contract"), robot=(remote.get("identity") or {}).get("robot_id"),
+                reimage=remote.get("reimage_instance"), reviewed=remote.get("verified_reviews", []),
+                basis=remote.get("basis_digest"))
+    with store.lock, store.db:
+        store.db.execute("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)",
+                         ("projection:" + cycle_id, json.dumps(meta)))
+        if (remote.get("identity") or {}).get("hw_fingerprint"):
+            store.db.execute("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)",
+                             ("controller:" + sn, json.dumps({k: remote["identity"].get(k)
+                                                             for k in ("robot_id","hw_fingerprint")})))
     with store.lock, store.db:
         store.db.executemany("UPDATE ledger_events SET on_backend=0 WHERE event_id=?", [(i,) for i in absent])
     model = remote.get("model")
@@ -610,6 +723,8 @@ def restore_summaries(store, client, sn, cycle_id, *, event_ids=None):
     restored = 0
     for offset in range(0, len(wanted), 16):
         batch = wanted[offset:offset + 16]
+        progress.stage("summaries", f"核实实测摘要 {offset+1}–{offset+len(batch)}/{len(wanted)}")
+        progress.count("summary_requests")
         query = urlencode({"cycle": n, "summaries": "true", "summary_ids": batch}, doseq=True)
         reply = client.call("GET", BASE + quote(sn, safe="") + "?" + query)
         if reply.get("cycle_id") != cycle_id or not isinstance(reply.get("events"), list):
@@ -712,6 +827,14 @@ def _wireless_candidates(store, state, robot):
             return [], "cycle"
         batch = state.get("board_batch")
         selected = selected_rp002(store.db, sn, batch) if batch else None
+        if batch and not selected and cid == sn + "#1":
+            for (source,) in store.db.execute(
+                "SELECT source FROM sn_corrections WHERE target=? AND robot_id=?",
+                (sn, identity["robot_id"]),
+            ):
+                selected = selected_rp002(store.db, source, batch)
+                if selected:
+                    break
         image = None
         if selected:
             try:
@@ -737,12 +860,23 @@ def _wireless_review(store, state, robot, contract):
               for code in ("SYS-014", "SYS-015")}
     latest = {}
     if scope == "matched":
+        first = {}
         for item in records:
             row = item["record"]
-            latest.setdefault(row["code"], row["verdict"])
+            code = row["code"]
+            stamp = core.utc_time(row["saved"])
+            if code in first and first[code] == stamp:
+                state["problems"].append(code + " 多份不同无线原件实测时间相同，请核对或复测")
+                latest[code] = "待复核"
+            else:
+                first.setdefault(code, stamp)
+                latest.setdefault(code, row["verdict"])
     state["wireless_review"] = dict(enabled=enabled, scope=scope, counts=counts, latest=latest,
                                     summaries=sum(item["origin"] == "robot" for item in records),
                                     digest=ledger_evidence.digest(ledger_evidence.encode(records)))
+    if not state.get("comparison_ids"):
+        from . import reimage
+        reimage.describe(store, state, records)
     return records
 
 
@@ -755,7 +889,42 @@ def review_basis(state):
     return basis
 
 
-def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True, defer_comparison=False):
+def submit_decision(store, client, sn, owner, review, latest, decision):
+    """Commit one displayed choice set. Never sign or submit a report here."""
+    from . import ledger_evidence
+
+    expected, backup = review["basis"], review["backup"]
+    offer = latest.get("decision_review")
+    with store.lock:
+        changed = backup.get("tables_digest") != ledger_evidence.digest(
+            ledger_evidence.encode(ledger_evidence.read_rows(store, sn)))
+        current = status(store, sn)
+    if (changed or not offer or latest.get("cycle_state") not in ("OPEN", "SUBMITTED")
+            or not backup.get("complete") or backup.get("missing")
+            or current["unsent"] or current["comparison_ids"]
+            or offer != review.get("offer") or review_basis(latest) != expected
+            or current["basis_digest"] != expected["basis_digest"]
+            or current["selection_digest"] != offer["selection_digest"]
+            or expected["sn"] != sn or expected["model"] != offer["model"]
+            or decision.get("model") != offer["model"]):
+        raise LedgerSyncError("ledger_basis_stale", "判定期间本轮记录或原件已变化，请重新同步并核对。")
+    body = {k: expected[k] for k in ("basis_digest", "identity_digest", "selection_digest")}
+    body.update(backup_fingerprint=backup["fingerprint"], model=decision["model"],
+                choices=decision["choices"], reason=decision["reason"].strip())
+    _, n = core.parse_cycle(expected["cycle_id"])
+    key = hashlib.sha256(core.canonical([owner, sn, n, body])).hexdigest()
+    receipt = client.call("POST", f"{BASE}{quote(sn, safe='')}/cycles/{n}/decisions",
+                          payload=body, key="ledger-decision-" + key[:48])
+    if (not isinstance(receipt, dict) or receipt.get("sn") != sn
+            or receipt.get("cycle_id") != expected["cycle_id"] or receipt.get("model") != expected["model"]
+            or not isinstance(receipt.get("appended"), dict)
+            or receipt["appended"].keys() != decision["choices"].keys()
+            or not all(core.HEX64.fullmatch(str(i)) for i in receipt["appended"].values())):
+        raise _invalid()
+    return receipt
+
+
+def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True, defer_comparison=False, reading_back=False):
     """Pull the selected SN, verify identity, then require positive confirmation for every batch."""
     ensure(store)
     destination = getattr(client, "base_url", "")
@@ -765,6 +934,7 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
         if site and site[0] != destination:
             raise LedgerSyncError("ledger_site_changed", "该 SN 已同步到另一平台，请核对原连接地址，未转发本机记录。")
     awaiting = {e["event_id"] for e in local_events(store, sn, where=" AND on_backend=0 AND created_here=1")}
+    uploaded_events = 0
     remote = _pull(store, client, sn)
     if owner and any(e["event_id"] in awaiting for e in remote["events"]):
         # A prior POST may have been accepted while its receipt was lost.
@@ -781,10 +951,17 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
         problems.append("该 SN 最近一轮测试已关闭，返修复测须由测试管理员在平台开启新轮次")
     elif last_status(store, sn).get("robot", {}).get("state") in {"identity_conflict", "needs_identity"}:
         problems.append("机器人档案缺失或 SN 冲突。仅拉取台账，请核对铭牌并重新绑定后补传。")
+    elif reading_back:
+        pass
     elif not upload:
         problems.append("当前版本只读取台账，升级后可补传本机记录。")
     else:
+        previous = known
         known = _bind_before_upload(store, client, sn, known, station_id)
+        if remote.get("measurement_contract") == 1 and core.identity_digest(known) != core.identity_digest(previous):
+            remote = _pull(store, client, sn)
+            if remote["cycle"]["cycle_id"] != cycle_id or core.identity_digest(remote.get("identity")) != core.identity_digest(known):
+                raise LedgerSyncError("ledger_identity_stale", "平台轮次或档案已变化，请重新同步。")
         pending = local_events(store, sn, cycle_id, where=" AND on_backend=0")
         if any(e["summary"] is None and e["summary_sha256"] for e in pending):
             raise LedgerSyncError("ledger_summary_unavailable", "平台缺少本机曾同步的事件，请在原工位恢复完整摘要后重试。")
@@ -804,6 +981,7 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
                     or not core.HEX64.fullmatch(answer["basis_digest"])):
                 raise _invalid()
             # Read back the exact ids. A digest can also cover a concurrent station's events.
+            uploaded_events += answer["accepted"]
             remote = _pull(store, client, sn)
             if remote["cycle"]["cycle_id"] != cycle_id or not ids.issubset(e["event_id"] for e in remote["events"]):
                 raise _invalid()
@@ -823,6 +1001,17 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
         "unified_submission_contract": remote.get("unified_submission_contract"),
         "identity_digest": core.identity_digest(known),
         "catalog_digest": core.catalog_digest(model_of(store, sn), items)}
+    result["measurement_contract"] = remote.get("measurement_contract")
+    result["controller_check_contract"] = remote.get("controller_check_contract")
+    result["correction_contract"] = remote.get("correction_contract")
+    result["corrected_sources"] = remote.get("corrected_sources", [])
+    result["uploaded_events"] = uploaded_events
+    result["identity"] = known
+    result["reimage_instance"] = remote.get("reimage_instance")
+    result["decision_review"] = remote.get("decision_review")
+    result["decided_heads"] = remote.get("decided_heads", {})
+    result["model_unresolved"] = (remote.get("unified_submission_contract") == 1
+                                  and "model" in remote and not remote["model"] and bool(remote["event_count"]))
     result["wireless_robot"] = known.get("robot_id")
     _wireless_review(store, result, result["wireless_robot"], remote.get("wireless_report_contract"))
     if result["comparison_ids"] and not defer_comparison:
@@ -850,6 +1039,8 @@ def local_review_issue(store, state):
             return reason
     effective = {r["row_key"]: r["original"] for r in state["rows"] if r["applicable"]}
     effective.update(state["subitem_verdicts"])
+    decided = {line["row_key"] for line in state["rows"] if line.get("head")
+               and state.get("decided_heads", {}).get(line["row_key"]) == line["head"]}
     with store.lock:
         opened = current_cycle(store, sn)[2]
         if not opened:
@@ -872,11 +1063,11 @@ def local_review_issue(store, state):
         if (parent.get("board_batch") and not older(parent)
                 and (not opened or _ms(parent["board_assessed_at"]) >= _ms(opened))
                 and (parent["board_batch"] != state.get("board_batch")
-                     or parent["verdict"] != effective.get("SYS-001")
+                     or ("SYS-001" not in decided and parent["verdict"] != effective.get("SYS-001"))
                      or any(r["verdict"] != effective.get(r["row_key"], "未测试") for r in rows
                             if r["row_key"] in core.BOARD_ROWS))):
             return "SYS-001 本机自检批次或结论与台账不同，请核对本轮时间、17 项明细并重新同步。"
-        keys = [r["row_key"] for r in rows if r["row_key"] in edits and r["edited"] and not older(r)
+        keys = [r["row_key"] for r in rows if r["row_key"] in edits - decided and r["edited"] and not older(r)
                 and r["verdict"] != r["original_verdict"] and r["verdict"] != effective.get(r["row_key"])]
     if keys:
         return f"{'、'.join(keys)} 本机改判与本轮台账不同，请核对最新记录后再提交。"
@@ -947,6 +1138,8 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
     if current["unsent"]:
         raise LedgerSyncError("ledger_unsent", f"仍有 {current['unsent']} 条记录未上传平台，请联网后重试")
     current = restore_conflict_summaries(store, client, current)
+    if current.get("reimage_blocker"):
+        raise LedgerSyncError("ledger_reimage_required", current["reimage_blocker"])
     if expected is not None and review_basis(current) != expected:
         raise LedgerSyncError("ledger_basis_stale", "确认期间测试记录、无线关联、机型或机器人身份发生变化，请同步后重新确认。")
     if current["readiness"]["hard_blockers"]:
@@ -980,6 +1173,8 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
             "catalog_digest": current["catalog_digest"], "identity_digest": current["identity_digest"],
             "backup_fingerprint": backup["fingerprint"], "tester_name": tester.strip(),
             "report_uploader": uploader.strip(), "acknowledged_rows": sorted(acknowledged), "ack_note": note}
+    if current.get("measurement_contract") == 1:
+        body["selection_digest"] = current["selection_digest"]
     body.update(wireless)
     if station_id:
         body["station_id"] = station_id

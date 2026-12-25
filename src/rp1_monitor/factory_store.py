@@ -89,9 +89,15 @@ def latest_board_assessment(db, sn, *, exclude=None):
     """Imported assessments retain their original workstation clock, regardless of rowid."""
     rows = db.execute("SELECT sha256,json_extract(payload,'$.assessed_at') FROM board_assessments "
                       "WHERE sn=? ORDER BY sequence DESC", (sn,))
-    best = max((r for r in rows if r[0] != exclude),
-               key=lambda r: utc_time(r[1]) or datetime.min.replace(tzinfo=timezone.utc), default=None)
-    if best:
+    candidates = [(utc_time(r[1]), r[0]) for r in rows if r[0] != exclude]
+    if any(stamp is None for stamp, _ in candidates):
+        raise ValueError("自检原件缺少有效判定时间，请核对原件")
+    if candidates:
+        latest = max(stamp for stamp, _ in candidates)
+        ids = {batch for stamp, batch in candidates if stamp == latest}
+        if len(ids) != 1:
+            raise ValueError("不同自检批次判定时间相同，请核对原件")
+        best = (ids.pop(),)
         return db.execute("SELECT payload,sha256 FROM board_assessments WHERE sn=? AND sha256=?",
                           (sn, best[0])).fetchone()
 
@@ -636,6 +642,8 @@ class FactoryStore:
             CREATE TABLE IF NOT EXISTS robot_result_cache (
                 sn TEXT NOT NULL, row_key TEXT NOT NULL, observed_at TEXT NOT NULL,
                 record_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(sn,row_key));
+            CREATE TABLE IF NOT EXISTS sn_corrections (
+                source TEXT PRIMARY KEY, target TEXT NOT NULL, robot_id TEXT NOT NULL, proof TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS robot_sample_binding (
                 sample_id TEXT PRIMARY KEY, robot_id TEXT NOT NULL, synced_generation INTEGER);
             CREATE TABLE IF NOT EXISTS sn_models (
@@ -791,7 +799,8 @@ class FactoryStore:
     def list_segments(self, sn):
         sn = _sn(sn)
         with self.lock:
-            rows = self.db.execute("SELECT * FROM segments WHERE sn=? ORDER BY imported_at,segment_id", (sn,)).fetchall()
+            rows = self.db.execute("""SELECT * FROM segments WHERE sn=? OR sn IN
+                (SELECT source FROM sn_corrections WHERE target=?) ORDER BY imported_at,segment_id""", (sn,sn)).fetchall()
             return sorted(({**json.loads(row["manifest"]), "imported_at": row["imported_at"]} for row in rows),
                           key=_result_order)
 
@@ -925,8 +934,10 @@ class FactoryStore:
         with self.lock, self.db:
             self._check_identity(sn, robot, "ros2")
             self.db.execute("INSERT OR IGNORE INTO manual_sample_origin VALUES(?,?,?)", (sn, robot, "ros2"))
-            self.db.execute("INSERT INTO wifi_tests(sn,payload,sha256) VALUES(?,?,?)",
-                            (sn, payload, hashlib.sha256(payload.encode()).hexdigest()))
+            from . import reimage
+            sha = hashlib.sha256(payload.encode()).hexdigest()
+            self.db.execute("INSERT INTO wifi_tests(sn,payload,sha256) VALUES(?,?,?)", (sn, payload, sha))
+            reimage.record(self, sn, robot, data["code"], sha)
 
     def wifi_history(self, sn, *, local_only=False):
         from .inspection import wireless_order, wireless_summary
@@ -1587,11 +1598,14 @@ class FactoryStore:
             assessment["batch_id"] = batch_id
             digest = hashlib.sha256(_json(assessment).encode()).hexdigest()
             assessment["assessed_at"] = _now()
-            self.db.execute("INSERT OR IGNORE INTO board_assessments(sn,sha256,payload) VALUES(?,?,?)", (sn, digest, _json(assessment)))
+            inserted = self.db.execute("INSERT OR IGNORE INTO board_assessments(sn,sha256,payload) VALUES(?,?,?)", (sn, digest, _json(assessment)))
+            if inserted.rowcount and batch_id and source_kind == "ros2":
+                from . import reimage
+                reimage.record(self, sn, robot_id, "SYS-001", digest)
             return self.board_snapshot(sn)
 
     def review_full_board(self, sn, *, confirmed=None):
-        """Preview or explicitly reselect one intact local run. Never union two runs."""
+        """Inspect a historical run without promoting it to a newer assessment."""
         from . import ledger_sync
         from .factory_ledger import BOARD_GROUP
 
@@ -1651,18 +1665,7 @@ class FactoryStore:
                 return selection
             if selection != confirmed:
                 raise ValueError("复核期间 SN 或批次已变化，请重新查看。")
-            now = _now()
-            if datetime.fromisoformat(now) <= max(stamp, datetime.fromisoformat(selection["partial_time"])):
-                raise ValueError("电脑时间未晚于已保存的判定，请先核对两台工位的系统时钟。")
-            # A review changes the assessment identity, never the measurements,
-            # run ID, report timestamps, or original human decision.
-            assessment = dict(frozen, review_of=selection)
-            del assessment["assessed_at"]
-            digest = hashlib.sha256(_json(assessment).encode()).hexdigest()
-            assessment["assessed_at"] = now
-            self.db.execute("INSERT INTO board_assessments(sn,sha256,payload) VALUES(?,?,?)",
-                            (sn, digest, _json(assessment)))
-            return self.board_snapshot(sn)
+            raise ValueError("完整批次仅供历史核对，不能代替最新自检。请补齐本批次或重测整轮。")
 
     def board_snapshot(self, sn, *, assessment_hash=None):
         sn = _sn(sn)
@@ -1907,11 +1910,17 @@ class FactoryStore:
                     answer[-1].update(status="not_applicable", completed=False)
             return answer
 
+    def canonical_sn(self, sn):
+        with self.lock:
+            row = self.db.execute("SELECT target FROM sn_corrections WHERE source=?", (sn,)).fetchone()
+            return row[0] if row else sn
+
     def sample_ids(self):
         """The SN picker must not reconstruct every historical test."""
         with self.lock:
             rows = self.db.execute("SELECT sample_id AS sn FROM robot_sample_binding UNION SELECT sn FROM segments UNION SELECT sn FROM results UNION SELECT sn FROM attachments UNION SELECT sn FROM board_snapshots UNION SELECT sn FROM calibration_checks UNION SELECT sn FROM light_observations UNION SELECT sn FROM sn_models UNION SELECT sn FROM functional_checks UNION SELECT sn FROM soc_observations UNION SELECT sn FROM estop_pairing_checks UNION SELECT sn FROM dexhand_checks ORDER BY sn").fetchall()
-            return [row["sn"] for row in rows]
+            retired = {r[0] for r in self.db.execute("SELECT source FROM sn_corrections")}
+            return [row["sn"] for row in rows if row["sn"] not in retired]
 
     def roster(self):
         with self.lock:

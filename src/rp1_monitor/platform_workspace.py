@@ -302,7 +302,7 @@ class NativePlatformService:
             return {name: self.client.call("GET", f"/api/v1/setup/{name}") for name in ("catalog", "campaigns", "options")}
         if action == "contexts":
             return {"items": self.client.call("GET", f"/api/v1/setup/campaigns/{uid(p['campaign_id'])}/contexts")}
-        if action in {"ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup", "ledger_restore", "ledger_find", "ledger_recover"}:
+        if action in {"ledger_probe", "ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup", "ledger_restore", "ledger_find", "ledger_recover"}:
             return self._ledger(action, p)
         if action == "factory_results":
             return self._listing("/api/v1/factory/robot-result-archives", p, {"source_id", "robot_id", "serial_number", "status", "before", "limit"})
@@ -398,6 +398,7 @@ class NativePlatformService:
         if self.session().get("system") != "MFG":
             raise NativePlatformError("factory_mfg_only")
         from . import ledger_evidence
+        from . import ledger_progress as progress
         if action == "ledger_find":
             self._require("can_submit_factory")
             return ledger_evidence.search(self.client, p["term"])
@@ -414,6 +415,8 @@ class NativePlatformService:
             binding = (owner, self.client.base_url, self.session()["generation"], sn)
             try:
                 ledger_sync.ensure(store)
+                if action == "ledger_probe":
+                    return {"probe": ledger_evidence.probe(store, self.client, sn)}
                 if action == "ledger_recover":
                     self._ledger_review = None
                     try:
@@ -434,24 +437,91 @@ class NativePlatformService:
                 cycle = ledger_sync.current_cycle(store, sn)[0]
                 seen = {e["event_id"] for e in ledger_sync.local_events(store, sn, cycle)}
                 # A read failure stops the operation before converting or sending local rows.
+                progress.stage("read", "正在核对机器人身份、轮次和平台台账")
                 latest = ledger_sync.sync_backend(store, self.client, sn, owner=owner, upload=False)
+                pulled_events = sum(e["event_id"] not in seen for e in
+                                    ledger_sync.local_events(store, sn, latest["cycle_id"]))
+                if action == "ledger_sync":
+                    pending = self._ledger_review if p.get("ledger_decision") is not None else None
+                    self._ledger_review = None
+                    allowed = not self.upload_refused and (not self.update_check or self.update_check.upload_allowed)
+                    if p.get("ledger_decision") is not None and (not allowed or not pending
+                            or pending["binding"] != binding or pending["token"] != p.get("review_token")):
+                        raise NativePlatformError("ledger_basis_stale")
+                    context = p.get("live_controller")
+                    if p.get("controller_confirmation") and (not context or not allowed):
+                        raise ledger_sync.LedgerSyncError("ledger_identity_stale", "连接或上传权限变化，请重新核对。")
+                    if context and allowed and latest["cycle_state"] != "CLOSED":
+                        from .controller_review import inspect_controller
+                        from .sn_correction import inspect_serial
+                        try:
+                            live = ledger_sync.station_ledger(context, {"op":"read", "cycle_id":latest["cycle_id"]})
+                            serial = inspect_serial(store, self.client, latest, context, binding,
+                                                    p.get("controller_confirmation"), p.get("observer"), live=live)
+                            if serial:
+                                return serial
+                            check = inspect_controller(store, self.client, latest, context, binding,
+                                                       p.get("controller_confirmation"), live=live)
+                        except ledger_sync.LedgerSyncError:
+                            raise
+                        except (OSError, ValueError) as exc:
+                            raise ledger_sync.LedgerSyncError("ledger_identity_stale",
+                                "无法核对实时主控身份，请检查采集连接并重新同步。") from exc
+                        if check:
+                            return {"identity_check": check}
+                    if (ledger_sync.last_status(store, sn).get("robot", {}).get("state")
+                            in {"identity_conflict", "needs_identity", "cycle_behind"}):
+                        raise ledger_sync.LedgerSyncError("ledger_identity_stale",
+                            "机器人身份或轮次待核对。请连接对应实机、核对铭牌 SN 后点击同步。")
+                before_segments = {s["segment_id"] for s in store.list_segments(sn)}
                 if action == "ledger_sync" and p.get("observer") and latest["cycle_state"] != "CLOSED":
                     try:
                         ledger_evidence.guard_cycle(store, sn, ledger_sync.current_cycle(store, sn)[0])
+                        progress.stage("robot", "正在核对机器人原始日志")
                         observer_issues = ledger_evidence.collect_robot(store, sn, p["observer"])
                     except (ValueError, OSError):
                         observer_issues = [ledger_evidence.incident("未核对机器人记录，请确认采集连接和样品身份")]
                 if latest["cycle_state"] != "CLOSED":
+                    progress.stage("local", "正在核对本机记录和人工修改")
                     ledger_sync.record_local(store, sn, seen_ids=seen, client=self.client)
                 if action == "ledger_sync":
-                    self._ledger_review = None
-                    allowed = not self.upload_refused and (not self.update_check or self.update_check.upload_allowed)
+                    if pending:
+                        if observer_issues:
+                            raise ledger_sync.LedgerSyncError("ledger_basis_stale", "机器人原件待核对，请重新同步。")
+                        progress.stage("events", "正在保存判定并重新读取本轮记录")
+                        ledger_sync.submit_decision(store, self.client, sn, owner, pending, latest, p["ledger_decision"])
                     try:
+                        progress.stage("events", "正在同步新增实测和人工结论")
                         state = ledger_sync.sync_backend(store, self.client, sn, owner=owner, upload=allowed,
                                                          defer_comparison=True)
                     except (BridgeError, ledger_sync.LedgerSyncError) as exc:
                         ledger_sync.remember_status(store, sn, "platform", {"state": "error", "code": exc.code})
                         raise
+                    uploaded_events = state.get("uploaded_events", 0)
+                    recovery = {}
+                    checked = None
+                    if (allowed and state.get("measurement_contract") == 1 and state.get("backup_contract") == 1
+                            and state["cycle_state"] in ("OPEN", "SUBMITTED") and not observer_issues
+                            and not state["problems"]):
+                        try:
+                            preview = {r["row_key"]: (r["original"] if r["applicable"] else "不适用")
+                                       for r in state["rows"]} if not state.get("comparison_ids") else {}
+                            progress.stage("inventory", "核对历史原件清单", preview)
+                            checked = []
+                            recovery = ledger_evidence.automatic(store, self.client, sn, state, owner, checked=checked)
+                            if recovery.get("recovery_notes"):
+                                checked = None
+                            if recovery:
+                                completed = ledger_sync.complete_motor_copies(store, sn)
+                                state = ledger_sync.sync_backend(store, self.client, sn, owner=owner,
+                                                                 reading_back=not completed, defer_comparison=True)
+                                uploaded_events += state.get("uploaded_events", 0)
+                                state.update(recovery)
+                        except (ValueError, OSError, BridgeError) as exc:
+                            state["problems"].append(str(exc) if isinstance(exc, ValueError) else
+                                                     ledger_evidence.incident("历史原件取回中断，已保留本机记录，请重新同步"))
+                    state["transfer"] = dict(pulled=pulled_events, uploaded=uploaded_events,
+                        segments=len({s["segment_id"] for s in store.list_segments(sn)} - before_segments))
                     status = {"state": "synced" if allowed and not state["problems"] else "read_only",
                               "problems": state["problems"]}
                     ledger_sync.remember_status(store, sn, "platform", status)
@@ -467,7 +537,8 @@ class NativePlatformService:
                         state["summary_issue"] = ledger_evidence.incident(exc.message)
                     if allowed:
                         try:
-                            backup = ledger_evidence.sync(store, self.client, sn, state, owner, observer_issues)
+                            progress.stage("prepare", "正在校验原件并准备备份")
+                            backup = ledger_evidence.sync(store, self.client, sn, state, owner, observer_issues, checked=checked)
                         except Exception as exc:
                             reason = getattr(exc, "message", "") or (str(exc) if isinstance(exc,ValueError) else
                                      "原件传输中断，请检查网络、本机文件及剩余空间，重新同步")
@@ -475,6 +546,10 @@ class NativePlatformService:
                         backup["observer"] = bool(p.get("observer"))
                         ledger_sync.remember_status(store, sn, "backup", backup)
                         state["backup"] = backup
+                    if state.get("reimage_blocker"):
+                        state["problems"].append(state["reimage_blocker"])
+                    state["problems"].extend(state.get("recovery_notes", []))
+                    progress.stage("review", "正在核对本轮结论和补测项目")
                     state["last_sync"] = ledger_sync.last_status(store, sn)
                     if not state["problems"] and not state["readiness"]["hard_blockers"]:
                         issue = ledger_sync.local_review_issue(store, state)
@@ -484,6 +559,7 @@ class NativePlatformService:
                     state["archives"] = ledger_sync.local_archives(store, sn, owner, self.client.base_url)
                     state["review_token"] = uuid4().hex
                     self._ledger_review = {"binding": binding, "basis": ledger_sync.review_basis(state),
+                                           "offer": state.get("decision_review"),
                                            "token": state["review_token"], "backup": dict(state.get("backup") or {}),
                                            "archives": state["archives"]}
                     return {"ledger": state}

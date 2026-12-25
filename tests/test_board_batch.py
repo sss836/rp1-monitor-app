@@ -575,7 +575,7 @@ def test_cannot_reselect_unsafe_or_missing_originals(store, blocker):
     assert rows(store)["SYS-001"]["verdict"] != "通过"
 
 
-def test_wireless_follows_reviewed_batch_not_last_inserted_rp002(store):
+def test_wireless_follows_latest_rp002_even_after_inspecting_old_batch(store):
     from rp1_monitor.inspection import collect
     from rp1_monitor.wifi_device import image_key
 
@@ -589,29 +589,31 @@ def test_wireless_follows_reviewed_batch_not_last_inserted_rp002(store):
     capture(store, data, str(uuid4()))
     store.save_wifi(dict(code="SYS-014", sn=SN, robot_id="RP-1", source_kind="ros2", image=image_key(env),
                          environment=env, status="已测量", restored=True, gateway=dict(sent=5, received=5)))
-    capture(store, {"RP002": dict(original, report_id=str(uuid4()))}, str(uuid4()))
-    store.review_full_board(SN, confirmed=store.review_full_board(SN))
-    assert store.wifi_report_id(SN, "RP-1", image_key(env)) == original["report_id"]
+    recent = dict(original, report_id=str(uuid4()))
+    capture(store, {"RP002": recent}, str(uuid4()))
+    with pytest.raises(ValueError, match="仅供历史核对"):
+        store.review_full_board(SN, confirmed=store.review_full_board(SN))
+    assert store.wifi_report_id(SN, "RP-1", image_key(env)) == recent["report_id"]
     result = collect(store.db, SN, store.report_rows(SN))
-    assert result["report_id"] == original["report_id"]
+    assert result["report_id"] == recent["report_id"]
     assert result["measurements"][0]["verdict"] == "通过"
 
 
-def test_explicit_reselection_keeps_originals_and_requires_new_review(store):
+def test_historical_inspection_cannot_backdate_or_replace_partial_batch(store):
     full = complete_then_partial(store)
     choice = store.review_full_board(SN)
     assert choice["received"] == ["BMS_RECOVERY"]
-    assert store.board_snapshot(SN)["executed"] == 1
-    selected = store.review_full_board(SN, confirmed=choice)
-    assert selected["checks"] == full["checks"]
-    assert selected["assessment"]["batch_id"] == full["assessment"]["batch_id"]
-    assert selected["assessment"]["review_of"]["original"] == full["board_batch"]
-    assert len(selected["history"]) == 18
+    assert choice["original"] == full["board_batch"]
+    partial = store.board_snapshot(SN)
+    with pytest.raises(ValueError, match="仅供历史核对"):
+        store.review_full_board(SN, confirmed=choice)
+    assert store.board_snapshot(SN) == partial
+    assert len(partial["history"]) == 18
     assert rows(store)["SYS-001"]["verdict"] == "待复核"
-    store.save_report_edits(SN, [decision(rows(store)["SYS-001"])])
-    assert rows(store)["SYS-001"]["verdict"] == "通过"
+    with pytest.raises(ValueError):
+        store.save_report_edits(SN, [decision(rows(store)["SYS-001"])])
     ledger_sync.record_local(store, SN)
-    assert ledger_sync.status(store, SN)["board_batch"] == selected["board_batch"]
+    assert ledger_sync.status(store, SN)["board_batch"] == partial["board_batch"]
 
 
 def test_robot_only_bms_can_be_reviewed_against_complete_local_run(store, tmp_path, monkeypatch):
@@ -654,12 +656,12 @@ def test_robot_only_bms_can_be_reviewed_against_complete_local_run(store, tmp_pa
         while panel.busy and time.monotonic() < deadline:
             app.processEvents()
             time.sleep(.01)
-        assert button.isEnabled() and not wb.recover_board.isVisible(), panel.notice.text()
+        assert not button.isEnabled() and "仅供核对" in panel.notice.text()
         assert "待复核" in wb.status_labels["SYS-001"].text()
         assert store.board_snapshot(SN)["checks"] == full["checks"]
         with store.db:
             robot_result_sync._remember(store, SN, entries)
-        assert all(rows(store)[k]["verdict"] == "通过" for k in core.BOARD_ROWS)
+        assert sum(rows(store)[k]["verdict"] == "通过" for k in core.BOARD_ROWS) == 1
     finally:
         panel.shutdown()
         panel.close()

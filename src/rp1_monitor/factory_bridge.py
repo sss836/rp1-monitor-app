@@ -279,13 +279,14 @@ class RequestDeadline:
         for sock in sockets:
             self.close_socket(sock)
 
-    def finish(self):
+    def finish(self, *, keep=None):
         self.timer.cancel()
         self.timer.join()
         with self.lock:
             sockets, self.sockets = self.sockets, []
         for sock in sockets:
-            self.close_socket(sock)
+            if sock is not keep or self.expired.is_set():
+                self.close_socket(sock)
 
 
 def connect_with_deadline(address, timeout, source_address=None, *, deadline):
@@ -323,7 +324,7 @@ class DeadlineHTTPConnection(HTTPConnection):
         self.deadline = deadline
 
         def create_connection(address, timeout, source_address=None):
-            return connect_with_deadline(address, timeout, source_address, deadline=deadline)
+            return connect_with_deadline(address, timeout, source_address, deadline=self.deadline)
 
         self._create_connection = create_connection
 
@@ -338,7 +339,7 @@ class DeadlineHTTPSConnection(HTTPSConnection):
         self.deadline = deadline
 
         def create_connection(address, timeout, source_address=None):
-            return connect_with_deadline(address, timeout, source_address, deadline=deadline)
+            return connect_with_deadline(address, timeout, source_address, deadline=self.deadline)
 
         self._create_connection = create_connection
 

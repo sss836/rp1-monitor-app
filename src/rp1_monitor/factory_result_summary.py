@@ -994,11 +994,21 @@ def report_rows(store, sn, *, include_robot_inputs=False):
             row["edit_token"] = trace.edit_token(store.db, sn, row["row_key"])
             edit = edits.get(row["row_key"])
             if edit:
+                from .motion_merge import older_only
                 legacy = _LEGACY_MOTION_RULES.get(row["row_key"])
                 legacy_token = (hashlib.sha256(_json([sn, row["row_key"], dof, row["source_kind"],
                     inputs, *legacy]).encode()).hexdigest() if legacy else None)
-                if edit["source_token"] in {token, legacy_token}:
+                expanded = older_only(store, sn, row["row_key"], edit["source_token"], token, decision=True)
+                if edit["source_token"] in {token, legacy_token} or expanded:
                     fields = json.loads(edit["fields"])
+                    if expanded:
+                        from .motion_merge import snapshot
+                        prior = snapshot(store, sn, row["row_key"], edit["source_token"])
+                        # Saved forms include generated fields too. Display all added segments
+                        # unless the operator explicitly wrote their own description.
+                        for name in ("actual_result", "evidence"):
+                            if fields.get(name) == prior.get(name):
+                                fields.pop(name, None)
                     # Carry forward human edits only when the original evidence is identical.
                     if legacy and edit["source_token"] == legacy_token:
                         for field, old_value in zip(("criterion", "criterion_source"), legacy):

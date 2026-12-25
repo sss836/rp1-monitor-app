@@ -179,11 +179,13 @@ def _inactive(info):
     value = _api("/api/v1/factory/segments")
     if "active_segment_id" not in value:
         raise ValueError("无法确认采集端记录状态")
+    if value.get("fault") or any(s.get("state") == "recording" for s in value.get("segments", ())):
+        raise ValueError("机器人仍有活动记录或记录异常，请先核对状态")
     if value["active_segment_id"]:
         raise ValueError("机器人仍有活动测试记录，请在上位机结束记录后再停止或卸载")
 
 
-def _stop(root, *, check_active=True):
+def _stop(root, *, check_active=True, graceful_only=False):
     token = _process(root)
     if token is None:
         return
@@ -201,6 +203,8 @@ def _stop(root, *, check_active=True):
             return
         time.sleep(.1)
     if _process(root) == token:
+        if graceful_only:
+            raise ValueError("采集端未正常退出，自动更新已停止，请核对进程")
         os.kill(pid, signal.SIGKILL)
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline and _process(root) is not None:
@@ -500,7 +504,7 @@ if not (root.parent/'profile.json').exists():
     return _status(root)
 
 
-def _start(root):
+def _start(root, *, automatic=False):
     _owned(root)
     info, release = _current(root)
     existing = _process(root)
@@ -541,8 +545,45 @@ def _start(root):
             time.sleep(.25)
         raise ValueError("25 秒内未确认采集接口就绪，已回收本次新启动进程，请查看 observer.log")
     except BaseException:
-        _stop(root, check_active=False)
+        _stop(root, check_active=False, graceful_only=automatic)
         raise
+
+
+def _observer_version(value):
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:\+(\d{8})\.(\d+))?", str(value))
+    if not match:
+        raise ValueError("无法判断采集端版本先后，请人工核对")
+    return tuple(int(x or 0) for x in match.groups())
+
+
+def _upgrade_idle(root, home, request):
+    """Revalidate while holding the collector lock. Never clear the data directory."""
+    previous, _ = _current(root)
+    before = _status(root)
+    _, manifest = _bundle(home, request)
+    if (not before.get("running") or before["robot_id"] != request["robot_id"]
+            or before["sample_sn"] != request["expected_sn"]
+            or before["version"] != request["expected_version"]
+            or manifest["version"] != request["target_version"]
+            or _observer_version(manifest["version"]) <= _observer_version(before["version"])
+            or not _owns_listener(before["pid"])):
+        raise ValueError("采集版本、进程或机器人身份已变化，未更新")
+    _inactive(previous)
+    _stop(root, graceful_only=True)
+    try:
+        _install(root, home, request, update=True)
+        after = _start(root, automatic=True)
+        if (not after["running"] or after["sample_sn"] != before["sample_sn"]
+                or after["robot_id"] != before["robot_id"] or after["version"] != manifest["version"]
+                or after["bundle_sha256"] != request["bundle_sha256"]):
+            raise ValueError("采集端新实例身份或版本不一致")
+        return after
+    except Exception as error:
+        if _process(root):
+            raise ValueError("新实例状态不确定，未覆盖运行中的指针，请核对采集端") from error
+        _write(root / "installation.json", previous)
+        _start(root, automatic=True)
+        raise ValueError("采集端升级失败，已恢复原版本并重启：" + str(error)) from error
 
 
 # This archive is independent of removable collector releases, logs, and raw evidence.
@@ -924,11 +965,49 @@ def _wireless_archive(directory, path, request, header, installed_sn):
     return {"sn": sn, "robot_id": robot, "archive_id": header["archive_id"], "events": list(records.values())}
 
 
+def _review_serial(home, root, request, header, installed, hw, os_id, now):
+    from .wifi_archive import merge
+
+    robot = request["robot_id"]
+    source = _validate_sample_sn(request.get("source_sn"))
+    target = _validate_sample_sn(request.get("sn"))
+    if (not header or source == target or installed not in (source, target)
+            or header["sn"] not in (source, target) or not hw or not os_id
+            or hw != request.get("expected_hw_fingerprint") or os_id != request.get("expected_os_instance_id")
+            or (not request.get("review_archive_change") and (
+                header.get("hw_fingerprint") != hw or header.get("os_instance_id") != os_id))
+            or (header.get("last_submission") and header["sn"] == source)):
+        raise ValueError("实机身份或已签发记录不允许合并，请重新核对")
+    directory = _results_directory(home)
+    def snapshot(sn):
+        events = _ledger_events(directory, robot, sn)
+        if any(e["cycle_id"] != sn + "#1" for e in events.values()):
+            raise ValueError("机器人已有其他测试轮次，请人工核对")
+        raw = _private_bytes(_ledger_path(directory, robot, sn).with_suffix(".wireless.json"), _LEDGER_BYTES)
+        wifi = merge(sn, robot, json.loads(raw) if raw is not None else [])
+        return dict(events=list(events.values()), legacy_entries=_merge_latest(home, robot, sn, []),
+                    wireless=list(wifi.values()))
+    old, current = snapshot(source), snapshot(target)
+    proof = hashlib.sha256(_ledger_canonical([installed, header, old, current])).hexdigest()
+    if request["op"] == "correct_sn":
+        if proof != request.get("proof"):
+            raise ValueError("核对期间机器人记录已变化，请重新同步")
+        _inactive(_current(root)[0])
+        path = _sample_location(home, root, robot)
+        _write(path, {**_json(path), "sample_sn": target})
+        header = dict(header, sn=target, corrected_from=source, sn_bound_at=now,
+                      hw_fingerprint=hw, os_instance_id=os_id,
+                      sn_bound_by=str(request.get("bound_by") or "")[:128])
+        _publish_private(directory, directory / "identity.json", _latest_bytes(header))
+    return dict(robot_id=robot, header=header, proof=proof, source_sn=source, sn=target,
+                target_wireless=current["wireless"], target_events=current["events"], **old)
+
+
 def _factory_ledger(home, root, request):
     """Read, bind, append or note a submission in the schema 2 archive under the management lock."""
     robot_id = request["robot_id"]
     op = request.get("op", "read")
-    if op not in {"read", "bind", "append", "note_submission", "wireless"}:
+    if op not in {"read", "bind", "append", "note_submission", "wireless", "review_sn", "correct_sn"}:
         raise ValueError("不支持的机器人测试档案操作")
     directory = _results_directory(home)
     header = _ledger_header(directory, robot_id)
@@ -938,6 +1017,8 @@ def _factory_ledger(home, root, request):
     current_archive = header["archive_id"] if header else None
     if op != "read" and request.get("expected_archive_id") != current_archive:
         raise ValueError("机器人测试档案已被其他上位机更新，请重新读取后再操作")
+    if op in ("review_sn", "correct_sn"):
+        return _review_serial(home, root, request, header, installed_sn, hardware, os_instance, now)
     # The collector registration can change without changing the archive id. Check
     # it again under the same lock as the write, including a delayed first bind.
     if installed_sn and op != "read":
@@ -946,6 +1027,12 @@ def _factory_ledger(home, root, request):
             raise ValueError("采集端登记的 SN 与待写入档案不一致，请重新读取并核对")
     if op == "bind":
         sn = _validate_sample_sn(request.get("sn"))
+        if request.get("expected_hw_fingerprint") is not None and (
+                request["expected_hw_fingerprint"] != hardware
+                or request.get("expected_os_instance_id") != os_instance
+                or (installed_sn or (header or {}).get("sn")) != sn
+                or (header and header["sn"] != sn)):
+            raise ValueError("核对期间主控、系统或整机 SN 发生变化，请重新读取")
         reset = request.get("reset") is True or header is None
         same_sample = header is not None and header["sn"] == sn and not reset
         header = {
@@ -1207,7 +1294,7 @@ def _operate(request, *, _home=None):
     home = home.resolve(strict=True)
     root = _plain_parents(home / MANAGED, home)
     action = request.get("action")
-    if action not in {"status", "install", "update", "start", "stop", "uninstall", "set_sample_sn", "factory-latest",
+    if action not in {"status", "install", "update", "auto-update", "start", "stop", "uninstall", "set_sample_sn", "factory-latest",
                       "factory-ledger", "capture-deployment", "mtbf-journal"}:
         raise ValueError("不支持的采集端操作")
     selected = request.get("robot_id")
@@ -1248,8 +1335,13 @@ def _operate(request, *, _home=None):
             raise ValueError("另一个采集端管理操作正在进行，请稍后刷新状态") from exc
         if action == "capture-deployment":
             return _capture_deployment(home, root, request)
+        if action == "auto-update":
+            return _upgrade_idle(root, home, request)
         if action == "factory-latest":
-            return _factory_latest(home, root, request)
+            result = _factory_latest(home, root, request)
+            if request.get("include_version") and (root / "installation.json").exists():
+                result["observer_version"] = _current(root)[0].get("version")
+            return result
         if action == "factory-ledger":
             return _factory_ledger(home, root, request)
         if action == "mtbf-journal":

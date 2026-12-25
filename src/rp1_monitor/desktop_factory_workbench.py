@@ -705,6 +705,13 @@ class FactoryWorkbench(QWidget):
                 status, details = "待核对", issue
             elif recent:
                 status = wifi_verdict(recent) + (" · 机器人" if recent.get("robot_summary") else "")
+                from . import reimage
+                from .factory_ledger import utc_time
+                source = reimage.installation_source(self.host.store, session[0], recent.get("measurement_id"))
+                if source:
+                    status = ("需补测" if code == "SYS-014" and source != "刷机后实测" else status) + " · " + source
+                if sum(utc_time(x["saved"]) == utc_time(recent["saved"]) for x in matching) > 1:
+                    status = "待核对 · 同时存在多份记录"
                 details = history_text(recent, wifi)
                 if any(r["image"] != wifi for r in records):
                     details += "\n另有其他镜像的记录，可查看无线复测历史。"
@@ -756,11 +763,15 @@ class FactoryWorkbench(QWidget):
                    if row.get("level") != "子项" and self._rows_sn == self.host.sn}
         colors = {"通过": "#20815b", "不通过": "#b33b46", "待复核": "#986923", "中断": "#986923"}
         counts = dict(passed=0, failed=0, review=0, missing=0, simulated=0)
+        from . import reimage
+        origins = reimage.labels(self.host.store, self.host.sn, self._rows) if self.host.sn else {}
         for code, item in self.case_items.items():
             if code in WIFI_CASES:
                 continue
             row = by_code.get(code, {}) if self.host.sn else {}
             verdict = str(row.get("verdict") or "未测试")
+            if code == "SYS-001" and origins.get(code) == "历史自检，需补测":
+                verdict = "未测试"
             motor_issue = motor_detail_issue(code, row.get("actual_result"), verdict)
             if motor_issue and verdict == "通过":
                 verdict = "待复核"
@@ -776,6 +787,8 @@ class FactoryWorkbench(QWidget):
                 bucket = {"通过":"passed", "不通过":"failed", "未测试":"missing"}.get(verdict, "review")
                 counts["simulated" if simulated else bucket] += 1
             text = "未测" if verdict == "未测试" else verdict
+            if code in origins:
+                text += " · " + origins[code]
             if motor_issue:
                 text += " · 明细不全"
             elif row.get("edited") and verdict != row.get("original_verdict"):
