@@ -61,6 +61,19 @@ CREATE TABLE IF NOT EXISTS mtbf_auto_segments (
     plan_code TEXT NOT NULL, site TEXT NOT NULL, owner TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mtbf_start_intent (
     robot_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mtbf_taking(segment_id TEXT PRIMARY KEY,robot_id TEXT,site TEXT,owner TEXT,data TEXT);
+CREATE TABLE IF NOT EXISTS mtbf_hold(segment_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS mtbf_versions(owner TEXT,segment_id TEXT,id TEXT,data TEXT,PRIMARY KEY(owner,id));
+CREATE TABLE IF NOT EXISTS mtbf_conflicts(owner TEXT,segment_id TEXT,plan_code TEXT,serial TEXT,id TEXT,data TEXT,
+    PRIMARY KEY(owner,segment_id));
+CREATE TABLE IF NOT EXISTS mtbf_parts(segment_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mtbf_flow(id TEXT NOT NULL, segment_id TEXT NOT NULL, owner TEXT NOT NULL,
+    data TEXT NOT NULL, local INTEGER NOT NULL, synced INTEGER NOT NULL, PRIMARY KEY(id,owner));
+CREATE INDEX IF NOT EXISTS mtbf_flow_segment ON mtbf_flow(segment_id);
+CREATE TABLE IF NOT EXISTS mtbf_backups(owner TEXT, segment_id TEXT, digest TEXT,
+    PRIMARY KEY(owner, segment_id, digest));
+CREATE TABLE IF NOT EXISTS mtbf_stats(owner TEXT, plan_code TEXT, serial TEXT, data TEXT,
+    PRIMARY KEY(owner,plan_code,serial));
 CREATE TABLE IF NOT EXISTS mtbf_copies (
     identifier TEXT NOT NULL, digest TEXT NOT NULL, robot_id TEXT NOT NULL,
     kind TEXT NOT NULL, bytes INTEGER NOT NULL, path TEXT NOT NULL, copied_at TEXT NOT NULL,
@@ -155,7 +168,7 @@ class RobotMtbfClient(FactoryClient):
 
     def _run(self, value, segment_id=None):
         if (not isinstance(value, dict) or not isinstance(value.get("segment_id"), str)
-                or value.get("state") not in RUN_STATES or value.get("action") not in core.ACTIONS):
+                or value.get("state") not in RUN_STATES or value.get("action") not in (*core.ACTIONS, "PENDING")):
             raise FactoryClientError("采集端返回的MTBF运行段格式无效")
         self._check_identity(value)
         if segment_id is not None and value["segment_id"] != str(segment_id):
@@ -304,6 +317,17 @@ class RobotMtbfClient(FactoryClient):
             self._probe(client)
             result = self._json(client, "GET", RUNS_PATH)
             segments = result.get("segments")
+            while result.get("next_offset") is not None:
+                after=result["next_offset"]
+                if not isinstance(segments,list) or type(after) is not int or after!=len(segments) or not after:
+                    raise FactoryClientError("运行段分页异常")
+                following=self._json(client,"GET",RUNS_PATH+"?offset="+str(after))
+                if (following.get("snapshot")!=result.get("snapshot") or not following.get("segments")
+                        or following.get("active_segment_id")!=result.get("active_segment_id")):
+                    raise FactoryClientError("运行段已变化，请重新同步")
+                segments.extend(following["segments"])
+                result["confirmed"].update(following["confirmed"])
+                result["next_offset"]=following.get("next_offset")
             if not isinstance(segments, list):
                 raise FactoryClientError("采集端MTBF运行段列表格式无效")
             result["segments"] = [self._run(segment) for segment in segments]
@@ -312,7 +336,16 @@ class RobotMtbfClient(FactoryClient):
                 raise FactoryClientError("采集端MTBF运行段列表格式无效")
             return result
 
-    def start(self, run):
+    def task(self, task_id, body):
+        with self._client() as client:
+            self._probe(client)
+            if self.robot_id != body.get("robot_id") or self.source_kind != "ros2":
+                raise FactoryClientError("离线任务身份已变更", 409)
+            reply=self._json(client, "POST", "/api/v1/mtbf/sessions/" + str(UUID(task_id)),
+                              json=body, timeout=httpx.Timeout(10, read=SEAL_TIMEOUT))
+            return reply
+
+    def start(self, run, *, offline=False):
         try:
             body = start_request(run)
         except ValueError as exc:
@@ -320,7 +353,7 @@ class RobotMtbfClient(FactoryClient):
         with self._client() as client:
             self._probe(client)
             self._check_identity(body)
-            result = self._run(self._json(client, "POST", RUNS_PATH, json=body), body["segment_id"])
+            result = self._run(self._json(client, "POST", "/api/v1/mtbf/sessions" if offline else RUNS_PATH, json=body), body["segment_id"])
             if any(result.get(name) != value for name, value in body.items()):
                 raise FactoryClientError("采集端返回的计划、动作或场景与开始请求不一致", 409)
             return result
@@ -334,6 +367,8 @@ class RobotMtbfClient(FactoryClient):
             self._probe(client)
             if target is not None:
                 listing = self._json(client, "GET", RUNS_PATH)
+                if listing.get("next_offset") is not None:
+                    listing = self.runs()
                 try:
                     check_end({"robot_id": self.robot_id}, listing, target["plan_code"], identifier, target["sn"])
                 except MtbfSyncError as error:
@@ -391,10 +426,14 @@ def station_journal(context, body):
 
 def station_runs(context, body):
     # The local station responds only after streaming, hashing and fsync of the entire file.
-    timeout = 20
-    if body.get("op") == "save":
+    if body.get("op")=="start" and body["run"]["plan_code"] != mtbf_result.DAILY:
+        # A running pre-upgrade station must reject the new request, never create
+        # an ordinary transient segment when the user asked for reboot recovery.
+        body={**body, "offline_version":1}
+    timeout = 60 if body.get("op") == "start" else 20
+    if body.get("op") in ("save","task"):
         timeout = httpx.Timeout(20, read=None)
-    elif body.get("op") == "end":
+    elif body.get("op") in ("end", "task"):
         timeout = SEAL_TIMEOUT + 60
     return _station(context, "/api/v1/station/mtbf-runs", body, timeout)
 
@@ -600,6 +639,9 @@ def robot_step(store, context, *, journal=None, runs=None, restore_sn=None):
         listing["_checked"] = time.monotonic()
         if not isinstance(listing.get("segments"), list):
             raise MtbfSyncError("mtbf_robot_unavailable", "机器人返回的MTBF运行段列表格式无效")
+        if listing.get("offline_task"):
+            with store.lock,store.db:
+                store.db.executemany("INSERT OR IGNORE INTO mtbf_hold VALUES(?)",[(i,) for i in listing["offline_task"]["ids"]])
         # Only an observed matching UUID resolves an ambiguous acknowledgement.
         with store.lock, store.db:
             store.db.executemany("DELETE FROM mtbf_start_intent WHERE robot_id=? "
@@ -651,7 +693,7 @@ def start(context, *, plan_code, action, scene="", sn="", operator="", station="
             raise MtbfSyncError("mtbf_run_active", "已有运行段在记录，请同步核对目标样品和段号")
         store.db.execute("INSERT OR IGNORE INTO mtbf_start_intent VALUES(?,?,?)",
                          (robot_id, json.dumps(run), _now()))
-        if auto_site:
+        if auto_site and listing.get('offline_version') != 1:
             from .mtbf_auto import enroll
             enroll(store, run, auto_site, auto_account)
     result = send(context, {"op": "start", "run": run})
@@ -708,6 +750,12 @@ def sync_backend(store, client, *, robot_ids=(), plan_codes=(), upload=True, sel
         # Automatic reads are limited to the sample identified by SN, not all
         # historical robots that happened to use this same device name.
         robot_ids = []
+    from . import mtbf_flow
+    workflow = type(plans.get("workflow_version")) is int and plans["workflow_version"] == 1
+    if workflow and auto_site and upload and not detached_sn:
+        queued = mtbf_flow.pending_scopes(store,auto_site,account)
+        plan_codes = list(dict.fromkeys([*plan_codes, *(p["plan_code"] for p in valid_plans
+            if (p["plan_code"],p.get("serial_number")) in queued and p.get("editable") is True)]))
     if detached_sn is not None:
         editable = any(p.get("serial_number") == detached_sn and p.get("plan_code") in plan_codes
                        and p.get("editable") is True for p in valid_plans)
@@ -737,7 +785,7 @@ def sync_backend(store, client, *, robot_ids=(), plan_codes=(), upload=True, sel
             # Only a full page tells the cursor; the last page is read again next time (union).
             after = following
             remember_cursor(store, side, value, "", after)
-    pushed, rejected = 0, []
+    pushed, rejected, errors = 0, [], []
     if upload:
         if auto_site is not None:
             pending = mtbf_auto.pending(store, auto_site, account, valid_plans)
@@ -762,30 +810,55 @@ def sync_backend(store, client, *, robot_ids=(), plan_codes=(), upload=True, sel
                     raise MtbfSyncError("mtbf_target_changed", "所选运行段或事件已变化，请重新核对")
                 selected.add(identifier)
             pending = [e for e in pending if e["segment_id"] in selected]
-        pending = [event for event in pending if event["plan_code"] != mtbf_result.DAILY]
+        with store.lock:
+            held={r[0] for r in store.db.execute("SELECT segment_id FROM mtbf_hold")}
+            owned={i:station for i,station in store.db.execute("SELECT segment_id,json_extract(data,'$.station') FROM mtbf_parts")}
+        pending = [e for e in pending if e["plan_code"] != mtbf_result.DAILY
+                   and (e["segment_id"] not in held or e["segment_id"] in owned)
+                   and owned.get(e["segment_id"],store.desktop_origin)==store.desktop_origin
+                   and (workflow or (e["action"] != "PENDING" and e["segment_id"] not in owned))]
         pending.sort(key=lambda event: (event["segment_id"], event["sequence"], event["event_id"]))
-        for start_at in range(0, len(pending), BATCH):
-            batch = pending[start_at:start_at + BATCH]
+        from itertools import groupby
+        groups=([*items] for _,items in groupby(pending,key=lambda e:e["segment_id"])) if workflow else [pending]
+        batches=[group[start:start+BATCH] for group in groups for start in range(0,len(group),BATCH)]
+        for batch in batches:
             digest = hashlib.sha256("".join(sorted(event["event_id"] for event in batch)).encode()).hexdigest()
-            answer = client.call("POST", BASE + "/events", payload={"events": batch}, key="mtbf-events-" + digest[:48])
-            if (not isinstance(answer, dict)
-                    or not all(isinstance(answer.get(k), list) for k in ("accepted", "duplicates", "rejected"))
-                    or not all(isinstance(i, str) for i in answer["accepted"] + answer["duplicates"])):
-                raise MtbfSyncError("mtbf_platform_invalid", "平台返回的MTBF运行事件回执格式无效")
-            sent = {event["event_id"] for event in batch}
-            accepted = [i for i in (answer.get("accepted") or []) + (answer.get("duplicates") or []) if i in sent]
-            refused_ids = [v.get("event_id") for v in answer.get("rejected", [])
-                           if isinstance(v, dict) and isinstance(v.get("event_id"), str)]
-            if (set(accepted) | set(refused_ids) != sent or len(accepted) + len(refused_ids) != len(sent)):
-                raise MtbfSyncError("mtbf_platform_invalid", "平台回执未逐项确认，保留本机记录等待重试")
-            mark(store, accepted, "on_backend")
-            pushed += len(accepted)
-            refused = [item for item in answer.get("rejected") or () if isinstance(item, dict)]
-            with store.lock, store.db:
-                store.db.executemany("UPDATE mtbf_events SET backend_error=? WHERE event_id=? AND on_backend=0", [
-                    (str(item.get("code") or "rejected")[:64], item.get("event_id")) for item in refused])
-            rejected += refused
-    return {"state": "synced", "pulled": pulled, "pushed": pushed, "rejected": len(rejected),
+            try:
+                answer = client.call("POST", BASE + "/events", payload={"events": batch}, key="mtbf-events-" + digest[:48])
+                if (not isinstance(answer, dict)
+                        or not all(isinstance(answer.get(k), list) for k in ("accepted", "duplicates", "rejected"))
+                        or not all(isinstance(i, str) for i in answer["accepted"] + answer["duplicates"])):
+                    raise MtbfSyncError("mtbf_platform_invalid", "平台返回的MTBF运行事件回执格式无效")
+                sent = {event["event_id"] for event in batch}
+                accepted = [i for i in (answer.get("accepted") or []) + (answer.get("duplicates") or []) if i in sent]
+                refused_ids = [v.get("event_id") for v in answer.get("rejected", [])
+                               if isinstance(v, dict) and isinstance(v.get("event_id"), str)]
+                if (set(accepted) | set(refused_ids) != sent or len(accepted) + len(refused_ids) != len(sent)):
+                    raise MtbfSyncError("mtbf_platform_invalid", "平台回执未逐项确认，保留本机记录等待重试")
+                mark(store, accepted, "on_backend")
+                pushed += len(accepted)
+                refused = [item for item in answer.get("rejected") or () if isinstance(item, dict)]
+                with store.lock, store.db:
+                    store.db.executemany("UPDATE mtbf_events SET backend_error=? WHERE event_id=? AND on_backend=0", [
+                        (str(item.get("code") or "rejected")[:64], item.get("event_id")) for item in refused])
+                rejected += refused
+            except mtbf_flow.RECOVERABLE as error:
+                if not workflow:
+                    raise
+                mtbf_flow._issue(errors,batch[0]["segment_id"],"运行事件",error)
+    copies=0
+    if workflow and account and not detached_sn:
+        for code in plan_codes:
+            approved=[p for p in valid_plans if p["plan_code"]==code and p.get("serial_number")]
+            if len(approved)!=1:
+                continue
+            plan=approved[0]
+            try:
+                copies+=mtbf_flow.exchange(store, client, code, plan["serial_number"], account,
+                    upload and plan.get("editable") is True, auto_site or account.rsplit("/",1)[0],errors)
+            except mtbf_flow.RECOVERABLE as error:
+                mtbf_flow._issue(errors,code,"计划登记",error)
+    return {"workflow_errors": errors[:12], "workflow":workflow,"backup_pending":copies,"state": "synced", "pulled": pulled, "pushed": pushed, "rejected": len(rejected),
             "rejected_items": rejected[:20], "conflicts": conflicts[:20], "conflict_count": len(conflicts)}
 
 
@@ -1000,8 +1073,10 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
                     "WHERE (on_robot=1 OR on_backend=0) AND plan_code LIKE 'AUTO-SN-%'"):
                 if sn and code == mtbf_auto.sn_code(sn):
                     local_sn_labels[code] = sn
-        unsent = store.db.execute("SELECT count(*) FROM mtbf_events WHERE on_backend=0 AND plan_code!=?",
-                                  (mtbf_result.DAILY,)).fetchone()[0]
+        exclude_others = """AND NOT EXISTS(SELECT 1 FROM mtbf_parts p WHERE p.segment_id=mtbf_events.segment_id
+                                  AND json_extract(p.data,'$.station')!=?) """
+        unsent = store.db.execute("SELECT count(*) FROM mtbf_events WHERE on_backend=0 AND plan_code!=? "+exclude_others,
+                                  (mtbf_result.DAILY,store.desktop_origin)).fetchone()[0]
         refused = store.db.execute("SELECT backend_error,count(*) FROM mtbf_events WHERE on_backend=0 "
                                    "AND backend_error!='' GROUP BY backend_error").fetchall()
         missing = store.db.execute("SELECT count(*) FROM mtbf_events WHERE robot_id=? AND on_robot=0",
@@ -1009,10 +1084,10 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
         pending = store.db.execute(
             "SELECT robot_id,COUNT(*) FROM mtbf_events WHERE plan_code=? AND on_backend=0 "
             "AND json_extract(payload,'$.sn')=? AND json_extract(payload,'$.source_kind')='ros2' "
-            "GROUP BY robot_id ORDER BY robot_id", (plan_code, selected_sn)).fetchall()
+            +exclude_others+"GROUP BY robot_id ORDER BY robot_id", (plan_code, selected_sn,store.desktop_origin)).fetchall()
         intent = store.db.execute("SELECT payload FROM mtbf_start_intent WHERE robot_id=?",
                                   (robot_id,)).fetchone()
-    warnings = [f"运行段 {segment['segment_id'][:8]}（{core.ACTIONS[segment['action']]}）超过15分钟没有新记录，"
+    warnings = [f"运行段 {segment['segment_id'][:8]}（{core.ACTIONS.get(segment['action'], '待确认')}）超过15分钟没有新记录，"
                 "已标为失联；请连接该机器人同步核对" for segment in shown if segment["state"] == "lost"][-5:]
     if current and plan_code and current["plan_code"] != plan_code:
         warnings.append("正在记录其他样品，请核对运行段编号后操作。")
@@ -1028,6 +1103,20 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
         warnings.append("存在未来时间，请核对机器人时钟。运行时长仍按设备计时显示")
     if any(((s.get("key") or {}).get("missing_ratio") or 0) >= 0.5 for s in eligible):
         warnings.append("部分运行段缺失率达到 50%，记录时长不能代表实际运动时长")
+    with store.lock:
+        unresolved=store.db.execute("SELECT count(*) FROM mtbf_taking WHERE robot_id=?",(robot_id or "",)).fetchone()[0]
+    if unresolved:
+        warnings.append(f"{unresolved} 段已保存到本机，待重连原机器人核实取出回执")
+    if (listing or {}).get("offline_error"):
+        warnings.append(listing["offline_error"])
+    from . import mtbf_flow
+    workflow = mtbf_flow.decorate(store, eligible, account, plan_code, selected_sn) if not daily and selected_sn else {}
+    for row in scoped:
+        if row["segment_id"] in workflow.get("assigned", {}):
+            row["action"] = workflow["assigned"][row["segment_id"]]
+    unassigned = [r for r in scoped if r["action"] == "PENDING"]
+    if unassigned:
+        warnings.append(f"{len(unassigned)} 段策略待确认，原始时长已保留，确认后计入对应动作")
     progress = core.progress(scoped, plan_task_hours=task_hours, plan_hours=plan_hours,
                              default_plan=not explicit and not daily and plan is None and not serial and not selected_sn)
     if progress["excluded_hours"] or progress["overlap_hours"]:
@@ -1050,10 +1139,23 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
     robot_state = status.get("robot") or {}
     if listing is not None and robot_state.get("journal_error"):
         warnings.append("机器人运行日志暂不可写：" + robot_state["journal_error"])
+    if status.get("platform",{}).get("workflow") is False and not daily:
+        warnings.append("研发后台未启用新版接口，策略确认、登记和原件在本机待同步")
+    if workflow.get("conflicts"):
+        warnings.append("同一段有不同登记，请处理冲突。其他段和原件继续同步。")
+    alerts=status.get("platform",{}).get("workflow_errors") or []
+    warnings.extend(alerts[:3])
+    if (alerts or pending or status.get("platform",{}).get("workflow") is False
+        or status.get("platform",{}).get("state")=="error" or status.get("platform",{}).get("rejected")) and workflow.get("statistics"):
+        workflow["statistics"].update(approved=False,mtbf=None)
+    if status.get("platform",{}).get("backup_pending"):
+        warnings.append("原件分块上传中，后续同步将继续传输")
     visible = list(reversed(shown))[offset:offset + RECENT]
     for row in visible:
         if row.get("end_fault") == "inference_paused":
             row["state_label"] = "推理暂停"
+        if row.get("end_fault")=="policy_stream_gap":
+            row["state_label"]="策略数据中断"
     if test_plan and "windows" in test_plan:
         members = {row["segment_id"] for row in scoped}
         visible = [{**row, "in_test_plan": row["segment_id"] in members} for row in visible]
@@ -1067,6 +1169,12 @@ def view(store, *, robot_id=None, plan_code=None, listing=None, now=None, offset
         "local_codes": local_codes, "local_sn_labels": local_sn_labels, "test_plan": test_plan,
         "plan_segment_count": len(scoped) if test_plan and "windows" in test_plan else None,
         "progress": progress, "summary": mtbf_result.summary(store, scoped, visible, now),
+        "retest_choices":[{k:r[k] for k in ("segment_id","started_at","action","robot_id","end_event","state")}
+                          for r in eligible if r.get("end_event") and r.get("key") and r["action"]!="PENDING"
+                          and core.measured_intervals([r])[0]],
+        "task_rows": [{k:r[k] for k in ("segment_id","action","started_at")} for r in (listing or {}).get("segments",[])
+                      if r.get("segment_id") in ((listing or {}).get("offline_task") or {}).get("ids",[])],
+        "workflow": workflow, "offline_task": (listing or {}).get("offline_task"),
         "daily": daily, "pause_detection": bool((listing or {}).get("pause_detection")),
         "incident": (listing or {}).get("incident"),
         "current": current, "latest": latest, "segments": visible,

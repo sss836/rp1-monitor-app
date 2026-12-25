@@ -38,7 +38,7 @@ class ResultDialog(QDialog):
         self.setMinimumWidth(510)
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
-        info = QLabel(f"{row['state_label']}  ·  {ACTIONS[row['action']]}  ·  {duration}\n"
+        info = QLabel(f"{row['state_label']}  ·  {ACTIONS.get(row['action'], '待确认')}  ·  {duration}\n"
                       f"SN {row['sn'] or '未登记'}  ·  {row['robot_id']}  ·  段号 {row['segment_id'][:8]}")
         info.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(info)

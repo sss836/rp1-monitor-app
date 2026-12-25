@@ -143,7 +143,8 @@ class MtbfJournalRequest(NativeRobotRequest):
 
 
 class MtbfRunRequest(NativeRobotRequest):
-    op: Literal["list", "start", "end", "mark", "save", "history"] = "list"
+    offline_version: Literal[1] | None = None
+    op: Literal["list", "start", "end", "mark", "save", "history", "task"] = "list"
     offset: int = Field(default=0, ge=0)
     copy_kind: Literal["incident", "run"] | None = None
     sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
@@ -601,6 +602,10 @@ class StationManager:
                                     self.directory / "mtbf-evidence")
         if query.op == "mark":
             return client.mark(query.robot_id)
+        if query.op == "task":
+            if not query.segment_id or not query.run or query.run.get("robot_id") != query.robot_id:
+                raise ValueError("任务与实机不匹配")
+            return client.task(query.segment_id, query.run)
         if query.op == "start":
             if not query.run:
                 raise ValueError("开始运行段需要计划、动作和场景")
@@ -610,7 +615,16 @@ class StationManager:
             bound = installed.get("sample_sn")
             if bound and query.run.get("sn") and query.run["sn"].strip() != bound:
                 raise ValueError("现场采集端登记的 SN 与本次样品不一致，请核对机器人铭牌")
-            return client.start({**query.run, "sn": bound or query.run.get("sn", "")})
+            from .mtbf_result import DAILY
+            offline = query.run.get("plan_code") != DAILY
+            if offline:
+                if not bound or client.runs().get("offline_version") != 1:
+                    raise ValueError("请先更新并启动随包采集端，核对已登记 SN，再开始 MTBF 离线任务")
+                ready = CollectorManager.request_over_ssh(tunnel.transport, {"action": "mtbf-boot",
+                    "robot_id": query.robot_id, "sn": bound})
+                if ready.get("ready") is not True:
+                    raise ValueError("机器人开机续记未就绪")
+            return client.start({**query.run, "sn": bound or query.run.get("sn", "")}, offline=offline)
         if query.op == "end":
             if not query.segment_id:
                 raise ValueError("结束运行段需要运行段编号")

@@ -6,8 +6,8 @@ import httpx
 
 from .collector_runtime import _observer_version
 
-TARGET = "0.4.6+20261221.2"
-DIGEST = "850057918b6a20cb2620814118de0feb229f729571655a43603ffb14c8672da3"
+TARGET = "0.4.6+20261225.2"
+DIGEST = "aff986251fb3ef81b81c89f700d6e2681c66922ae879a5100de21c5fea85f560"
 
 
 def outdated(version):

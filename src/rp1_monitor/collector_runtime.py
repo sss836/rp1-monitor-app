@@ -1295,7 +1295,7 @@ def _operate(request, *, _home=None):
     root = _plain_parents(home / MANAGED, home)
     action = request.get("action")
     if action not in {"status", "install", "update", "auto-update", "start", "stop", "uninstall", "set_sample_sn", "factory-latest",
-                      "factory-ledger", "capture-deployment", "mtbf-journal"}:
+                      "factory-ledger", "capture-deployment", "mtbf-journal", "mtbf-boot"}:
         raise ValueError("不支持的采集端操作")
     selected = request.get("robot_id")
     if selected is not None and (not isinstance(selected, str)
@@ -1336,6 +1336,8 @@ def _operate(request, *, _home=None):
         if action == "capture-deployment":
             return _capture_deployment(home, root, request)
         if action == "auto-update":
+            if (root / "state/mtbf-segments/offline-task.json").exists():
+                raise ValueError("离线 MTBF 任务尚未取出，暂缓更新采集端")
             return _upgrade_idle(root, home, request)
         if action == "factory-latest":
             result = _factory_latest(home, root, request)
@@ -1346,6 +1348,16 @@ def _operate(request, *, _home=None):
             return _factory_ledger(home, root, request)
         if action == "mtbf-journal":
             return _mtbf_journal(home, request)
+        pending = root / "state/mtbf-segments/offline-task.json"
+        if action == "mtbf-boot":
+            from .mtbf_boot import prepare
+            info, _ = _current(root)
+            if not info.get("sample_sn") or info["sample_sn"] != request.get("sn"):
+                raise ValueError("离线任务与采集端 SN 不一致")
+            _identity(info)
+            return prepare(home, root)
+        if pending.exists() and action in {"update", "uninstall", "set_sample_sn", "stop"}:
+            raise ValueError("存在未取出的离线任务，请先在 MTBF 运行页取出上一段记录")
         if action in {"install", "update"}:
             return _install(root, home, request, update=action == "update")
         if action == "set_sample_sn":
@@ -1414,7 +1426,7 @@ def _operate(request, *, _home=None):
 
 def main(request, *, _home=None):
     report = _operate(request, _home=_home)
-    if request.get("action") in {"factory-latest", "factory-ledger", "capture-deployment", "mtbf-journal"}:
+    if request.get("action") in {"factory-latest", "factory-ledger", "capture-deployment", "mtbf-journal", "mtbf-boot"}:
         return report
     home = (Path(_home) if _home is not None else Path.home()).resolve(strict=True)
     identity = report.get("robot_id") or request.get("robot_id")

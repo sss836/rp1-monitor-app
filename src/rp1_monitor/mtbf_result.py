@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS mtbf_results (
 def can_report(row):
     return bool(row and row.get("ended_at") and row.get("complete_start") and not row.get("issues")
                 and row.get("source_kind") == "ros2" and row.get("plan_code") != DAILY
-                and row.get("state") in {"interrupted", "normal", "fault"}
+                and (row.get("state") in {"interrupted", "normal", "fault"} or (row.get("state") == "observer_restarted" and row.get("raw")))
                 and row.get("has_issue") is None)
 
 
@@ -57,7 +57,7 @@ def read(store, identifier):
     return result
 
 
-def save(store, request):
+def save(store, request, *, account=None, actor=""):
     """Require the exact original segment and end, even if a different robot is now connected."""
     answer = validate(request.get("answer"))
     identifier = request.get("segment_id")
@@ -70,6 +70,7 @@ def save(store, request):
                                      ("robot_id", "plan_code", "sn", "event_digest")):
             raise ValueError("本段尚未结束或记录已变化，请同步后在运行段中重新选择")
         end = next(e["event_id"] for e in events if e["kind"] == "ended")
+        existing=read(store,identifier)
         store.db.execute("""INSERT INTO mtbf_results
             (segment_id,has_issue,cause,phenomenon,log,repair,saved_at,end_event)
             VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(segment_id) DO NOTHING""",
@@ -77,6 +78,11 @@ def save(store, request):
         result = read(store, identifier)
         if result["end_event"] != end or any(result.get(k) != v for k, v in answer.items()):
             raise ValueError("本段已登记，未覆盖原记录。请查看事件详情")
+        if account is not None and row["sn"] and not existing:
+            from . import mtbf_flow
+            scope=mtbf_flow.owner(account)
+            row["end_event"]=end
+            mtbf_flow.record(store,row,scope,"report",answer,actor or row["operator"] or row["station"] or "现场登记",at=result["saved_at"])
     return result
 
 
@@ -87,6 +93,8 @@ def summary(store, segments, visible, now):
     tomorrow = datetime.combine(now.date() + timedelta(days=1), datetime.min.time()).astimezone()
     today = dict.fromkeys(core.ACTIONS, 0.0)
     for action, start, end in core.measured_intervals(segments)[0]:
+        if action == "PENDING":
+            continue
         today[action] += max(0, (min(tomorrow, end) - max(midnight, start)).total_seconds())
     scoped = {s["segment_id"] for s in segments}
     identifiers = scoped.union(s["segment_id"] for s in visible)
@@ -96,6 +104,9 @@ def summary(store, segments, visible, now):
             for identifier, problem, repair in store.db.execute("SELECT segment_id,has_issue,repair FROM mtbf_results"):
                 if identifier in identifiers:
                     answers[identifier] = (bool(problem), bool(repair))
+    for row in [*segments,*visible]:
+        if row.get("report") is not None:
+            answers[row["segment_id"]] = (row["report"]["has_issue"],row["report"].get("repair",False))
     for row in visible:
         row["in_summary"] = row["segment_id"] in scoped
         if row["segment_id"] in answers:

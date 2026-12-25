@@ -23,7 +23,7 @@ def default_bundle_path():
 
 
 # Reviewed standard-library helpers that a runtime action imports as ``rp1_monitor.<name>``.
-RUNTIME_HELPERS = {"capture-deployment": ("deploy_revision",), "mtbf-journal": ("mtbf_events",),
+RUNTIME_HELPERS = {"mtbf-boot": ("mtbf_boot",), "capture-deployment": ("deploy_revision",), "mtbf-journal": ("mtbf_events",),
                    "status": ("image_environment",), "factory-ledger": ("wifi_archive",)}
 
 
