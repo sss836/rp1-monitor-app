@@ -7,6 +7,7 @@ import socket
 import stat
 import time
 import uuid
+import zlib
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 
@@ -23,29 +24,31 @@ def default_bundle_path():
 
 
 # Reviewed standard-library helpers that a runtime action imports as ``rp1_monitor.<name>``.
-RUNTIME_HELPERS = {"mtbf-boot": ("mtbf_boot",), "capture-deployment": ("deploy_revision",), "mtbf-journal": ("mtbf_events",),
+RUNTIME_HELPERS = {"maintenance-probe": ("collector_maintenance",),
+                   "maintenance-apply": ("collector_maintenance",),
+                   "mtbf-boot": ("mtbf_boot",), "capture-deployment": ("deploy_revision",), "mtbf-journal": ("mtbf_events",),
                    "status": ("image_environment",), "factory-ledger": ("wifi_archive",)}
 
 
 def _runtime_command(*, deployment=False, helpers=()):
     source = Path(__file__).with_name("collector_runtime.py").read_bytes()
-    encoded = base64.b64encode(source).decode("ascii")
+    encoded = base64.b64encode(zlib.compress(source)).decode("ascii")
     modules = ""
     names = (("deploy_revision",) if deployment else ()) + tuple(helpers)
     if names:
         modules = ("import types\n"
                    "pkg=types.ModuleType('rp1_monitor'); pkg.__path__=[]; sys.modules[pkg.__name__]=pkg\n")
     for name in names:
-        helper = base64.b64encode(Path(__file__).with_name(name + ".py").read_bytes()).decode("ascii")
+        helper = base64.b64encode(zlib.compress(Path(__file__).with_name(name + ".py").read_bytes())).decode("ascii")
         tag = name.replace("_", "-")
         modules += (
             f"mod=types.ModuleType('rp1_monitor.{name}'); sys.modules[mod.__name__]=mod\n"
-            f"exec(compile(base64.b64decode('{helper}'),'<rp1-{tag}>','exec'),mod.__dict__)\n"
+            f"exec(compile(zlib.decompress(base64.b64decode('{helper}')),'<rp1-{tag}>','exec'),mod.__dict__)\n"
         )
     # Only the constant reviewed helper is shell-quoted; requests use stdin JSON.
     code = (
-        "import base64,json,sys\nnamespace={'__name__':'rp1_collector_runtime','__package__':'rp1_monitor'}\n"
-        f"{modules}exec(compile(base64.b64decode('{encoded}'),'<rp1-collector-manager>','exec'),namespace)\n"
+        "import base64,json,sys,types,zlib\nrt=types.ModuleType('rp1_monitor.collector_runtime'); sys.modules[rt.__name__]=rt\nnamespace=rt.__dict__; namespace['__package__']='rp1_monitor'\n"
+        f"{modules}exec(compile(zlib.decompress(base64.b64decode('{encoded}')),'<rp1-collector-manager>','exec'),namespace)\n"
         "try:\n"
         " request=json.loads(sys.stdin.read())\n result=namespace['main'](request)\n"
         "except Exception as error:\n result={'ok':False,'error':str(error)}\n"
@@ -53,7 +56,7 @@ def _runtime_command(*, deployment=False, helpers=()):
     )
     import shlex
 
-    return "python3 -B -c " + shlex.quote(code)
+    return "python3 -I -B -c " + shlex.quote(code)
 
 
 class CollectorManager:
@@ -117,6 +120,8 @@ class CollectorManager:
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         bundle_id = uuid.uuid4().hex
         with paramiko.SFTPClient.from_transport(self.transport) as sftp:
+            sftp.get_channel().settimeout(20)
+            deadline = time.monotonic() + 75
             home = PurePosixPath(sftp.normalize("."))
             if not home.is_absolute() or str(home) == "/":
                 raise ValueError("无法确认机器人普通用户主目录")
@@ -145,11 +150,15 @@ class CollectorManager:
                 if (owner.get("schema") != 1 or owner.get("product") != "rp1-monitor-robot"
                         or owner.get("robot_id") != robot_id):
                     raise ValueError("上传缓存绑定的机器人编号不一致，请刷新状态核对")
+            else:
+                raise ValueError("上传缓存缺少归属标记")
             remote = str(parent / (bundle_id + ".zip"))
             # Exclusive creation prevents accidental replacement of any remote file.
             with sftp.file(remote, "wx") as output, path.open("rb") as source:
                 sftp.chmod(remote, 0o600)
                 while data := source.read(1024 * 1024):
+                    if time.monotonic() >= deadline:
+                        raise ValueError("离线包上传超时，未发出安装请求")
                     output.write(data)
         return {"bundle_id": bundle_id, "bundle_sha256": digest}
 
@@ -167,12 +176,11 @@ class CollectorManager:
         raw_out, raw_err = bytearray(), bytearray()
         try:
             capture = request["action"] == "capture-deployment"
+            channel.settimeout(15)
             channel.exec_command(_runtime_command(helpers=RUNTIME_HELPERS.get(request["action"], ())))
-            if archive or capture:
-                channel.settimeout(15)
             channel.sendall(body)
             channel.shutdown_write()
-            timeout = 340 if request["action"] == "auto-update" else 240 if request["action"] in {"install", "update"} else 45
+            timeout = 340 if request["action"] == "maintenance-apply" else 240 if request["action"] in {"install", "update"} else 45
             deadline = time.monotonic() + (150 if capture else timeout)
             while True:
                 if channel.recv_ready():

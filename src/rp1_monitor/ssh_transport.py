@@ -178,7 +178,7 @@ class SshTunnel:
 
     @classmethod
     def connect(cls, target, password, known_hosts: Path, *, ssh_port=22,
-                collector_port=8891, confirmed_fingerprint="", previous_fingerprint=""):
+                collector_port=8891, confirmed_fingerprint="", previous_fingerprint="", required_key=""):
         import paramiko
 
         username, host = parse_ssh_target(target)
@@ -192,6 +192,8 @@ class SshTunnel:
             transport.banner_timeout = 5
             transport.start_client(timeout=8)
             key = transport.get_remote_server_key()
+            if required_key and not hmac.compare_digest(fingerprint(key), required_key):
+                raise ValueError("重连主机指纹变化，未发送密码")
             keys = paramiko.HostKeys()
             if known_hosts.exists():
                 keys.load(str(known_hosts))

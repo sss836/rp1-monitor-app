@@ -324,6 +324,9 @@ def build(output, *, version=DEFAULT_VERSION, wheelhouse=None, source=None, coll
     output = output.resolve()
     output.mkdir(parents=True)
     robot_bundle = collector_bundle_for_build(output, source=source, supplied=collector_bundle, wheelhouse=collector_wheelhouse)
+    # Verify the final bytes, including any calibration scripts added by the packer.
+    release = runpy.run_path(str(ROOT / "src/rp1_monitor/collector_release.py"))
+    release["verify"](robot_bundle)
     pc_source, resolved = prepare_source_and_wheels(output, wheelhouse, source, robot_bundle)
     stage = prepare_package(pc_source, resolved, output / "package", version)
     target = output / f"{PACKAGE}_{version}_amd64.deb"

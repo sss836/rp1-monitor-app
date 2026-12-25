@@ -200,7 +200,7 @@ class StationConnector(QThread):
         try:
             url = local_endpoint(self.url)
             token = Path(self.token_file).read_text().strip()
-            with httpx.Client(timeout=40, trust_env=False, follow_redirects=False,
+            with httpx.Client(timeout=100, trust_env=False, follow_redirects=False,
                               headers={"Authorization": f"Bearer {token}"}) as client:
                 state = client.get(url + "/api/v1/station")
                 state.raise_for_status()

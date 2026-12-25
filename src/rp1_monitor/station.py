@@ -71,6 +71,14 @@ def prepare_state(directory):
     return directory
 
 
+class Enrollment(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    robot_id: RobotId
+    sn: str = Field(min_length=1, max_length=96)
+    machine: str = Field(pattern=r"^[0-9a-f]{64}$")
+    host_pin: str = Field(min_length=10, max_length=128)
+
+
 class ConnectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target: str = Field(min_length=3, max_length=320)
@@ -78,6 +86,8 @@ class ConnectRequest(BaseModel):
     ssh_port: int = Field(default=22, ge=1, le=65535)
     collector_port: int = Field(default=8891, ge=1, le=65535)
     expected_robot_id: RobotId | None = None
+    enrollment: Enrollment | None = None
+    auto_reconnect: bool = False
     confirmed_fingerprint: str = Field(default="", max_length=128)
     previous_fingerprint: str = Field(default="", max_length=128)
     previous_address_fingerprint: str = Field(default="", max_length=128)
@@ -95,8 +105,7 @@ class NativeRobotRequest(BaseModel):
 
 
 class ObserverUpdateRequest(NativeRobotRequest):
-    version: str = Field(min_length=1, max_length=80)
-    sn: str | None = Field(default=None, min_length=1, max_length=96)
+    approve: Literal["install", "repair", "update", "start", "restart"] | None = None
 
 
 class WifiInventoryRequest(NativeRobotRequest):
@@ -183,6 +192,12 @@ class StationConnection:
     relay_url: str = ""
     deploy_lock: object = field(default_factory=threading.Lock)
     scoped_host: bool = False
+    maintenance: dict | None = None
+    enrollment: dict | None = None
+    host_pin: str = ""
+    robot_modified: bool = False
+    maintaining: bool = False
+    reconnect_password: SecretStr | None = field(default=None, repr=False)
 
 
 class StationManager:
@@ -231,6 +246,10 @@ class StationManager:
         return connection.relay_url if connection else ""
 
     def _projection(self, connection):
+        maintenance = None
+        if connection and connection.maintenance:
+            from .observer_update import projection
+            maintenance = projection(connection.maintenance)
         connected = bool(connection and connection.tunnel and connection.tunnel.transport.is_active())
         return {"connected": connected, "robot": dict(connection.identity) if connection else None,
                 "scoped_host": bool(connection and connection.scoped_host),
@@ -238,7 +257,9 @@ class StationManager:
                 "ssh_port": connection.collector[1] if connection else None,
                 "collector_port": connection.collector[2] if connection else None,
                 "relay_url": connection.relay_url if connection else "",
-                "central_url": self.central_url, "mode": "local_station", "robot_modified": False}
+                "central_url": self.central_url, "mode": "local_station",
+                "maintenance": maintenance,
+                "robot_modified": bool(connection and connection.robot_modified)}
 
     def status(self, robot_id=None):
         with self.state_lock:
@@ -314,15 +335,44 @@ class StationManager:
                 confirmed_fingerprint=query.confirmed_fingerprint,
                 previous_fingerprint=query.previous_fingerprint,
             )
-            try:
-                with httpx.Client(timeout=5, trust_env=False, follow_redirects=False) as client:
-                    report = read_json(client, "GET", candidate.url + "/api/v1/doctor")
-                    frame = PreviewFrame.model_validate(report["snapshot"])
-                    identity = {"robot_id": frame.robot_id, "source_kind": frame.source_kind}
-                    if frame.upload.get("stage") != "robot_buffer":
-                        raise ValueError("目标端口不是本项目机器人采集端")
-            except (httpx.HTTPError, ValueError, KeyError):
-                raise ValueError("SSH已连接，但未读到正确采集端；请确认机器人监听程序已开启及8891端口") from None
+            maintenance = enrollment = None
+            host_pin = ""
+            if (query.collector_port == 8891 and key_file.is_file()
+                    and (query.auto_reconnect or self.store.engine.dialect.name == "postgresql")):
+                from .observer_update import probe
+
+                host_pin = fingerprint(candidate.transport.get_remote_server_key())
+                if query.enrollment:
+                    enrollment = query.enrollment.model_dump()
+                    if enrollment["host_pin"] != host_pin:
+                        raise ValueError("登记期间 SSH 主机指纹变化，未安装")
+                maintenance = probe(candidate.transport, enrollment)
+                if self.store.engine.dialect.name != "postgresql":
+                    raise ValueError("SSH 只读诊断已完成。真机维护前需配置 PostgreSQL 长期历史库")
+                if maintenance["plan"] == "enroll":
+                    if enrollment:
+                        raise ValueError("首次登记期间主控身份已变化")
+                    return {"status": "enrollment_required", "machine": maintenance["machine"],
+                            "robot_id": maintenance.get("robot_id") or query.expected_robot_id,
+                            "host_pin": host_pin}
+                if enrollment and (maintenance.get("robot_id"), maintenance.get("sn"), maintenance.get("machine")) != (
+                        enrollment["robot_id"], enrollment["sn"].strip(), enrollment["machine"]):
+                    raise ValueError("新机登记信息已变化，未安装")
+                identity = {"robot_id": maintenance["robot_id"], "source_kind": "ros2"}
+            if not maintenance or maintenance["healthy"]:
+                try:
+                    with httpx.Client(timeout=5, trust_env=False, follow_redirects=False) as client:
+                        report = read_json(client, "GET", candidate.url + "/api/v1/doctor")
+                        frame = PreviewFrame.model_validate(report["snapshot"])
+                except (httpx.HTTPError, ValueError, KeyError):
+                    if not maintenance:
+                        raise ValueError("SSH已连接，但未读到正确采集端；请确认机器人监听程序已开启及8891端口") from None
+                    maintenance = dict(maintenance, healthy=False, reason="预览暂时不可用，等待复查")
+                else:
+                    actual = {"robot_id": frame.robot_id, "source_kind": frame.source_kind}
+                    if frame.upload.get("stage") != "robot_buffer" or (maintenance and identity != actual):
+                        raise ValueError("目标端口不是本项目机器人采集端或身份不符")
+                    identity = actual
             if query.expected_robot_id and identity["robot_id"] != query.expected_robot_id:
                 raise ValueError(f"当前连接为 {identity['robot_id']}，本窗口指定 {query.expected_robot_id}；请核对机器人。")
             with self.state_lock:
@@ -374,7 +424,9 @@ class StationManager:
             self.store.configure([device], authoritative=False)
             # A later address change must not change the key used by an active robot's tools.
             connection = StationConnection(candidate, identity, query.target.strip(), collector,
-                                           scoped_host=key_file.exists())
+                                           scoped_host=key_file.exists(), maintenance=maintenance,
+                                           host_pin=host_pin, enrollment=enrollment,
+                                           reconnect_password=query.password if maintenance and query.auto_reconnect else None)
             candidate = None
             try:
                 self._start_relay(connection, device)
@@ -444,6 +496,7 @@ class StationManager:
             connection.deploy_lock.release()
 
     def _close_connection(self, connection):
+        connection.reconnect_password = None
         if connection.relay_server:
             connection.relay_server.should_exit = True
             if connection.relay_thread:
@@ -461,8 +514,10 @@ class StationManager:
             if self.selected_robot_id == robot_id:
                 self.selected_robot_id = next(reversed(self.connections), None)
 
-    def _authenticated_connection(self, robot_id, relay_url, *, require_robo=True):
+    def _authenticated_connection(self, robot_id, relay_url, *, require_robo=True, maintenance=False):
         connection = self.connections.get(robot_id)
+        if connection and getattr(connection, "maintaining", False) and not maintenance:
+            raise ValueError("正在维护受管采集端，请等待复查结束")
         if (not connection or connection.relay_url != relay_url or connection.identity.get("source_kind") != "ros2"
                 or not connection.tunnel or not connection.tunnel.transport.is_active()
                 or (require_robo and parse_ssh_target(connection.target)[0] != "robo")):
@@ -590,6 +645,18 @@ class StationManager:
         return result
 
     def mtbf_runs(self, query):
+        if query.op not in {"start", "task"}:
+            return self._mtbf_runs(query)
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url, require_robo=False)
+            if not connection.deploy_lock.acquire(blocking=False):
+                raise ValueError("采集端正在复查或维护，请稍后开始 MTBF 记录")
+        try:
+            return self._mtbf_runs(query)
+        finally:
+            connection.deploy_lock.release()
+
+    def _mtbf_runs(self, query):
         """Start, end or list run segments on the observer; ending never stops a policy."""
         from .mtbf_sync import RobotMtbfClient
 
@@ -990,7 +1057,7 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
         except Exception:
             raise failure("hand_inventory","E-HAND-PROBE",409,"未取得可靠的灵巧手身份，未启动动作",query.robot_id) from None
 
-    @app.post("/api/v1/station/observer-update", dependencies=[Depends(reader)])
+    @app.post("/api/v1/station/observer-maintenance", dependencies=[Depends(reader)])
     def update_observer(query: ObserverUpdateRequest):
         from .observer_update import install
 
@@ -1000,7 +1067,7 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
             raise failure("observer_update", "E-OBSERVER-UPDATE", 409, str(exc), query.robot_id) from None
         except Exception:
             raise failure("observer_update", "E-OBSERVER-UPDATE", 503,
-                          "未确认采集端更新，请在设备设置核对实际状态", query.robot_id) from None
+                          "SSH 或采集端暂不可用，等待自动复查", query.robot_id) from None
 
     @app.post("/api/v1/station/factory-latest", dependencies=[Depends(reader)])
     def factory_latest(query: FactoryLatestRequest, request: Request):

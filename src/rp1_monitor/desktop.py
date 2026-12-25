@@ -254,6 +254,13 @@ class MonitorWindow(QMainWindow):
         self.station_token_file = None
         self.station_fingerprint = ""
         self.station_connections = {}
+        self.pending_collector_preview = None
+        from .desktop_maintenance import MaintenanceDriver
+
+        self.maintenance_status = QLabel()
+        self.maintenance_status.setTextFormat(Qt.TextFormat.PlainText)
+        self.maintenance_status.setWordWrap(True)
+        self.maintenance_driver = MaintenanceDriver(self)
         self.test_robot = None
         self.station_robot_id = None
         self.station_request_generation = 0
@@ -368,6 +375,7 @@ class MonitorWindow(QMainWindow):
         self.station_robots.setAccessibleName("本窗口预览机器人")
         self.station_robots.currentIndexChanged.connect(self.select_station_robot)
         form.addRow("后台机器人", self.station_robots)
+        form.addRow("采集端维护", self.maintenance_status)
         self.station_refresh = QPushButton("只读刷新后台连接")
         self.station_refresh.clicked.connect(lambda: self.restore_station_connection(False))
         form.addRow(self.station_refresh)
@@ -382,7 +390,7 @@ class MonitorWindow(QMainWindow):
         self.ssh_password = QLineEdit()
         self.ssh_password.setEchoMode(QLineEdit.EchoMode.Password)
         self.ssh_password.setAccessibleName("机器人SSH密码")
-        self.ssh_password.setPlaceholderText("仅用于本次认证，不保存密码")
+        self.ssh_password.setPlaceholderText("本次后台连接和断线重连使用，断开即释放，不写盘")
         form.addRow("SSH密码", self.ssh_password)
         self.ssh_fingerprint = QLabel("首次连接或指纹变化时显示")
         self.ssh_fingerprint.setWordWrap(True)
@@ -950,11 +958,11 @@ class MonitorWindow(QMainWindow):
             self.connect_button.setText("添加后台机器人" if station else "连接监控")
         if hasattr(self, "connection_summary"):
             self.connection_summary.setText(
-                "密码仅用于本次认证。关闭窗口后电脑后台继续接收；连接数据，不操作机器人。"
+                "后台仅在本次连接期间在内存保留重连凭据，断开即释放。原生上位机空闲时自动维护采集端。"
                 if station else "上位机服务填写relay根地址。后台独立运行；临时SSH直读随窗口退出，不承担中央上传。缺失和过期数据保持未知。"
             )
         self.connection_help.setText(
-            "运控记录可使用网线或 Wi-Fi。填写 ssh 用户名@机器人实际IP 和密码，核对机器人编号。请先启动采集端。"
+            "运控记录可使用网线或 Wi-Fi。填写 ssh 用户名@机器人实际IP 和密码，核对机器人编号。核对身份后将自动检查和维护受管采集端。"
             if station else "填写这台电脑后台 relay 的本机地址。SSH 隧道与转发应由独立后台维护；关闭本窗口不影响后台。"
             if relay
             else "临时直读机器人已有采集端：只用于排查，不负责中央上传；本窗口创建的SSH隧道随窗口关闭。需系统密钥或 ssh-agent，首次指纹请在终端确认。"
@@ -990,6 +998,8 @@ class MonitorWindow(QMainWindow):
         self.station_robots.blockSignals(False)
         self.station_disconnect.setEnabled(bool(self.station_robots.currentData()))
 
+        self.maintenance_driver.refresh()
+
     def select_station_robot(self):
         robot_id = self.station_robots.currentData()
         self.station_disconnect.setEnabled(bool(robot_id))
@@ -1000,6 +1010,11 @@ class MonitorWindow(QMainWindow):
             self.connection_label.setText("所选后台机器人已断开；可通过SSH表单重新添加连接")
 
     def attach_station_connection(self, state):
+        if state.get("maintenance") and not state["maintenance"].get("healthy"):
+            self.pending_collector_preview = (state["relay_url"], self.connection_generation)
+            self.connection_label.setText(state["maintenance"].get("reason") or "等待采集端复查")
+            self.connect_button.setEnabled(True)
+            return
         try:
             relay_url = local_endpoint(state["relay_url"])
             token = Path(self.station_token_file).read_text().strip()
@@ -1049,6 +1064,10 @@ class MonitorWindow(QMainWindow):
             wanted = self.test_robot or preferred
             row = (self.station_connections.get(wanted, {}) if wanted else
                    self.station_connections.get(self.station_robots.currentData(), state))
+            if not row.get("connected") and row.get("maintenance"):
+                self.pending_collector_preview = (row["relay_url"], self.connection_generation)
+                self.connection_label.setText("SSH 已断开，等待自动重连")
+                return
             if not row.get("connected"):
                 self.connection_label.setText("电脑后台尚未连接，请填写机器人SSH地址与密码")
                 self.ssh_password.setFocus()
@@ -1129,7 +1148,7 @@ class MonitorWindow(QMainWindow):
         self.connection_label.setText("正在只读预检服务身份与机器人来源…")
         self.preflight_source(url, mode, self.connection_generation)
 
-    def connect_station(self, *, renewal=None):
+    def connect_station(self, *, renewal=None, enrollment=None):
         if not self.station_url or not self.station_token_file:
             self.connection_label.setText("请用 start-monitor.sh 或 desktop --quick-connect 启动密码连接后台")
             return
@@ -1138,8 +1157,10 @@ class MonitorWindow(QMainWindow):
             self.ssh_password.setFocus()
             return
         body = {"target": self.ssh_target.text(), "password": self.ssh_password.text(),
-                "collector_port": self.ssh_port.value(),
+                "collector_port": self.ssh_port.value(), "auto_reconnect": True,
                 "confirmed_fingerprint": self.station_fingerprint if self.ssh_trust.isChecked() else ""}
+        if enrollment:
+            body["enrollment"] = enrollment
         endpoint = (body["target"], body["collector_port"], self.test_robot)
         if renewal:
             body["previous_fingerprint"] = renewal["previous_fingerprint"]
@@ -1154,7 +1175,7 @@ class MonitorWindow(QMainWindow):
             self.probe = None
         generation = self.connection_generation
         self.connect_button.setEnabled(False)
-        self.connection_label.setText("正在建立SSH、核对监听身份并接入电脑relay…")
+        self.connection_label.setText("正在核对 SSH 身份、采集程序及测试状态…")
         if self.test_robot:
             body["expected_robot_id"] = self.test_robot
         worker = StationConnector(self.station_url, self.station_token_file, body)
@@ -1172,8 +1193,17 @@ class MonitorWindow(QMainWindow):
         def complete(result):
             if not current():
                 return
-            if result.get("status") in ("host_key_required", "host_key_changed") and not same_endpoint():
+            if not same_endpoint():
                 fail("连接目标已变更，请重新连接并核对指纹")
+                return
+            if result.get("status") == "enrollment_required":
+                from .desktop_maintenance import enroll
+
+                binding = enroll(self, result)
+                if binding and current() and same_endpoint():
+                    self.connect_station(renewal=renewal, enrollment=binding)
+                else:
+                    fail("未完成新机身份确认，未安装采集端")
                 return
             if result.get("status") == "host_key_changed":
                 self.clear_station_fingerprint()
@@ -1186,7 +1216,7 @@ class MonitorWindow(QMainWindow):
                     if result["authenticated"] and renewal:
                         # The address and robot can have two different old pins on a shared wire.
                         result["previous_address_fingerprint"] = renewal["previous_fingerprint"]
-                    self.connect_station(renewal=result)
+                    self.connect_station(renewal=result, enrollment=enrollment)
                 else:
                     fail("已取消连接，保留原主机指纹")
                 return
@@ -1212,7 +1242,10 @@ class MonitorWindow(QMainWindow):
             self.operations_panel.server.setText(self.station_url)
             self.operations_panel.token.setText(token)
             self.url.setText(relay_url)
-            self.preflight_source(relay_url, "relay", generation)
+            if result.get("maintenance") and not result["maintenance"].get("healthy"):
+                self.attach_station_connection(result)
+            else:
+                self.preflight_source(relay_url, "relay", generation)
 
         def fail(message):
             if current():

@@ -631,6 +631,7 @@ class AppMonitorWindow(MonitorWindow):
             button.setObjectName("secondary")
             preview.addWidget(button)
         connection_layout.addLayout(preview)
+        connection_layout.addWidget(self.maintenance_status)
         connection_layout.addWidget(label("停止本窗口预览只影响此窗口。断开后台机器人会停止接收该机器人的数据。"))
         layout.addWidget(connections)
 
