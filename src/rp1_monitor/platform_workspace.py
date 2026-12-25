@@ -38,7 +38,7 @@ from .recording_export import (
 CONTEXT_KEYS = {"campaign_id", "cycle_id", "segment_id", "asset_id", "configuration_id", "test_case_version_id", "station_id"}
 VERIFY_KEYS = {"tester", "station_id", "verdict", "notes", "declared_started_at", "declared_ended_at", "declared_active_seconds", "declared_completed_cycles", "declared_exception_count", "discrepancy_reason"}
 MTBF_ACTIONS = {"mtbf_flush", "mtbf_view", "mtbf_sync", "mtbf_start", "mtbf_end", "mtbf_mark", "mtbf_save",
-                "mtbf_result", "mtbf_details", "mtbf_resend", "mtbf_clear_start", "mtbf_history"}
+                "mtbf_task", "mtbf_flow", "mtbf_resolve", "mtbf_result", "mtbf_details", "mtbf_resend", "mtbf_clear_start", "mtbf_history"}
 CHUNK_BYTES = 4 * 1024**2
 MAX_PENDING_BYTES = 64 * 1024**3
 
@@ -587,7 +587,7 @@ class NativePlatformService:
         Start and end act on the robot's run recording only, never on a policy or motor. Records
         are credited locally as measured time. The v1 platform receives eligible journal events only.
         """
-        from . import ledger_sync, mtbf_auto, mtbf_identity, mtbf_result, mtbf_sync
+        from . import ledger_sync, mtbf_auto, mtbf_identity, mtbf_result, mtbf_sync, mtbf_offline, mtbf_flow
         from .logging_setup import new_incident
 
         session = self.session()
@@ -603,7 +603,7 @@ class NativePlatformService:
         if mode == "daily":
             plan_code = mtbf_result.DAILY
         result = {}
-        automatic = p.get("automatic") is True and action in {"mtbf_start", "mtbf_end", "mtbf_view", "mtbf_sync"}
+        automatic = p.get("automatic") is True and action in {"mtbf_start", "mtbf_end", "mtbf_view", "mtbf_sync", "mtbf_task"}
         flush = action == "mtbf_flush"
         if flush:
             if not online:
@@ -626,16 +626,28 @@ class NativePlatformService:
                 self._require("can_submit_research")
                 if not plan_code or not p.get("sn") or not mtbf_sync.core.ROBOT_ID.fullmatch(str(p.get("robot_id") or "")):
                     raise mtbf_sync.MtbfSyncError("mtbf_identity_required", "请选择机器人、样品编号及已绑定的实机 SN")
-            if action in {"mtbf_start", "mtbf_end", "mtbf_mark", "mtbf_save", "mtbf_history"} and context is None:
+            if action in {"mtbf_start", "mtbf_end", "mtbf_task", "mtbf_mark", "mtbf_save", "mtbf_history"} and context is None:
                 raise mtbf_sync.MtbfSyncError("mtbf_robot_required", "请先在设备连接中接入真实机器人，再开始或结束运行段")
             with closing(self._records_store()) as store:
                 mtbf_sync.ensure(store)
+                if action == "mtbf_resolve":
+                    if not online:
+                        raise NativePlatformError("forbidden",403)
+                    self._require("can_submit_research")
+                    return mtbf_flow.resolve(store,self.client,account,p)
+                if action == "mtbf_flow":
+                    try:
+                        return {"saved": mtbf_flow.append(store, p, account)}
+                    except ValueError as error:
+                        raise mtbf_sync.MtbfSyncError("mtbf_flow_invalid", str(error)) from error
                 if action == "mtbf_result":
                     try:
-                        return {"answer": mtbf_result.save(store, p)}
+                        actor=(user.get("display_name") or user.get("username") or str(user["id"])) if online else ""
+                        answer = mtbf_result.save(store, p, account=account,actor=actor)
+                        return {"answer":answer}
                     except ValueError as exc:
                         raise mtbf_sync.MtbfSyncError("mtbf_result_invalid", str(exc)) from exc
-                if flush and not mtbf_auto.count(store, site, account):
+                if flush and not mtbf_auto.count(store, site, account) and not mtbf_flow.pending_scopes(store,site,account):
                     return {"auto_pending": 0}
                 follow = p.get("follow_segment")
                 if explicit and action == "mtbf_sync" and p.get("watch") and context and follow:
@@ -651,7 +663,7 @@ class NativePlatformService:
                                     "source": "view", "reason": "", "conflict": False}
                     else:
                         identity = mtbf_identity.resolve_robot_identity(context)
-                    if action in {"mtbf_start", "mtbf_end"}:
+                    if action in {"mtbf_start", "mtbf_end", "mtbf_task"}:
                         if (not identity["sn"] or identity["conflict"] or identity["sn"] != p.get("sn")
                                 or identity["robot_id"] != context["robot_id"]):
                             raise mtbf_sync.MtbfSyncError("mtbf_sn_mismatch",
@@ -664,11 +676,16 @@ class NativePlatformService:
                             plan_code = mtbf_auto.resolve(identity,
                                 mtbf_sync.cached_plans(store, account=account))["plan_code"]
                             fixed_code = plan_code
+                if action == "mtbf_task":
+                    if not automatic or not explicit or mode != "mtbf":
+                        raise mtbf_sync.MtbfSyncError("mtbf_task_invalid", "请核对任务与实机身份")
+                    result.update(mtbf_offline.operate(store, context, p, site, account))
                 if action == "mtbf_history":
                     return {"history": mtbf_sync.station_runs(context, {"op":"history", "offset": p.get("offset", 0)})}
                 if action == "mtbf_details":
-                    return {"details": mtbf_sync.details(store, p.get("segment_id"), plan_code,
-                                                          (context or {}).get("robot_id"))}
+                    details=mtbf_sync.details(store,p.get("segment_id"),plan_code,(context or {}).get("robot_id"))
+                    details["history"]=mtbf_flow.history(store,p.get("segment_id"),mtbf_flow.owner(account))
+                    return {"details":details}
                 if action == "mtbf_clear_start":
                     if not context or not p.get("segment_id"):
                         raise mtbf_sync.MtbfSyncError("mtbf_robot_required", "请连接原机器人并重新核对")
@@ -719,6 +736,14 @@ class NativePlatformService:
                     # Auto discovery reads the journal before considering any restore.
                     result["robot"], listing = mtbf_sync.robot_step(store, context, restore_sn="" if automatic else None)
                     if identity and listing:
+                        if listing.get("confirmed") and identity["sn"] and not identity["conflict"]:
+                            failures=mtbf_offline.recover(store,listing["confirmed"],context["robot_id"],identity["sn"],site,account)
+                            if failures:
+                                listing["offline_error"]=" ".join([listing.get("offline_error",""),*failures[:3]])
+                        if listing.get("offline_task") and identity["sn"] and not identity["conflict"]:
+                            task = mtbf_offline.inspect(listing, context["robot_id"], identity["sn"])
+                            fixed_code = plan_code = task["run"]["plan_code"]
+                            mode = "mtbf"
                         if identity["sn"] and listing.get("active_segment_id"):
                             try:
                                 mtbf_identity._check_active(listing, context["robot_id"], identity["sn"])
@@ -733,7 +758,7 @@ class NativePlatformService:
                                                   if row["segment_id"] == listing["active_segment_id"])
                     elif identity and not listing:
                         identity = {**identity, "sn": "", "reason": "当前运行段读取失败，将自动重试"}
-                if (online and action in {"mtbf_sync", "mtbf_start", "mtbf_end", "mtbf_resend", "mtbf_flush"}
+                if (online and action in {"mtbf_sync", "mtbf_start", "mtbf_end", "mtbf_resend", "mtbf_flush", "mtbf_task"}
                         and not (explicit and (mode == "daily" or p.get("watch")))):
                     cancelled(self._event)
                     try:
@@ -757,7 +782,7 @@ class NativePlatformService:
                         state = {"state": "error", "code": exc.code, "message": f"{message}（诊断编号 {incident}）"}
                     mtbf_sync.remember_status(store, mtbf_sync.platform_scope(account), "platform", state)
                     result["platform"] = state
-                pending = mtbf_auto.count(store, site, account)
+                pending = mtbf_auto.count(store, site, account) + len(mtbf_flow.pending_scopes(store,site,account))
                 if flush:
                     return {**result, "auto_pending": pending}
                 if identity:

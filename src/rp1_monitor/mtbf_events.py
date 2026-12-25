@@ -88,7 +88,7 @@ def validate(event):
     """Return the event unchanged, or raise ValueError naming the broken rule (robot rules)."""
     if not isinstance(event, dict) or set(event) != set(FIELDS):
         raise ValueError("MTBF事件字段不完整或含多余字段")
-    if not isinstance(event["action"], str) or event["schema"] != SCHEMA or event["kind"] not in KINDS or event["action"] not in ACTIONS:
+    if not isinstance(event["action"], str) or event["schema"] != SCHEMA or event["kind"] not in KINDS or event["action"] not in (*ACTIONS, "PENDING"):
         raise ValueError("MTBF事件版本、类型或动作无效")
     try:
         if str(UUID(event["segment_id"])) != event["segment_id"]:
@@ -289,6 +289,8 @@ def progress(segments, *, plan_task_hours=None, plan_hours=None, default_plan=Tr
     done = {code: 0.0 for code in ACTIONS}
     intervals, audit = measured_intervals(segments)
     for action, start, end in intervals:
+        if action == "PENDING":
+            continue
         done[action] += (end - start).total_seconds() / 3600
     total = sum(done.values())
     target = float(plan_hours) if plan_hours else (PLAN_SAMPLE_HOURS if default_plan else None)

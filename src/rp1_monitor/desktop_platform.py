@@ -1283,7 +1283,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         if action == "mtbf_mark":
             return self._mark_mtbf(payload)
         online = self._mtbf_online()
-        if action in {"mtbf_resend", "mtbf_flush"} and not self._mtbf_can_upload():
+        if action in {"mtbf_resend", "mtbf_flush", "mtbf_resolve"} and not self._mtbf_can_upload():
             return False
         # Freeze the channel, including on a shared workstation. Local requests may never
         # become uploads because a research session appeared while the job was queued.
