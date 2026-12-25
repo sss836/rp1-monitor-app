@@ -31,6 +31,7 @@ class Capture:
             status_frames=0,
         )
         self.pos = self.status = self.target = None
+        self.velocity = self.current = None
         self.pt = self.st = self.ct = self.last_sample = float("-inf")
         self.start = None
         self.complete = False
@@ -47,6 +48,10 @@ class Capture:
                 if self.start is not None and stamp - self.pt >= FRESH:
                     d["issue"] = "动作期间位置反馈间隔达到 100 ms"
                 self.pos = [struct.unpack_from("<H", p, 2 + 6 * i)[0] for i in range(6)]
+                # DH116S 0x50 fixed slots, signed 16-bit after SDK velocity scaling.
+                pairs = [struct.unpack_from("<hh", p, 4 + 6*i) for i in range(6)]
+                self.velocity = [((v*10+32768) % 65536)-32768 for v, _ in pairs]
+                self.current = [a for _, a in pairs]
                 self.pt = stamp
                 d["position_frames"] += 1
             elif kind == 0x5A and 6 <= count <= 31 and len(p) >= 2 + 2 * count:
@@ -102,6 +107,8 @@ class Capture:
                 return
             if stamp - self.last_sample >= 0.045:
                 d["samples"].append([round(elapsed, 4), self.target, self.pos])
+                if self.data.get("schema") == 2:
+                    d.setdefault("signals", []).append([self.velocity, self.current, self.status])
                 self.last_sample = stamp
 
     def finish(self, outcome):

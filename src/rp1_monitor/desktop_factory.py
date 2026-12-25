@@ -265,6 +265,8 @@ class FactoryPanel(QScrollArea):
         self.source_provider = source_provider
         self.deploy_context_provider = deploy_context_provider or (lambda: {})
         self.hand_cancel = None
+        self.hand_probe_key = None
+        self.hand_probe_after = 0.0
         self.hand_progress = None
         self.hand_phase.connect(self._hand_phase_changed)
         self.battery_swap_dialog = None
@@ -729,6 +731,8 @@ class FactoryPanel(QScrollArea):
             self.more_data.toggled.connect(self._show_data_tabs)
             self._show_data_tabs(False)
             self.duration_timer.timeout.connect(self.robot_results.poll)
+            from .desktop_hands import auto_probe
+            self.duration_timer.timeout.connect(lambda: auto_probe(self))
         layout.addWidget(self.notice)
         self.storage_path = _text(f"自由测试临时目录：{self.store.directory}" if free_test else
                                   f"本地目录：{self.store.directory}")
@@ -1357,6 +1361,8 @@ class FactoryPanel(QScrollArea):
     def refresh_case_status(self):
         rows = self.result_summary._rows
         self.workbench.refresh_status(rows)
+        from .desktop_hands import refresh
+        refresh(self)
         self.case_status_changed.emit(self.sn or "")
         pairing = next((r for r in rows if r["row_key"] == ESTOP_PAIRING_CASE_CODE), None)
         if pairing:
@@ -1802,7 +1808,10 @@ class FactoryPanel(QScrollArea):
     def mark_disconnected(self):
         if self.closing or self.closed:
             return
+        if self.hand_cancel is not None:
+            self.hand_cancel.set()
         self.live_frame = None
+        self.hand_probe_key = None
         self.image_reading = None
         if hasattr(self, "workbench"):
             self.recheck_wifi_image()
@@ -2162,6 +2171,8 @@ class FactoryPanel(QScrollArea):
         if self.hand_progress is None:
             return
         messages = {
+            "reading": "正在读取手部 SN、版本和 CAN-FD 状态…",
+            "communication": "正在检测通信健康，约 30 秒，请保持连接…",
             "checking": "正在核对手部型号、左右手身份和六轴状态…",
             "homing": "机器人正在使能并回零，请保持手指活动范围空旷。",
             "moving": "正在执行并记录一轮动作（约 10 秒）…",
@@ -2170,62 +2181,8 @@ class FactoryPanel(QScrollArea):
         self.hand_progress.setLabelText(messages.get(phase, "正在测试…"))
 
     def observe_hand(self, side):
-        import threading
-
-        from PySide6.QtWidgets import QInputDialog, QProgressDialog
-
-        from .dexhand_capture import SIDES
-        from .dexhand_transport import observe
-
-        if self.busy or self.result_summary.busy or self.closing or not self.sn or self.model.currentData() != 28:
-            return
-        ctx = self.deploy_context_provider()
-        if self.tunnel and self.identity and hasattr(self.tunnel, "deploy_binding"):
-            ctx = dict(self.tunnel.deploy_binding, connected=True, robot_id=self.identity["robot_id"], tunnel=self.tunnel)
-        elif ctx.get("relay_url", "").rstrip("/") != self.source_provider().rstrip("/"):
-            ctx = {}
-        if not ctx.get("connected") or not ctx.get("robot_id"):
-            self.notice.setText("先在设备设置中连接被测机器人，再打开28轴样品SN。")
-            return
-        sn, robot = self.sn, ctx["robot_id"]
-        bound = self.store.sn_identity(sn)
-        if bound and bound != {"robot_id": robot, "source_kind": "ros2"}:
-            self.notice.setText("当前SN与机器人身份或实机来源不匹配。")
-            return
-        password = ""
-        if not ctx.get("tunnel"):
-            password, ok = QInputDialog.getText(self, "连接灵巧手测试", f"样品 {sn} · {robot} · {ctx['target']} 的 SSH 密码", QLineEdit.EchoMode.Password)
-            if not ok or not password:
-                return
-        bus = SIDES[side]
-        cancel = threading.Event()
-        self.hand_cancel = cancel
-        progress = QProgressDialog("正在核对机器人身份并准备动作测试…", "停止本次动作测试", 0, 0, self)
-        self.hand_progress = progress
-        label = QLabel()
-        label.setTextFormat(Qt.TextFormat.PlainText)
-        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        progress.setLabel(label)
-        progress.setLabelText("正在核对机器人身份并准备动作测试…")
-        progress.setWindowTitle(f"SYS-013 · {sn} · {robot} · {bus}")
-        progress.setMinimumDuration(0)
-        progress.canceled.connect(cancel.set)
-        progress.show()
-        def finish():
-            self.hand_progress = self.hand_cancel = None
-            progress.close()
-            progress.deleteLater()
-        def operation():
-            capture = observe(ctx, password, side, cancel, self.hand_phase.emit)
-            return self.store.save_dexhand(sn, robot, "ros2", capture)
-        def saved(entry):
-            finish()
-            self.refresh_local()
-            self.notice.setText(f"{entry['bus']} · {entry['verdict']} · {entry['reason']}")
-        def failed(exc):
-            finish()
-            self.notice.setText(f"灵巧手测试未完成：{exc}")
-        self._job(operation, saved, on_error=failed)
+        from .desktop_hands import start
+        start(self,side)
 
     def open_motor_parameters(self, section="parameters"):
         if self.busy or self.closing:

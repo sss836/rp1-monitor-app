@@ -571,6 +571,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
         self._probed_archive = None
         if self._ledger_summary:
             self.factory_panel.on_backup_check = self._check_historical_files
+            self.factory_panel.hand_platform = lambda action, payload, callback: self.request(action,payload,callback)
         self._syncing_sn = None
         if self._ledger_summary:
             self.factory_panel.local_records.use_unified_submission()
@@ -1737,6 +1738,14 @@ class PlatformMonitorWindow(AppMonitorWindow):
                     self._ledger_summary.show_ledger(ledger)
                     self._syncing_sn = None
                     self.platform_notice.setText("已读取当前轮次台账，请核对未上传记录和冲突项。")
+                if action == "ledger_hand_policy":
+                    # The dialog can open a second request. Release this worker first.
+                    def show_hands():
+                        if (not self._platform_closing and self._valid_session()
+                                and ticket == (self._identity_epoch, self._source_epoch, self.domain, self._ticket_serial)):
+                            callback(value)
+                    self._deferred_platform_action = show_hands
+                    return
                 callback(value)
                 if action == "ledger_final_submit" and self._ledger_summary and value.get("ledger"):
                     self._ledger_summary.show_ledger(value["ledger"])

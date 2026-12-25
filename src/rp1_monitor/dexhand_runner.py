@@ -16,10 +16,11 @@ from pathlib import Path
 
 if __package__:
     from .dexhand_capture import FRAME, FRESH, SIDES, Capture, drain_feedback, open_feedback
+    from .dexhand_health import hand_bus, health_check, link_stats, probe_hand
 
 SDK = Path("/opt/roboparty/bin")
 LEASE = 3.0
-PHASES = ("checking", "homing", "moving", "stopping")
+PHASES = ("communication", "reading", "checking", "homing", "moving", "stopping")
 
 
 def check_idle():
@@ -187,7 +188,7 @@ def run_cycle(sock, check, control, notify):
     return check.finish("cancelled" if interrupted else "finished")
 
 
-def run(side, stream, notify):
+def run(side, stream, notify, options=None):
     check = Capture(side)
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
@@ -196,9 +197,35 @@ def run(side, stream, notify):
             except OSError as exc:
                 raise ValueError("机器人已有灵巧手测试正在执行") from exc
             check_idle()
-            with open_feedback(SIDES[side]) as sock:
-                return run_cycle(sock, check, Controller(stream), notify)
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            control = Controller(stream)
+            bus = SIDES[side]
+            with hand_bus(bus):
+                notify("reading")
+                link_stats(bus)
+                device = probe_hand(bus, side, control)
+                check.data.update(schema=2, device=device)
+                if not options or options.get("mode") != "test":
+                    return check.finish("probe")
+                if (options.get("serial") != device["serial"]
+                        or options.get("version") != device["version"]):
+                    raise ValueError("实物 SN 或版本已变化，请重新读取确认")
+                notify("communication")
+                health_check(bus, control, check.data.setdefault("health", {}))
+                check_idle()
+                if probe_hand(bus, side, control) != device:
+                    raise ValueError("通信检查后灵巧手身份变化")
+            # The SDK tools acquire their own maintenance lock. Keep the SYS-013 session
+            # lock across the handoff, including final identity verification.
+            control.poll()
+            with open_feedback(bus) as sock:
+                result = run_cycle(sock, check, control, notify)
+            if result["outcome"] == "finished":
+                with hand_bus(bus):
+                    result["confirmed_device"] = probe_hand(bus, side, control)
+                    if result["confirmed_device"] != device:
+                        raise ValueError("动作后灵巧手身份变化")
+            return result
+    except (ValueError, OSError, subprocess.SubprocessError, TypeError, KeyError, AttributeError) as exc:
         check.data["issue"] = str(exc)[:240]
         return check.finish("cancelled")
 
@@ -209,4 +236,4 @@ if __name__ == "__main__":
 
     # The stdin lease also stops the SDK on a silent network partition.
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    report(run(sys.argv[1], sys.stdin, report))
+    report(run(sys.argv[1], sys.stdin, report, json.loads(sys.argv[2])))

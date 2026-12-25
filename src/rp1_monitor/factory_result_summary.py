@@ -814,7 +814,9 @@ def report_rows(store, sn, *, include_robot_inputs=False):
         if dof != 28:
             hand_row.update(verdict="不适用", actual_result="灵巧手测试适用于28轴 RP1。")
         else:
-            latest = {entry["side"]: entry for entry in store.dexhand_history(sn)}
+            from . import desktop_hand_state as hand_state
+            latest = hand_state.latest(store,sn)
+            policy = hand_state.policy_for(store,sn)
             if latest:
                 states = {entry["verdict"] for entry in latest.values()}
                 verdict = "不通过" if "不通过" in states else "通过" if len(latest) == 2 and states == {"通过"} else "待复核"
@@ -822,6 +824,10 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 for side, label in (("left", "左手 can0"), ("right", "右手 can3")):
                     entry = latest.get(side)
                     lines.append(f"{label} · {entry['verdict']} · {entry['reason']}" if entry else f"{label} · 未测试")
+                    if not include_robot_inputs and entry and (issue := hand_state.eligible(store,sn,entry,policy)):
+                        lines.append(f"{label} · {issue}")
+                        if verdict=="通过":
+                            verdict="待复核"
                 hand_row.update(verdict=verdict, source_kind="simulated" if any(e["source_kind"] == "simulated" for e in latest.values()) else "socketcan",
                                 actual_result="\n".join(lines), criterion=next((e["criterion"] for e in latest.values() if "recorded_summary" in e),
                                                    next(iter(latest.values()))["criterion"]),

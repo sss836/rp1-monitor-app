@@ -71,7 +71,7 @@ _DESCRIPTIONS = {
     "SYS-002": "通过当前实机的后台连接点亮灯板，再记录现场观察。",
     "SYS-003": "在电机维护页读取固件版本，记录保存到当前SN。",
     "SYS-004": "按型号编辑工位目标参数。检查实际值后可选择电机并确认更新差异。",
-    "SYS-013": "先固定手臂，清空手指全行程范围。点击后，所选手会使能、回零并自动完成一轮空载动作。",
+    "SYS-013": "每侧先检测通信 30 秒，再回零并执行 10 秒空载动作。先固定手臂、清空活动范围。重新读取仅读取身份。",
     "SYS-012": "现场完成远程急停开关对频后，直接记录是否通过。",
     "SYS-005": "保留现有标零工具，完成操作后返回当前SN确认流程状态。",
     "SYS-006": "点击“连接并只读预检”核对关节。4 秒复位后按全身实测角逐轴补偿。保持期间目视核对刻线，点“核对完成，双肘缓降并失能”，现场确认失能后选择结论。",
@@ -367,8 +367,18 @@ class FactoryWorkbench(QWidget):
             caption = "Wi-Fi 连接测试" if code == "SYS-014" else "AP 热点测试"
             self.wifi_buttons[code] = self._button(actions, caption, lambda: open_wifi(host, code), primary=True)
         elif code == "SYS-013":
-            self.hand_buttons = []
-            for side, label in (("left", "启动左手动作测试（can0）"), ("right", "启动右手动作测试（can3）")):
+            from . import desktop_hands
+            host.hand_cards = _label("读取手部 SN 与固件版本", "workbenchMuted")
+            host.hand_cards.setTextFormat(Qt.TextFormat.PlainText)
+            host.hand_cards.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            body.addWidget(host.hand_cards)
+            self.hand_buttons = [
+                self._button(actions,"重新读取",lambda: host.observe_hand("probe")),
+                self._button(actions,"测试待测手",lambda: host.observe_hand("pending"),primary=True),
+                self._button(actions,"查看曲线",lambda: desktop_hands.curves(host)),
+                self._button(actions,"版本与登记",lambda: desktop_hands.manage(host))
+            ]
+            for side, label in (("left", "左手复测"), ("right", "右手复测")):
                 self.hand_buttons.append(self._button(actions, label,
                     lambda _checked=False, value=side: host.observe_hand(value), primary=True))
         elif code == "SYS-002":

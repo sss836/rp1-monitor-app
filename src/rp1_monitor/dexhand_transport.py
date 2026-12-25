@@ -7,12 +7,12 @@ from pathlib import Path
 
 from paramiko import SSHException
 
-from . import dexhand_capture, dexhand_runner
+from . import dexhand_capture, dexhand_health, dexhand_runner
 from .factory_client import FactoryClient
 from .ssh_transport import SshTunnel
 
 
-def observe(context, password, side, cancel, progress):
+def observe(context, password, side, cancel, progress, *, device=None):
     if side not in dexhand_capture.SIDES or not context.get("connected"):
         raise ValueError("请先连接目标机器人")
     tunnel = context.get("tunnel")
@@ -40,9 +40,12 @@ def observe(context, password, side, cancel, progress):
             channel = tunnel.transport.open_session(timeout=5)
             channel.settimeout(5)
             source = Path(dexhand_capture.__file__).read_text(encoding="utf8")
+            source += "\n" + Path(dexhand_health.__file__).read_text(encoding="utf8")
             source += "\n" + Path(dexhand_runner.__file__).read_text(encoding="utf8")
-            channel.exec_command(shlex.join(["/usr/bin/python3", "-B", "-u", "-c", source, side]))
-            deadline = time.monotonic() + dexhand_capture.LIMIT + 12
+            options = {"mode": "probe"} if device is None else {
+                "mode": "test", "serial": device["serial"], "version": device["version"]}
+            channel.exec_command(shlex.join(["/usr/bin/python3", "-B", "-u", "-c", source, side, json.dumps(options)]))
+            deadline = time.monotonic() + (12 if device is None else dexhand_capture.LIMIT + 52)
             next_heartbeat = 0.0
             buffer = b""
             size = 0
@@ -59,7 +62,7 @@ def observe(context, password, side, cancel, progress):
                 if channel.recv_ready():
                     chunk = channel.recv(16384)
                     size += len(chunk)
-                    if size > 96 * 1024:
+                    if size > 192 * 1024:
                         raise ValueError("监听回执过大")
                     buffer += chunk
                     while b"\n" in buffer:

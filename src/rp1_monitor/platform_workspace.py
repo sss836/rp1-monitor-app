@@ -275,7 +275,7 @@ class NativePlatformService:
             def progress(done, total):
                 self.update_progress = done, total
             return asdict(client.stage(release, progress, self._event))
-        if action in {"research_submit", "factory_submit", "retry", "retry_evidence", "ledger_final_submit"} and (
+        if action in {"research_submit", "factory_submit", "retry", "retry_evidence", "ledger_final_submit", "ledger_hand_rules", "ledger_hand_installations"} and (
                 self.upload_refused or (self.update_check and not self.update_check.upload_allowed)):
             error = NativePlatformError("upload_version_too_old", 426)
             if self.update_check and self.update_check.min_supported_version:
@@ -302,6 +302,27 @@ class NativePlatformService:
             return {name: self.client.call("GET", f"/api/v1/setup/{name}") for name in ("catalog", "campaigns", "options")}
         if action == "contexts":
             return {"items": self.client.call("GET", f"/api/v1/setup/campaigns/{uid(p['campaign_id'])}/contexts")}
+        if action in {"ledger_hand_policy","ledger_hand_rules","ledger_hand_installations"}:
+            from urllib.parse import quote as encode_sn
+
+            from . import ledger_sync
+            from .local_records import domain_guard
+
+            if self.session().get("system") != "MFG":
+                raise NativePlatformError("factory_mfg_only")
+            with closing(self._records_store()) as store, domain_guard(store, store.validate_sn(p["sn"])):
+                sn = store.validate_sn(p["sn"])
+                if store.sn_domain(sn)["system"]!="MFG" or store.model_dof(sn)!=28:
+                    raise NativePlatformError("sn_domain_mismatch")
+                route = ledger_sync.BASE + encode_sn(sn,safe="") + "/hands"
+                if action=="ledger_hand_policy":
+                    policy = self.client.call("GET",route)
+                else:
+                    payload=p["record"]
+                    policy=self.client.call("POST",route+"/"+action.split("_")[-1],payload=payload,key=payload["id"])
+                from .desktop_hand_state import cache_policy
+                cache_policy(store,sn,policy)
+                return {"hand_policy":policy}
         if action in {"ledger_probe", "ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup", "ledger_restore", "ledger_find", "ledger_recover"}:
             return self._ledger(action, p)
         if action == "factory_results":
@@ -517,6 +538,11 @@ class NativePlatformService:
                                                                  reading_back=not completed, defer_comparison=True)
                                 uploaded_events += state.get("uploaded_events", 0)
                                 state.update(recovery)
+                        except ledger_evidence.HistoryPending as exc:
+                            # Keep current evidence moving, without attesting a complete merge.
+                            checked = None
+                            observer_issues = [*observer_issues, "历史原件待核对，尚未完成本轮合并"]
+                            state["recovery_notes"] = [str(exc)]
                         except (ValueError, OSError, BridgeError) as exc:
                             state["problems"].append(str(exc) if isinstance(exc, ValueError) else
                                                      ledger_evidence.incident("历史原件取回中断，已保留本机记录，请重新同步"))

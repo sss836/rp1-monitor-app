@@ -968,6 +968,14 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
             raise failure("disconnect_robot", "E-STATION-DISCONNECT", 422, str(exc), robot_id) from None
         return manager.status(robot_id)
 
+    @app.post("/api/v1/station/hand-inventory", dependencies=[Depends(reader)])
+    def hand_inventory(query: NativeRobotRequest):
+        from .hand_inventory import read
+        try:
+            return read(manager,query)
+        except Exception:
+            raise failure("hand_inventory","E-HAND-PROBE",409,"未取得可靠的灵巧手身份，未启动动作",query.robot_id) from None
+
     @app.post("/api/v1/station/observer-update", dependencies=[Depends(reader)])
     def update_observer(query: ObserverUpdateRequest):
         from .observer_update import install

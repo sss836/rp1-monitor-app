@@ -14,6 +14,9 @@ from .local_records import domain_guard
 
 
 def project_originals(events, source, target, robot, model):
+    if model not in ("24轴", "28轴"):
+        reject("无法核实原编号机型，请核对正式 SN、轴数和原件后重新同步。")
+    dof = int(model[:2])
     pending = core.merge(events)
     mapped = {}
     while pending:
@@ -32,7 +35,7 @@ def project_originals(events, source, target, robot, model):
                 row = entry["row"]
                 if (
                     row.get("source_kind") == "simulated"
-                    or row.get("model_dof") != int(model[:2])
+                    or row.get("model_dof") != dof
                     or row["row_key"] != event["row_key"]
                     or row["verdict"] != event["verdict"]
                 ):
@@ -44,7 +47,7 @@ def project_originals(events, source, target, robot, model):
                 meta = summary.get("row") or {}
                 if (
                     meta.get("robot_id") != robot
-                    or meta.get("model_dof") != int(model[:2])
+                    or meta.get("model_dof") != dof
                     or (summary.get("deployment") or {}).get("robot_id") != robot
                 ):
                     reject("部署版本的机器人身份不匹配。")
@@ -389,7 +392,45 @@ def inspect_serial(
         return {"corrected_sn": target}
 
 
-def restore_history(store, sn, documents, remote, files, owner):
+def _history_model(store, sn, remote, inventory, current):
+    """A pending model can verify existing projections, never decide the cycle."""
+    model = remote.get("model")
+    if model in ("24轴", "28轴"):
+        return model
+    offer = remote.get("decision_review")
+    if (
+        model is not None
+        or not isinstance(offer, dict)
+        or offer.get("needs_model") is not True
+        or offer.get("model") not in ("24轴", "28轴")
+        or not current
+        or not current.get("model_unresolved")
+        or current.get("decision_review") != offer
+    ):
+        raise evidence.HistoryPending("正式机型待确认，缺少一致的候选机型。请核对样品 SN 和轴数后重新同步。")
+    candidate = offer["model"]
+    local = ledger.status(store, sn)
+    if (
+        local["cycle_id"] != remote["cycle"]["cycle_id"]
+        or local["basis_digest"] != remote.get("basis_digest")
+        or local["selection_digest"] != offer.get("selection_digest")
+        or local["unsent"]
+        or local["comparison_ids"]
+    ):
+        reject("本轮记录或机型判定依据已变化，请重新同步完整原件后核对。")
+    if local["model"] != candidate or not inventory or any(
+        s["manifest"].get("model") != candidate for s in inventory
+    ):
+        reject("本机、历史备份与平台候选机型不一致，请核对实物轴数和原编号。")
+    return candidate
+
+
+def restore_history(store, sn, documents, remote, files, owner, *, inventory, current):
+    if not any(doc.get("sn_history") for doc in documents):
+        return []
+    model = _history_model(store, sn, remote, inventory, current)
+    pending = remote.get("model") is None
+    known = {e["event_id"] for e in remote["events"]} if pending else set()
     grouped = {}
     notes = []
     for doc in documents:
@@ -410,7 +451,9 @@ def restore_history(store, sn, documents, remote, files, owner):
             if (store.report_identity(source) or {}).get("robot_id", robot) != robot:
                 reject("原编号在本机属于其他机器人。")
             evidence.guard_cycle(store, source, source + "#1")
-            project_originals(item["events"], source, sn, robot, remote["model"])
+            copies = project_originals(item["events"], source, sn, robot, model)
+            if pending and any(e["event_id"] not in known for e in copies):
+                reject("原编号记录与本轮平台台账不一致，请核对历史原件后重新同步。")
             grouped.setdefault(source, []).append(item)
     for source, group in grouped.items():
         robot = group[0]["robot_id"]

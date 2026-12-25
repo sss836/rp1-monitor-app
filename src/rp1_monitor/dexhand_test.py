@@ -116,6 +116,10 @@ def evaluate(data):
         return "不通过", "手部反馈故障码 " + "、".join(faults)
     if data["issue"]:
         return "待复核", data["issue"]
+    if "schema" in data:
+        from .dexhand_proof import evidence_issue
+        if issue := evidence_issue(data):
+            return "待复核", issue
     if not data["position_frames"] or not data["status_frames"]:
         return "待复核", "缺少位置或状态反馈，请核对接口、手部供电以及机器人端测试是否已执行"
     if not data["baseline"]:

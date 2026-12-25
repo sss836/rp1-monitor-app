@@ -262,7 +262,7 @@ def test_ssh_binds_observer_to_verified_robot(monkeypatch):
     assert dexhand_transport.observe(ctx, "", "right", cancel, phases.append) == received
     assert channel.closed and phases == ["checking", "moving", "stopping"]
     (argv,) = commands
-    assert argv[:4] == ["/usr/bin/python3", "-B", "-u", "-c"] and argv[5:] == ["right"]
+    assert argv[:4] == ["/usr/bin/python3", "-B", "-u", "-c"] and argv[5] == "right" and json.loads(argv[6]) == {"mode": "probe"}
     tree = ast.parse(argv[4])
     # The two fixed SDO identity reads run on the robot before its SDK is started.
     assert any(isinstance(node, ast.FunctionDef) and node.name == "verify_hand" for node in ast.walk(tree))

@@ -170,6 +170,23 @@ def select_board(board, cached, keys):
     return None if newer_legacy or (remote and remote != local) else board
 
 
+def _same_station_copy(local, remote):
+    """A restored form inherits this desk's station label, not a new observation."""
+    if not local or not remote:
+        return False
+    original = remote["row"]
+    key = local["row_key"]
+    return (
+        ((key in MOTOR_RESULT_KEYS and original.get("source_kind") == "ros2")
+         or (key in ("SYS-013/left", "SYS-013/right") and original.get("source_kind") == "socketcan"))
+        and key == remote["row_key"]
+        and local["observed_at"] == remote["observed_at"]
+        and "station_id" in original
+        and dict(local["row"], station_id=original["station_id"]) == original
+        and remote["record_id"] == _record_id(remote["observed_at"], original)
+    )
+
+
 def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, syncing):
     attachments, edit_times = clocks
     # SOC captures are supporting evidence; only a human hot-swap conclusion
@@ -201,6 +218,16 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
                 row, tested_at=remote["row"].get("tested_at", remote["observed_at"]))
             local = _entry(sn, robot_id, dof, content, _utc(last_edit["changed_at"]))
     if syncing:
+        if _same_station_copy(local, remote):
+            # Keep the actual source station and its verified ID on later syncs too.
+            local = remote
+            row["_restored_summary_token"] = hashlib.sha256(
+                ("robot:" + remote["record_id"]).encode()
+            ).hexdigest()
+        elif (motion and row.get("robot_summary") and not row["edited"]
+              and remote["record_id"] == _record_id(remote["observed_at"], remote["row"])):
+            # _remote_source linked verified segments to this same unedited summary.
+            row["_restored_summary_token"] = prior_token
         row["_robot_candidate"] = local
         row["_tested_at"] = entry_time(local or remote or {})
         row["_robot_inputs"] = inputs
@@ -275,7 +302,13 @@ def _entries(store, sn, robot_id):
                              actual_result=hand["reason"], verdict=hand["verdict"])
                 entry = _entry(sn, robot_id, dof, child, _utc(hand["ended_at"]))
                 if entry:
-                    entries.append(entry)
+                    with store.lock:
+                        cached = store.db.execute(
+                            "SELECT payload FROM robot_result_cache WHERE sn=? AND row_key=?",
+                            (sn, entry["row_key"]),
+                        ).fetchone()
+                    original = json.loads(cached[0]) if cached else None
+                    entries.append(original if _same_station_copy(entry, original) else entry)
         if row.get("zero_reference_summary"):
             zero = store.zero_reference_check(sn)
             states = {item["status"] for item in zero["report"]["results"]}

@@ -1049,15 +1049,39 @@ class FactoryStore:
             raise ValueError("灵巧手记录来源未知")
         verdict, reason = evaluate(capture)
         identifier = str(uuid4())
+        extra = {}
+        if capture.get("schema") == 2:
+            from .dexhand_proof import description, health_view, identity_ok
+            from .ledger_sync import current_cycle, ensure
+            ensure(self)
+            cid = current_cycle(self, sn)[0]
+            identifier = str(UUID(str(capture.get("test_id"))))
+            if capture.get("cycle_id") != cid:
+                raise ValueError("灵巧手测试轮次变化，请核对原始记录")
+            digest = hashlib.sha256(_json(capture).encode()).hexdigest()
+            extra.update(cycle_id=cid, capture_sha256=digest, installation=capture.get("installation"),
+                         device=capture.get("device"), schema=2, disabled_confirmed=capture.get("disabled") is True)
+            if identity_ok(capture.get("device"),capture["side"]):
+                result = health_view(capture.get("health", {}))
+                reason = (description(capture,digest) + f" 通信 {result['successful']}/{result['attempted']} · " + reason)
+            else:
+                reason = "DH116S 身份未核实 · " + reason
         summary = dict(id=identifier, robot_id=robot_id, source_kind=source_kind, side=capture["side"],
                        bus=capture["bus"], started_at=capture["started_at"], ended_at=capture["ended_at"],
-                       verdict=verdict, reason=reason, criterion=RULE)
+                       verdict=verdict, reason=reason, criterion=RULE, **extra)
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if self.model_dof(sn) != 28:
                 raise ValueError("灵巧手项目仅适用于28轴")
             self._check_identity(sn, robot_id, source_kind)
             raw = _json(capture)
+            previous = self.db.execute(
+                "SELECT sn,robot_id,source_kind,summary,capture FROM dexhand_checks WHERE id=?", (identifier,)
+            ).fetchone()
+            if previous:
+                if tuple(previous[:3]) != (sn, robot_id, source_kind) or previous["capture"] != raw:
+                    raise ValueError("同一灵巧手测试 ID 对应不同身份或原件，请核对")
+                return json.loads(previous["summary"])
             self.db.execute("INSERT INTO dexhand_checks VALUES(?,?,?,?,?,?,?)",
                             (identifier, sn, robot_id, source_kind, capture["side"], _json(summary), raw))
             self.db.execute("INSERT INTO dexhand_capture_hashes VALUES(?,?,'recorded')",

@@ -42,6 +42,10 @@ KEYS = dict(
 )
 
 
+class HistoryPending(ValueError):
+    """A historical comparison is pending. Current evidence may be backed up as incomplete."""
+
+
 def encode(data):
     return json.dumps(
         data, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")
@@ -467,12 +471,15 @@ def publish_file(path, target):
         os.link(path, target)
 
 
-def _saved_results(store, sn, candidates=None):
+def _saved_results(store, sn, candidates=None, restored=None):
     from .factory_result_summary import report_rows
 
     rows = report_rows(store, sn, include_robot_inputs=True)
     if candidates is not None:
         candidates.update({r["row_key"]: r["_robot_candidate"] for r in rows if r.get("_robot_candidate")})
+    if restored is not None:
+        restored.update({r["row_key"]: r["_restored_summary_token"] for r in rows
+                         if r.get("_restored_summary_token")})
     return {r["row_key"]: (r["source_token"], r["verdict"], r["edited"], r.get("_tested_at"))
             for r in rows
             if r["edited"] or r["verdict"] not in {"未测试", "不适用"}}
@@ -646,7 +653,8 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                                      [(sn, cid, r["source_token"]) for r in rows["report_source_history"]
                                       if r["source_token"] not in old_tokens])
             if cid or before:
-                after = _saved_results(store, sn, current_entries)
+                restored = {}
+                after = _saved_results(store, sn, current_entries, restored)
                 if cid:
                     from .motion_merge import remember_observations
                     remember_observations(store, sn, cid, current_entries, after, rows["report_source_history"])
@@ -671,10 +679,13 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                 new_board = _later_result(before, after, "SYS-001")
                 changed = [key for key, value in before.items() if after.get(key) != value
                            and key not in expanded
+                           and not (cid and not value[2] and value[-1] and restored.get(key) == value[0]
+                                    and after.get(key) and after[key][1] == value[1]
+                                    and after[key][-1] == value[-1])
                            and not _later_result(before, after, key)
                            and not (new_board and key in ledger.core.BOARD_ROWS and key not in after)]
                 if changed:
-                    raise ValueError("取回记录会改变本机已有结果，已保留本机数据，未合并。请核对 " + "、".join(changed))
+                    raise HistoryPending("取回记录会改变本机已有结果，已保留本机数据，未合并。请核对 " + "、".join(changed))
     return warnings
 
 
@@ -853,7 +864,8 @@ def restore(store, client, sn, n, owner, *, inventory=None, expected=None):
                 ledger.restore_summaries(dest, client, sn, cid)
         progress.stage("merge", "正在合并已校验的历史记录，保留本机修改")
         from .sn_correction import restore_history
-        notes.extend(restore_history(dest, sn, documents, remote, files, owner))
+        notes.extend(restore_history(dest, sn, documents, remote, files, owner,
+                                     inventory=inventory, current=None if closed else current))
         notes.extend(merge(dest, sn, groups, files, cid=cid, documents=documents))
         notes.extend(restore_pending(dest, sn, pending))
         pin(dest, sn, cid)

@@ -535,7 +535,21 @@ def status(store, sn):
                 verified = board_review.verified(core, candidate, states, tables, robot)
             if verified:
                 states = core.project(events, cycle_id, reviewed=[candidate["event_id"]], robot=robot, strict=meta.get("contract") == 1)
+    from . import desktop_hand_state, dexhand_proof
+    hand_policy = desktop_hand_state.policy_for(store,sn) or meta.get("hand_policy") or {}
+    hand_issues = []
+    if model_of(store, sn) == "28轴":
+        seen = {side: desktop_hand_state.device_for(store, sn, side, robot)
+                for side in desktop_hand_state.SIDES} if robot else {}
+        hand_issues = dexhand_proof.stale_hands(hand_policy, states, events, seen=seen)
+    ready = core.readiness(items, states)
     lines, overall = core.report_lines(items, states)
+    if hand_issues:
+        ready["hard_blockers"].append(dict(row_key="SYS-013",name="灵巧手连接与动作",reason="、".join(hand_issues)))
+        for line in lines:
+            if line["row_key"]=="SYS-013":
+                line.update(verdict="待复核",display="待复核",warning="、".join(hand_issues))
+        overall = "部分功能待测试"
     with store.lock:
         unsent = store.db.execute("SELECT count(*) FROM ledger_events WHERE sample=? AND cycle_id=? AND on_backend=0",
                                   (sn, cycle_id)).fetchone()[0]
@@ -565,12 +579,12 @@ def status(store, sn):
                     summary_hash=head.get("summary_sha256"), actual_result=str(row.get("actual_result") or ""))
     board_batch = states.get("SYS-001", {}).get("board_batch")
     return {"sn": sn, "cycle_id": cycle_id, "cycle_state": state, "model": model_of(store, sn),
-            "board_batch": board_batch, "tested_at": times,
+            "board_batch": board_batch, "tested_at": times, "hand_policy": hand_policy, "hand_issues": hand_issues,
             "comparison_ids": needed, "selection_digest": core.sha256_hex(core.canonical(selected)),
             "last_receipt": last_receipt(store, sn), "conflicts": conflicts,
             "missing_summaries": sum(e["summary"] is None and bool(e["summary_sha256"]) for e in events),
             "event_count": len(events), "basis_digest": core.basis_digest(events, cycle_id), "unsent": unsent,
-            "readiness": core.readiness(items, states), "rows": lines, "overall_if_submitted": overall,
+            "readiness": ready, "rows": lines, "overall_if_submitted": overall,
             "subitem_verdicts": {key: "未测试" if (key in core.BOARD_ROWS and board_batch
                                   and s.get("board_batch") != board_batch and s["status"] != "冲突")
                                   else s["verdict"] or s["status"] for key, s in states.items() if "/" in key},
@@ -686,9 +700,12 @@ def _pull(store, client, sn):
         raise _invalid()
     absent = [e["event_id"] for e in local_events(store, sn, cycle_id)
               if e["event_id"] not in events or (e["event_id"] in missing and e["summary"] is not None)]
+    if "hand_policy" in remote:
+        from .desktop_hand_state import cache_policy
+        cache_policy(store,sn,remote["hand_policy"])
     meta = dict(contract=remote.get("measurement_contract"), robot=(remote.get("identity") or {}).get("robot_id"),
                 reimage=remote.get("reimage_instance"), reviewed=remote.get("verified_reviews", []),
-                basis=remote.get("basis_digest"))
+                basis=remote.get("basis_digest"), hand_policy=remote.get("hand_policy") or {})
     with store.lock, store.db:
         store.db.execute("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)",
                          ("projection:" + cycle_id, json.dumps(meta)))
@@ -884,6 +901,8 @@ def review_basis(state):
     basis = {k: state[k] for k in ("sn", "cycle_id", "event_count", "basis_digest", "model",
                                     "catalog_digest", "identity_digest", "review_contract")}
     basis["selection_digest"] = state.get("selection_digest")
+    if (state.get("hand_policy") or {}).get("digest"):
+        basis["hand_digest"] = state["hand_policy"]["digest"]
     if state.get("wireless_review", {}).get("enabled"):
         basis["wireless_review"] = state["wireless_review"].copy()
     return basis
@@ -1138,6 +1157,8 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
     if current["unsent"]:
         raise LedgerSyncError("ledger_unsent", f"仍有 {current['unsent']} 条记录未上传平台，请联网后重试")
     current = restore_conflict_summaries(store, client, current)
+    if current.get("hand_issues"):
+        raise LedgerSyncError("hand_retest", "、".join(current["hand_issues"]))
     if current.get("reimage_blocker"):
         raise LedgerSyncError("ledger_reimage_required", current["reimage_blocker"])
     if expected is not None and review_basis(current) != expected:
@@ -1175,6 +1196,8 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
             "report_uploader": uploader.strip(), "acknowledged_rows": sorted(acknowledged), "ack_note": note}
     if current.get("measurement_contract") == 1:
         body["selection_digest"] = current["selection_digest"]
+    if (current.get("hand_policy") or {}).get("digest"):
+        body["hand_digest"] = current["hand_policy"]["digest"]
     body.update(wireless)
     if station_id:
         body["station_id"] = station_id
