@@ -300,3 +300,90 @@ def test_native_hand_policy_route_and_guard(tmp_path, monkeypatch):
             ("POST", BASE + sn + "/hands/installations", dict(payload=record, key=record["id"])),
         ]
         assert state.policy_for(store, sn) == dict(rules={}, installations={})
+
+
+def test_automatic_inventory_and_replacement(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from PySide6.QtWidgets import QApplication, QInputDialog, QLabel, QMessageBox, QWidget
+
+    from rp1_monitor import desktop_hands, dexhand_transport, ledger_sync
+
+    app = QApplication.instance() or QApplication([])
+    host = QWidget()
+    ctx = dict(connected=True, robot_id="RP-1", tunnel=object())
+    host.sn = "RP1-TEST"
+    host.busy = host.closing = host.closed = False
+    host.result_summary = SimpleNamespace(busy=False)
+    host.model = SimpleNamespace(currentData=lambda: 28)
+    host._motion_active_id = None
+    host._image_link = lambda: True
+    host.motor_maintenance_context = lambda: ctx
+    host.notice = QLabel()
+    host.hand_phase = SimpleNamespace(emit=lambda *_: None)
+    host.refresh_local = lambda: None
+    devices = {s: example_device(s) for s in state.SIDES}
+    actions, confirmations = [], []
+
+    def job(work, done, after_success=None, **_):
+        done(work())
+        if after_success:
+            after_success()
+
+    def observe(ctx, password, side, cancel, progress, device=None):
+        if device is None:
+            return dict(outcome="probe", device=devices[side])
+        actions.append(side)
+        raw = qualified(host.sn, side)
+        raw.update(
+            device=device,
+            confirmed_device=device,
+            started_at=f"2026-12-25T10:0{len(actions)}:00+00:00",
+            ended_at=f"2026-12-25T10:0{len(actions)}:43+00:00",
+        )
+        return raw
+
+    def confirm(parent, title, *args):
+        confirmations.append(title)
+        return QMessageBox.StandardButton.Yes
+
+    host._job = job
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a: pytest.fail("manual SN prompt"))
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: pytest.fail(a[2]))
+    monkeypatch.setattr(dexhand_transport, "observe", observe)
+    with closing(FactoryStore(tmp_path)) as store:
+        host.store = store
+        store.set_model_dof(host.sn, 28)
+        ledger_sync.ensure(store)
+        desktop_hands.start(host, "pending")
+        before = state.latest(store, host.sn)
+        assert actions == ["left", "right"]
+        assert all(r["verdict"] == "通过" for r in before.values())
+        old = devices["left"]["serial"]
+        ticket = dict(serial=old, id=str(uuid4()), version=122, hardware="H6E001")
+        policy = dict(rules={}, installations=dict(left=ticket))
+        state.cache_policy(store, host.sn, policy)
+        devices["left"] = dict(
+            devices["left"], serial="3" + old[1:], words=[3, *devices["left"]["words"][1:]]
+        )
+        desktop_hands.start(host, "probe")
+        assert len(actions) == 2
+        desktop_hands.start(host, "pending")
+        desktop_hands.start(host, "pending")
+        assert actions == ["left", "right", "left"]
+        assert confirmations == ["确认空载动作测试"] * 2
+        after = state.latest(store, host.sn)
+        assert after["right"] == before["right"]
+        assert len(store.dexhand_history(host.sn)) == 3
+        raw = state.read_raw(store, host.sn, after["left"])
+        assert raw["previous_serial"] == old and raw["installation"] is None
+        assert raw["observed_after"] == ticket["id"]
+        assert not proof.check_summary(policy, "left", after["left"]["reason"])
+        ticket["id"] = str(uuid4())
+        assert proof.check_summary(policy, "left", after["left"]["reason"])
+        devices["right"] = dict(devices["left"], side="right")
+        desktop_hands.start(host, "pending")
+        assert "SN 相同" in host.notice.text() and len(actions) == 3
+    host.close()
+    app.processEvents()

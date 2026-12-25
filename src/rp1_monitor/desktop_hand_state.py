@@ -57,7 +57,7 @@ def eligible(store, sn, item, policy):
         return issue
     device = device_for(store, sn, side, item["robot_id"])
     if device and device != item.get("device"):
-        return "当前 SN 或固件与历史实测不符，需复测"
+        return "实物已更换或固件已变化"
     return ""
 
 

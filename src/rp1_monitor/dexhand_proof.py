@@ -121,28 +121,48 @@ def evidence_issue(raw):
     return ""
 
 
+def association(policy, side, device):
+    """Keep maintenance receipts with the actual hand they describe."""
+    ticket = policy.get("installations", {}).get(side, {})
+    if ticket and ticket["serial"] == device["serial"]:
+        return {"installation": ticket["id"]}
+    return {"installation": None, "observed_after": ticket.get("id") or "-"}
+
+
 def description(raw, digest):
     d = raw["device"]
-    return (
+    text = (
         f"DH116S {d['serial']} {version(d['version'])} 安装 {raw.get('installation') or '-'} "
         f"原件 {digest}"
     )
+    if "observed_after" in raw:
+        text += " 自动识别 " + raw["observed_after"]
+    return text
 
 
-def restriction(policy, side, serial, firmware, installation):
+def restriction(policy, side, serial, firmware, installation, observed_after=None):
     install = policy.get("installations", {}).get(side)
     rule = policy.get("rules", {}).get(side)
-    if install and (
+    if observed_after is not None:
+        # A different physical hand starts a new measurement. A refresh of the
+        # same SN cannot discard its own upgrade / reflash requirement.
+        if (
+            installation not in (None, "-")
+            or (install and (install["serial"] == serial or observed_after != install["id"]))
+            or (not install and observed_after != "-")
+        ):
+            return "手部记录已更新，请同步后复测该侧"
+    elif install and (
         install["id"] != installation
         or serial != install["serial"]
         or firmware != install["version"]
     ):
-        return "安装记录已变化，请复测并核对实物"
+        return "安装记录已变化，请复测该侧"
     if rule:
-        if not install or install["hardware"] != rule["hardware"]:
-            return "请先登记手部 SN 和硬件型号"
         if firmware not in rule["allowed"]:
             return f"固件 {version(firmware)} 未获准，目标 {version(rule['target'])}"
+        if observed_after is not None or not install or install["hardware"] != rule["hardware"]:
+            return "手部硬件型号与批准清单不符"
     return ""
 
 
@@ -153,7 +173,15 @@ def check_summary(policy, side, text):
             return "历史记录缺少安装或固件信息，需复测"
         return ""
     serial, major, minor, task, _ = match.groups()
-    return restriction(policy, side, serial, int(major) * 100 + int(minor), task)
+    observed = re.match(r" 自动识别 ([a-f0-9-]{36}|-)(?: |$)", text[match.end() :])
+    return restriction(
+        policy,
+        side,
+        serial,
+        int(major) * 100 + int(minor),
+        task,
+        observed[1] if observed else None,
+    )
 
 
 def stale_hands(policy, states, events, *, seen=None):
@@ -183,7 +211,7 @@ def stale_hands(policy, states, events, *, seen=None):
                 or match[1] != device["serial"]
                 or int(match[2]) * 100 + int(match[3]) != device["version"]
             ):
-                issue = "实物 SN 或固件与本轮有效结果不符，请重新读取并核对"
+                issue = "实物已更换或固件已变化，待复测"
         if not issue and ("DH116S " in parent or PATTERN.search(text)):
             if not text or text not in parent or states.get(key, {}).get("verdict") != "通过":
                 issue = "主项与最新子项不一致，请核对"

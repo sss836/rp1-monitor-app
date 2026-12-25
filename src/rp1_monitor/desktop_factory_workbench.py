@@ -395,7 +395,7 @@ class FactoryWorkbench(QWidget):
             actions.addStretch()
             body.addLayout(actions)
             if code == "SYS-013":
-                body.addWidget(_label("核对手部身份和反馈 → 运行一轮动作 → 自动停止并核对失能 → 保存判定结果",
+                body.addWidget(_label("自动识别手部 SN 和固件 → 运行一轮动作 → 自动停止并核对失能 → 保存判定结果",
                                       "workbenchHint"))
         if row["category"] == "MOTION":
             if code == "SYS-011":

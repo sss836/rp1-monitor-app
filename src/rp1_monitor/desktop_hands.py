@@ -104,7 +104,7 @@ def refresh(host):
         target = proof.version(rule["target"]) if rule else "未配置"
         verdict = item["verdict"] if item else "未测试"
         if item and (reason := state.eligible(host.store, host.sn, item, policy)):
-            verdict = "待核对 · " + reason
+            verdict = "待复测 · " + reason
         d = d or (item or {}).get("device")
         detail = f"{d['serial']}  {proof.version(d['version'])}" if d else "未读取"
         rows.append(f"{label} · {'实机' if live else '历史'}  {detail}   目标 {target}   {verdict}")
@@ -204,7 +204,7 @@ def start(host, action, auto=False):
         if errors:
             failure(host, "；".join(errors))
         else:
-            host.notice.setText("左右手 SN 和版本已读取，可核对后测试。")
+            host.notice.setText("已自动识别左右手 SN 和固件版本。")
 
     def test():
         if not current() or action == "probe" or not devices or not available(host):
@@ -228,28 +228,18 @@ def start(host, action, auto=False):
             host.notice.setText("两侧已有有效结果。如需复测，点击对应手别。")
             return
         summary = []
+        links = {}
         for s in sides:
             label = state.SIDES[s]
             d = devices.get(s)
             if not d:
                 host.notice.setText(label + "身份未确认，请重新读取后再测。")
                 return
-            install = policy.get("installations", {}).get(s, {})
-            issue = proof.restriction(policy, s, d["serial"], d["version"], install.get("id"))
+            links[s] = proof.association(policy, s, d)
+            issue = proof.restriction(policy, s, d["serial"], d["version"], **links[s])
             if issue:
-                QMessageBox.warning(
-                    host, "核对手部安装记录", label + issue + "。请在版本与登记中核对。"
-                )
+                QMessageBox.warning(host, "灵巧手测试条件", label + issue)
                 return
-            if not install:
-                scanned_sn, ok = QInputDialog.getText(
-                    host, "核对手部 SN", label + " · 请扫描或输入该手铭牌的十六进制 SN"
-                )
-                if not ok:
-                    return
-                if scanned_sn.strip().upper() != d["serial"]:
-                    host.notice.setText("手部铭牌与回读不一致，未启动动作。")
-                    return
             summary.append(label + "  " + d["serial"] + "  " + proof.version(d["version"]))
         if len({d["serial"] for d in devices.values()}) != len(devices):
             host.notice.setText("左右手 SN 相同，请检查接线和身份。")
@@ -296,15 +286,17 @@ def start(host, action, auto=False):
                     break
                 host.hand_phase.emit(s)
                 raw = observe(ctx, password, s, cancel, host.hand_phase.emit, device=devices[s])
-                ticket = policy.get("installations", {}).get(s, {})
                 raw.update(
                     schema=2,
                     cycle_id=cid,
-                    installation=ticket.get("id"),
+                    **links[s],
                     policy_digest=policy.get("digest"),
                     rule_version=1,
                     test_id=str(uuid4()),
                 )
+                previous = (records.get(s) or {}).get("device") or {}
+                if previous.get("serial") and previous["serial"] != devices[s]["serial"]:
+                    raw["previous_serial"] = previous["serial"]
                 if raw.get("device") != devices[s]:
                     raw.update(issue="实物身份变化或回执不完整，需核对", outcome="cancelled")
                 saved.append(host.store.save_dexhand(sn, robot, "ros2", raw))
@@ -385,7 +377,8 @@ def manage(host):
         hardware.setPlaceholderText("核对物料标签，例如 H6E001")
         form.addRow("硬件代号", hardware)
         serial = QLineEdit()
-        form.addRow("扫描手部 SN", serial)
+        serial.setReadOnly(True)
+        form.addRow("实机手部 SN", serial)
         prefix = QLineEdit(sn)
         form.addRow("适用整机 SN 前缀", prefix)
         allowed = QLineEdit()
@@ -400,7 +393,7 @@ def manage(host):
             hand = policy.get("installations", {}).get(s)
             summary.setText(
                 (
-                    "已有登记  "
+                    "维护记录  "
                     + hand["serial"]
                     + "  "
                     + proof.version(hand["version"])
@@ -409,7 +402,7 @@ def manage(host):
                     + "  "
                     + hand["id"]
                     if hand
-                    else "尚无手部登记"
+                    else "暂无维护记录"
                 )
                 + "\n"
                 + (
@@ -424,6 +417,11 @@ def manage(host):
             mode = kind.currentData() == "rule"
             prefix.setEnabled(mode)
             allowed.setEnabled(mode)
+            ctx = host.motor_maintenance_context() or {}
+            device = state.device_for(host.store, sn, s, ctx.get("robot_id"))
+            live = host.hand_probe_key == key(host, ctx) and s in getattr(host, "hand_live", set())
+            serial.setText(device["serial"] if device and live else "")
+            serial.setPlaceholderText("请先重新读取")
             serial.setEnabled(not mode)
 
         kind.currentIndexChanged.connect(update)
@@ -500,7 +498,7 @@ def manage(host):
                 if not device or host.hand_probe_key != key(host, ctx) or s not in host.hand_live:
                     raise ValueError("请先在本次连接中重新读取手部身份")
                 if device["serial"] != serial.text().upper().strip():
-                    raise ValueError("扫描 SN 与读回值不符")
+                    raise ValueError("连接期间手部身份已变化，请重新读取")
                 record.update(
                     serial=device["serial"],
                     version=device["version"],
