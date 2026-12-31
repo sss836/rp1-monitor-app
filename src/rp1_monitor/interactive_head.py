@@ -207,6 +207,29 @@ def export_csv(snapshot, directory):
     return destination
 
 
+def report_review(snapshot):
+    """The public subset reviewed by the operator. No notes or controller payloads."""
+    checks = snapshot["checks"]
+    labels = {**RESULTS, "fail": "需复测"}
+    status = {key: "未测试" for key in CHECKS}
+    mode = None
+    for key, row in checks.items():
+        if key == "gamepad" and "gamepad" in row:
+            mode = "quick" if head_gamepad.is_quick(row["gamepad"]) else "full"
+        if (key == "network" and "pings" not in row) or (key == "gamepad" and not mode):
+            status[key] = "待复核"
+        else:
+            status[key] = labels[row["result"]]
+    capture = snapshot["capture"]
+    complete = capture and all(head_versions.PACKAGES[b][0] in r["versions"]
+                               for b, r in capture["boards"].items())
+    values = set(status.values())
+    overall = ("需复测" if "需复测" in values else "待复核" if "待复核" in values else
+               "未测试" if not checks else "通过" if complete and values == {"通过"} else "未完成")
+    return dict(schema=1, cycle_id=snapshot["cycle_id"], count=len(snapshot["history"]),
+                mode=mode, status=overall, checks=status)
+
+
 def summary(snapshot):
     capture = snapshot["capture"]
     if not capture:

@@ -237,3 +237,25 @@ def test_unified_receipt_distinguishes_review_rendering_and_delivery():
                               notification={"state": "FAILED"}, report_state="RENDERED"))
     for label in ("质检 待审核", "PDF 可下载", "证据 已核验", "飞书 发送失败", "测试人 张三", "提交人 李四"):
         assert label in text
+
+
+def test_formal_head_confirm_and_receipt_keep_one_mapping_result():
+    data = ledger()
+    state = data["ledger"]
+    review = dict(schema=1, count=3, cycle_id=state["cycle_id"], mode="quick", status="需复测",
+                  checks=dict(network="通过", quick="通过", gamepad="需复测"))
+    state["backup"].update(head_scope="platform", head_review=review)
+    panel = LedgerPanel(lambda *args: None, lambda: "RP1-0001")
+    panel.show_ledger(data)
+    dialog = LedgerReminderDialog(state)
+    confirmation = " ".join(label.text() for label in dialog.findChildren(QLabel))
+    for message in (confirmation, panel.status.text()):
+        assert "正式 PDF" in message and message.count("手柄映射") == 1
+        assert "手柄映射（快检） 需复测" in message and "仅覆盖机身" not in message
+    assert "机身全部适用项目已通过" in confirmation
+    receipt = dict(revision=3, head_summary=review, backup_fingerprint="a" * 64)
+    assert "SYS-016 交互头 需复测" in delivery_text(receipt, backup=state["backup"])
+    assert "请核对" not in delivery_text(receipt, backup=state["backup"])
+    state["backup"].update(fingerprint="b" * 64)
+    assert "原件与已提交版本不同" in delivery_text(receipt, backup=state["backup"])
+    assert "SYS-016" not in delivery_text(dict(revision=1))

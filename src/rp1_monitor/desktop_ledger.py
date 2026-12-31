@@ -41,10 +41,15 @@ ROBOT_STATES = {
 
 
 def head_backup_notice(backup):
-    """Describe SYS-016 storage without claiming a robot receipt or a PDF result."""
+    """Keep support for separate workstation, backup-only and formal-report contracts."""
     if backup.get("head_scope") == "workstation":
         return "SYS-016 交互头数据保存在本机，未上传平台。请在「交互头联调」核对 RK3588 留档回执。"
     if backup.get("head_scope") == "platform" and backup.get("fingerprint"):
+        if (review := backup.get("head_review")) and backup.get("complete"):
+            checks = review["checks"]
+            kind = {"quick": "（快检）", "full": "（完整检测）"}.get(review["mode"], "")
+            return (f"SYS-016 交互头原件已上传平台，正式 PDF 单列专项结论「{review['status']}」。"
+                    f"三板互通 {checks['network']} · 头部快检 {checks['quick']} · 手柄映射{kind} {checks['gamepad']}。")
         return "SYS-016 交互头原件已上传平台，联调结果请查看本机报告。"
     return ""
 
@@ -103,7 +108,7 @@ def wireless_review_text(review):
     return f"无线专项 · {details}。{note}。"
 
 
-def delivery_text(receipt, basis=None, wireless=None):
+def delivery_text(receipt, basis=None, wireless=None, backup=None):
     if not receipt:
         return "本轮未提交  ·  尚无报告"
     changed = basis and receipt.get("basis_digest") and receipt["basis_digest"] != basis
@@ -122,6 +127,12 @@ def delivery_text(receipt, basis=None, wireless=None):
             text += f"  ·  质检 {status}  ·  证据 {detail}"
         else:
             text += "  ·  未关联质检归档"
+    head = receipt.get("head_summary")
+    if isinstance(head, dict) and head.get("schema") == 1:
+        text += f"  ·  SYS-016 交互头 {head.get('status', '待核对')}"
+    if backup and backup.get("head_review") and backup.get("complete"):
+        if not isinstance(head, dict) or receipt.get("backup_fingerprint") != backup.get("fingerprint"):
+            text += "  ·  当前交互头或机身原件与已提交版本不同，请核对"
     if (wireless and receipt.get("wireless_digest") and receipt["wireless_digest"] != wireless["digest"]):
         return text + "  ·  当前无线记录与已提交版本不同，请核对"
     links = receipt.get("wireless_links")
@@ -343,7 +354,9 @@ class LedgerReminderDialog(QDialog):
                                 "各项目保留原测试人员。后续复测需重新提交。"))
         head_notice = head_backup_notice(ledger.get("backup") or {})
         if head_notice:
-            layout.addWidget(_label(head_notice + "本次整机报告结论仅覆盖机身项目。", "cardTitle"))
+            scope = ("机身与专项结论分别展示。" if ledger["backup"].get("head_review")
+                     else "本次整机报告结论仅覆盖机身项目。")
+            layout.addWidget(_label(head_notice + scope, "cardTitle"))
         if message := wireless_review_text(ledger.get("wireless_review")):
             layout.addWidget(_label(message))
         self.tester = QLineEdit()
@@ -891,7 +904,7 @@ class LedgerPanel(QWidget):
         if robot.get("message"):
             problems.append(robot["message"])
         self.status.setText("  ·  ".join(parts) + ("\n" + "\n".join(problems) if problems else ""))
-        message = delivery_text(ledger.get("last_receipt"), ledger.get("basis_digest"), ledger.get("wireless_review"))
+        message = delivery_text(ledger.get("last_receipt"), ledger.get("basis_digest"), ledger.get("wireless_review"), backup)
         missing = sum(1 for row in ledger.get("archives", []) if row["status"] == "evidence_uploading")
         if missing:
             message += f"  ·  本账号 {missing} 份证据待补传"

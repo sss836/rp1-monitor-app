@@ -983,12 +983,19 @@ def supports_head_backup(state):
     return type(contract) is int and contract == 1
 
 
+def supports_head_report(state):
+    contract = state.get("interactive_head_report_contract")
+    return supports_head_backup(state) and type(contract) is int and contract == 1
+
+
 def review_basis(state):
     basis = {k: state[k] for k in ("sn", "cycle_id", "event_count", "basis_digest", "model",
                                     "catalog_digest", "identity_digest", "review_contract")}
     basis["selection_digest"] = state.get("selection_digest")
     if supports_head_backup(state):
         basis["interactive_head_backup_contract"] = 1
+    if supports_head_report(state):
+        basis["interactive_head_report_contract"] = 1
     if state.get("image_upgrade"):
         basis["image_upgrade"] = state["image_upgrade"]
     if (state.get("hand_policy") or {}).get("digest"):
@@ -1118,6 +1125,8 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
     result["measurement_contract"] = remote.get("measurement_contract")
     if supports_head_backup(remote):
         result["interactive_head_backup_contract"] = 1
+    if supports_head_report(remote) and store.has_interactive_head(sn):
+        result["interactive_head_report_contract"] = 1
     result["submission_preflight_contract"] = remote.get("submission_preflight_contract")
     result["controller_check_contract"] = remote.get("controller_check_contract")
     result["correction_contract"] = remote.get("correction_contract")
@@ -1246,7 +1255,22 @@ def _check_wireless_receipt(receipt, submission, *, matched=False):
                         raise _invalid()
 
 
-def _check_submission_plan(client, current, n, body):
+def _check_head_summary(reply, review, fingerprint):
+    """Do not submit a missing/surprise appendix, or accept another snapshot's receipt."""
+    if not review:
+        if "head_summary" in reply:
+            raise _invalid()
+        return
+    item = reply.get("head_summary")
+    if (not isinstance(item, dict) or item.get("fingerprint") != fingerprint
+            or not isinstance(item.get("sha256"), str) or not core.HEX64.fullmatch(item["sha256"])
+            or type(item.get("schema")) is not int or type(item.get("count")) is not int
+            or any(key not in item or item[key] != value for key, value in review.items())):
+        raise LedgerSyncError("ledger_reply_invalid", "SYS-016 交互头回执与已核对的原件不同，请同步后核对报告。")
+    return item
+
+
+def _check_submission_plan(client, current, n, body, head_review=None):
     if current.get("submission_preflight_contract") != 1:
         return
     path = f"{BASE}{quote(current['sn'], safe='')}/cycles/{n}/submission-preflight"
@@ -1263,6 +1287,7 @@ def _check_submission_plan(client, current, n, body):
             or not isinstance(check.get("plan_digest"), str) or not core.HEX64.fullmatch(check["plan_digest"])):
         raise _invalid()
     body["plan_digest"] = check["plan_digest"]
+    return _check_head_summary(check, head_review, body["backup_fingerprint"])
 
 
 def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, tester=None, uploader=None,
@@ -1325,7 +1350,13 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
     if station_id:
         body["station_id"] = station_id
     _, n = core.parse_cycle(current["cycle_id"])
-    _check_submission_plan(client, current, n, body)
+    head_review = backup.get("head_review")
+    if (supports_head_report(current) != bool(head_review)
+            or (head_review and (current["model"] != "28轴" or backup.get("head_scope") != "platform"
+                                 or head_review["cycle_id"] != current["cycle_id"]
+                                 or current.get("submission_preflight_contract") != 1))):
+        raise LedgerSyncError("ledger_basis_stale", "SYS-016 机型或报告范围已变化，请重新同步后核对。")
+    head_plan = _check_submission_plan(client, current, n, body, head_review)
     if "plan_digest" in body:
         with store.lock, store.db:
             store.db.execute("BEGIN")
@@ -1342,6 +1373,9 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
                    for k in ("report_id", "submission_id", "archive_id"))
             or any(receipt.get(k) != body[k] for k in ("basis_digest", "backup_fingerprint",
                                                         "tester_name", "report_uploader"))):
+        raise _invalid()
+    confirmed = _check_head_summary(receipt, head_review, body["backup_fingerprint"])
+    if head_plan is not None and confirmed != head_plan:
         raise _invalid()
     lines = receipt.get("report_rows")
     expected_rows = {r["row_key"]: r for r in current["rows"]}

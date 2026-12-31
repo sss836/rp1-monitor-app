@@ -453,7 +453,7 @@ class ResultSummaryPanel(QWidget):
                 parts.append("原件备份未完成 · " + "、".join(backup.get("missing", [])[:2] or ["请重试同步"]))
         self.ledger_status.setToolTip("\n".join(backup.get("missing", [])))
         if ledger.get("last_receipt"):
-            parts.append(delivery_text(ledger["last_receipt"], ledger.get("basis_digest"), ledger.get("wireless_review")))
+            parts.append(delivery_text(ledger["last_receipt"], ledger.get("basis_digest"), ledger.get("wireless_review"), backup))
         self.ledger_status.setText("  ·  ".join(parts))
         self._render_ledger()
         if conflicts:

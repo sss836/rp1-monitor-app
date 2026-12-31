@@ -159,3 +159,74 @@ def test_v1_and_rk_archive_can_be_restored_in_either_order(
     assert second.model_label(ROBOT_SN) == "28轴＋交互头"
     assert evidence.items(second, ROBOT_SN)["light_observations"] == facts(api)["tables"]["light_observations"]
     assert not api.submissions
+
+
+@pytest.mark.parametrize("contract", [None, True, False, 1.0, "1", 2, 1])
+def test_formal_scope_requires_both_explicit_contracts(lab, station, monkeypatch, contract):
+    api, _ = lab
+    base_call = api.call
+
+    def supported(method, path, **kwargs):
+        reply = base_call(method, path, **kwargs)
+        if "cycle" in reply:
+            reply.update(interactive_head_report_contract=contract)
+        return reply
+
+    monkeypatch.setattr(api, "call", supported)
+    assert not ledger.supports_head_report(ledger.sync_backend(station, api, SN))
+    api.interactive_head_backup_contract = 1
+    state = ledger.sync_backend(station, api, SN)
+    backup = evidence.sync(station, api, SN, state, "tester")
+    assert backup["complete"] and backup["head_scope"] == "platform"
+    assert ("head_review" in backup) == (type(contract) is int and contract == 1)
+    assert ("interactive_head_report_contract" in ledger.review_basis(state)) == ("head_review" in backup)
+    if "head_review" in backup:
+        review = backup["head_review"]
+        assert review["count"] == 1 and review["checks"]["gamepad"] == "通过"
+        assert review["checks"]["quick"] == "未测试" and review["status"] == "未完成"
+        assert review["mode"] == "full"
+
+
+def test_explicit_review_required_for_summary_and_receipt(station):
+    review = head.report_review(head.current(station, SN))
+    item = dict(review, fingerprint="a" * 64, sha256="b" * 64)
+    check = ledger._check_head_summary
+    assert check(dict(head_summary=item), review, "a" * 64) == item
+    for field, wrong in (("schema", True), ("schema", 2), ("mode", "quick"),
+                         ("count", True), ("count", 0), ("fingerprint", "b" * 64),
+                         ("cycle_id", SN + "#2"), ("status", "通过"), ("checks", {}), ("sha256", "?")):
+        with pytest.raises(ledger.LedgerSyncError):
+            check(dict(head_summary={**item, field: wrong}), review, "a" * 64)
+    with pytest.raises(ledger.LedgerSyncError):
+        check({}, review, "a" * 64)
+    with pytest.raises(ledger.LedgerSyncError):
+        check(dict(head_summary=item), None, "a" * 64)
+    assert check({}, None, "a" * 64) is None
+
+
+def test_ordinary_variant_does_not_inherit_a_stale_marker_or_corrected_sn(lab, tmp_path):
+    api, _ = lab
+    api.interactive_head_backup_contract = 1
+    with closing(FactoryStore(tmp_path / "plain")) as store:
+        ledger.ensure(store)
+        store.manual_preview = (SN, ROBOT, "ros2")
+        store.set_model_dof(SN, 28, interactive_head=True)
+        store.save_light_observation(SN, True)
+        marker = evidence.items(store, SN)
+        store.set_model_dof(SN, 28, interactive_head=False)
+        ordinary = evidence.items(store, SN)
+        old = "SYNTH-CORRECTED"
+        store.set_model_dof(old, 28, interactive_head=True)
+        head.save_versions(store, old, ROBOT, old + "#1", VERSIONS)
+        with store.lock, store.db:
+            store.db.execute("INSERT INTO sn_corrections VALUES(?,?,?,?)", (old, SN, ROBOT, "fixture"))
+        ledger.record_local(store, SN)
+        state = ledger.sync_backend(store, api, SN)
+        result = evidence.sync(store, api, SN, state, "tester")
+        assert result["complete"] and "head_scope" not in result and "head_review" not in result
+        assert "sn_interactive_heads" not in facts(api)["tables"]
+        assert len(facts(api)["sn_history"][0]["tables"]["interactive_head_records"]) == 1
+        assert not evidence.combine([marker, ordinary])["sn_interactive_heads"]
+        assert evidence.combine([ordinary, marker])["sn_interactive_heads"] == [{"sn": SN}]
+        assert marker["sn_interactive_heads"] == [{"sn": SN}]
+        assert not store.has_interactive_head(SN)

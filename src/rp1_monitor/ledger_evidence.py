@@ -225,14 +225,15 @@ def _prepare(store, sn, cid, tmp, *, include_head):
     local = items(store, sn)
     scope = {}
 
-    def wire_tables(snapshot):
+    def wire_tables(snapshot, *, direct=False):
         if any(name in snapshot for name in HEAD_TABLES):
-            scope["head_scope"] = "platform" if include_head else "workstation"
+            if direct:
+                scope["head_scope"] = "platform" if include_head else "workstation"
             if not include_head:
                 return {name: rows for name, rows in snapshot.items() if name not in HEAD_TABLES}
         return snapshot
 
-    tables = wire_tables(local)
+    tables = wire_tables(local, direct=True)
     history = []
     with store.lock:
         links = list(store.db.execute("SELECT source,robot_id,proof FROM sn_corrections WHERE target=? ORDER BY source", (sn,)))
@@ -378,6 +379,17 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
         manifest, blocks, local, scope = _prepare(
             store, sn, cid, Path(d), include_head=ledger.supports_head_backup(state)
         )
+        if local.get("sn_interactive_heads") and ledger.supports_head_report(state):
+            from . import interactive_head
+
+            # Only the direct SN can select the model, never a corrected SN in sn_history.
+            # The end-of-backup comparison and submission fences cover all these rows.
+            with store.lock:
+                snapshot = interactive_head.current(store, sn)
+            if (manifest["model"] != "28轴" or snapshot["cycle_id"] != cid
+                    or local["sn_interactive_heads"] != [{"sn": sn}]):
+                raise ValueError("SYS-016 机型或轮次已变化，请重新同步。")
+            scope["head_review"] = interactive_head.report_review(snapshot)
         manifest["missing"].extend(review)
         manifest["missing"].extend(observer_issues)
         # Both a rejected transaction and unresolved edit warnings mean an incomplete
@@ -537,6 +549,12 @@ def combine(groups):
             merged[t].sort(key=lambda r: r["created_at"])
         if t == "report_edit_history":
             merged[t].sort(key=lambda r: r["changed_at"])
+    # A marker alone is a choice of variant, not an observation. An obsolete
+    # marker must not turn a later ordinary 28-axis backup into a head sample.
+    # Leave the original documents alone and always preserve actual measurements.
+    if (merged["sn_interactive_heads"] and not merged["interactive_head_records"]
+            and not groups[-1].get("sn_interactive_heads")):
+        merged["sn_interactive_heads"] = []
     return merged
 
 
