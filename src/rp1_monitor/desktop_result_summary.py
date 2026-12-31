@@ -114,6 +114,10 @@ class ResultSummaryPanel(QWidget):
         self.notice = _label("选择项目修改结论。可一次保存多项，原始记录和改判历史都会保留。")
         self.notice.setAccessibleName("汇总保存与导出状态")
         layout.addWidget(self.notice)
+        self.head_summary = _label()
+        self.head_summary.setAccessibleName("交互头本机联调记录")
+        self.head_summary.hide()
+        layout.addWidget(self.head_summary)
         station = QHBoxLayout()
         station.addWidget(QLabel("上位机编号（选填）"))
         self.station_edit = QComboBox()
@@ -503,12 +507,38 @@ class ResultSummaryPanel(QWidget):
         self.refresh()
         return True
 
+    def show_head_summary(self, snapshot):
+        from . import head_versions, interactive_head
+
+        if not snapshot or snapshot["sn"] != self.sn:
+            self.head_summary.clear()
+            self.head_summary.hide()
+            return
+        capture = snapshot["capture"]
+        text = ["SYS-016 交互头联调（本机记录）"]
+        if capture:
+            text.extend(f"{name} {capture['boards'][key]['versions'].get(head_versions.PACKAGES[key][0], '未读到')}"
+                        for key, name in head_versions.NAMES.items())
+        else:
+            text.append("未读取版本")
+        text.extend(f"{name} {interactive_head.RESULTS.get(snapshot['checks'].get(key, {}).get('result'), '未测试')}"
+                    for key, (name, _) in interactive_head.CHECKS.items())
+        for key in ("network", "gamepad"):
+            if row := snapshot["checks"].get(key):
+                text.append(row["note"])
+        self.head_summary.setText(" · ".join(text))
+        self.head_summary.show()
+
     def refresh(self):
         if self.busy or self.closing:
             return False
         previous = {r["row_key"]: (r["source_token"], r["edit_token"], r["verdict"])
                     for r in self._rows if r.get("sample_id") == self.sn}
         try:
+            self.show_head_summary(None)
+            if self.sn and self.store.has_interactive_head(self.sn):
+                from . import interactive_head
+                self.show_head_summary(interactive_head.current(self.store, self.sn))
             self._rows = self.store.report_rows(self.sn) if self.sn else []
         except Exception as exc:
             # Never show another SN's rows after a failed switch/read.
@@ -612,7 +642,7 @@ class ResultSummaryPanel(QWidget):
             simulation = "（模拟数据，不代表实机验收）" if row.get("source_kind") == "simulated" else ""
             origin = (row["robot_summary"] + "\n") if row.get("robot_summary") else ""
             self.identity_label.setText(
-                f"SN：{self.sn}　机型：{row.get('model', '')}　分类：{row.get('category', '')}\n"
+                f"SN：{self.sn}　机型：{self.store.model_label(self.sn)}　分类：{row.get('category', '')}\n"
                 f"本地编号：{row.get('case_code', '')}　层级：{row.get('level', '')}\n"
                 f"原始来源ID：{row.get('source_id') or '—'}　记录ID：{row.get('record_id') or '—'}\n"
                 f"数据来源：{row.get('source_kind') or '未知'} {simulation}\n"

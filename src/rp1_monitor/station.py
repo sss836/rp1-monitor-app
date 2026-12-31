@@ -22,7 +22,7 @@ from typing import Annotated, Literal
 import httpx
 from fastapi import Depends, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from sqlalchemy import select
 
@@ -102,6 +102,20 @@ class NativeRobotRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     robot_id: RobotId
     relay_url: str = Field(min_length=10, max_length=256)
+
+
+class _JoyStream(StreamingResponse):
+    """Close SSH even when the HTTP client disconnects between two yields."""
+
+    def __init__(self, samples):
+        self.samples = samples
+        super().__init__(samples, media_type="application/x-ndjson")
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self.samples.close()
 
 
 class ObserverUpdateRequest(NativeRobotRequest):
@@ -571,6 +585,43 @@ class StationManager:
             if self.connections.get(query.robot_id) is not connection or connection.tunnel is not tunnel:
                 raise ValueError("扫描期间机器人连接已变化，请重试")
         return data
+
+    def head_main_read(self, query, *, pings=False):
+        from .head_network import ping_main
+        from .head_versions import read_ssh
+
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url, require_robo=False)
+            tunnel = connection.tunnel
+        data = ping_main(tunnel, query.robot_id) if pings else read_ssh(tunnel, query.robot_id)
+        with self.state_lock:
+            if self.connections.get(query.robot_id) is not connection or connection.tunnel is not tunnel:
+                raise ValueError("读取期间主控连接已变化，请重新读取")
+        return {"robot_id": query.robot_id, "pings" if pings else "versions": data}
+
+    def head_main_joy(self, query):
+        from .head_gamepad_io import ssh_samples
+
+        with self.state_lock:
+            connection = self._authenticated_connection(query.robot_id, query.relay_url)
+            tunnel = connection.tunnel
+
+        def stream():
+            from contextlib import closing
+
+            try:
+                with closing(ssh_samples(tunnel, query.robot_id)) as samples:
+                    for sample in samples:
+                        with self.state_lock:
+                            now = self._authenticated_connection(query.robot_id, query.relay_url)
+                            if now is not connection or now.tunnel is not tunnel:
+                                raise ValueError("手柄监听期间主控连接已变化")
+                        yield json.dumps(dict(robot_id=query.robot_id, sample=sample)) + "\n"
+            except Exception:
+                incident = new_incident()
+                logging.getLogger("rp1.station").exception("head_main_joy", extra={"incident": incident})
+                yield json.dumps(dict(robot_id=query.robot_id, error=incident)) + "\n"
+        return stream()
 
     def deploy_revision(self, query):
         from .factory_deploy_revision import capture_ssh, read_ssh
@@ -1096,6 +1147,31 @@ def create_station_app(directory, port=DEFAULT_PORT, *, tunnel_factory=None):
             raise failure("wifi_inventory", "E-WIFI-READ", 409, str(error), query.robot_id) from None
         except Exception:
             raise failure("wifi_inventory", "E-WIFI-READ", 503, "读取无线网卡失败，请检查网线连接", query.robot_id) from None
+
+    @app.post("/api/v1/station/head-main-versions", dependencies=[Depends(reader)])
+    def head_main_versions(query: NativeRobotRequest):
+        try:
+            return manager.head_main_read(query)
+        except ValueError as error:
+            raise failure("head_main_versions", "E-HEAD-READ", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("head_main_versions", "E-HEAD-READ", 503, "主控软件包查询失败", query.robot_id) from None
+
+    @app.post("/api/v1/station/head-main-joy", dependencies=[Depends(reader)])
+    def head_main_joy(query: NativeRobotRequest):
+        try:
+            return _JoyStream(manager.head_main_joy(query))
+        except ValueError as error:
+            raise failure("head_main_joy", "E-HEAD-JOY", 409, str(error), query.robot_id) from None
+
+    @app.post("/api/v1/station/head-main-pings", dependencies=[Depends(reader)])
+    def head_main_pings(query: NativeRobotRequest):
+        try:
+            return manager.head_main_read(query, pings=True)
+        except ValueError as error:
+            raise failure("head_main_pings", "E-HEAD-PING", 409, str(error), query.robot_id) from None
+        except Exception:
+            raise failure("head_main_pings", "E-HEAD-PING", 503, "主控互通测试中断", query.robot_id) from None
 
     @app.post("/api/v1/station/deploy-revision", dependencies=[Depends(reader)])
     def deploy_revision(query: NativeRobotRequest):

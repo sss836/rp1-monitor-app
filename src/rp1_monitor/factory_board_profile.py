@@ -170,7 +170,7 @@ def _float(value):
         return None
 
 
-def factory_board_view(identity, report, profile, reports=None):
+def factory_board_view(identity, report, profile, reports=None, *, nx_usb=None):
     profile = BoardTestProfile.model_validate(profile)
     try:
         selected = plugin_version(identity, report)
@@ -188,7 +188,7 @@ def factory_board_view(identity, report, profile, reports=None):
                 return _outcome([], [], ["与 RP002 的镜像身份不一致，请在本机重新检查"], "")
             if profile.image_profiles and not version and identity in {"RP003", "RP011", "RP022", "RP029", "IMU_FIRMWARE"}:
                 return _outcome([], [], ["请先核对 RP002，无法选择镜像测试标准"], "")
-        view = _factory_board_view(identity, report, profile.effective(version), reports)
+        view = _factory_board_view(identity, report, profile.effective(version), reports, nx_usb=nx_usb)
         if selected and identity in {"RP002", "RP003", "RP012"}:
             observed = (environment_of(report).get("image") or {}).get("VERSION")
             label = f"镜像 {release_version(observed) or version or '待核对'} · {identity} 插件 {selected}"
@@ -198,7 +198,7 @@ def factory_board_view(identity, report, profile, reports=None):
         return BoardCheckView("未完成", "报告字段格式不匹配，无法按内置标准判定。", (), "更新采集端或展开原始证据核对；原始结果已保留。")
 
 
-def _factory_board_view(identity, report, profile, reports=None):
+def _factory_board_view(identity, report, profile, reports=None, *, nx_usb=None):
     """Apply explicit inventory criteria, preserving acquisition errors and raw data."""
     native = board_check_view(identity, report)
     plugin = plugin_version(identity, report)
@@ -248,6 +248,26 @@ def _factory_board_view(identity, report, profile, reports=None):
         if report.get("result") == "needs_review" and not failures:
             return _outcome(readings, [], ["原生插件要求人工复核"], "")
         return _outcome(readings, failures, [], f"镜像版本 {version} 符合本次允许版本。")
+    # Only the external hubs move to NX. Keep the RK3588 inventory, USB-CAN
+    # driver, errors and all unrecognised plug-ins under the original checks.
+    if (identity == "RP012" and nx_usb is not None and report
+            and report.get("result") in {"pass", "needs_review", "fail"}):
+        from . import head_usb
+
+        if plugin not in ("1.0", "1.1") or not isinstance((report.get("details") or {}).get("hubs"), list):
+            return _outcome([], [], ["主控扩展坞插件或清单不完整，无法核对本轮来源"], "")
+        proof = nx_usb.get(identity)
+        try:
+            devices = head_usb.inventory(proof, identity, report)
+        except ValueError as exc:
+            return _outcome([], [], [str(exc)], "")
+        hubs = [d for d in devices if (d["vendor_id"], d["product_id"]) == head_usb.HUB_3
+                and d["device_class"] == "09"]
+        readings = [f"NX {proof['address']} · {proof['observed_at']}，主控原件仅供对照。"]
+        readings.extend(f"NX {h['device']} · USB 3.0 Hub · {h['speed_mbps']} Mb/s" for h in hubs)
+        if not any(float(h["speed_mbps"]) >= 5000 for h in hubs):
+            return _outcome(readings, ["NX 未识别到速率达到 5000 Mb/s 的外部 USB 3.0 Hub"], [], "")
+        return _outcome(readings, [], [], "NX 外部 USB 3.0 Hub 已识别，速率达到 5000 Mb/s。")
     if not report or report.get("result") not in {"pass", "needs_review"}:
         return native
     details, reports = report.get("details") or {}, reports or {}
@@ -332,20 +352,43 @@ def _factory_board_view(identity, report, profile, reports=None):
         return _outcome(readings, failures, missing, "所需网口已识别，已检测到物理链路。")
     if identity == "RP011":
         devices = [row for row in details.get("devices", []) if isinstance(row, dict)]
+        nx_devices = None
+        if nx_usb is not None:
+            from . import head_usb
+
+            proof = nx_usb.get(identity)
+            try:
+                nx_devices = head_usb.inventory(proof, identity, report)
+                readings.append(f"NX {proof['address']} · {proof['observed_at']}。")
+            except ValueError as exc:
+                missing.append(str(exc))
+            if not {head_usb.HUB_2, head_usb.HUB_3}.issubset(
+                    {(r.vendor_id, r.product_id) for r in profile.usb_devices}):
+                missing.append("交互头机型的 NX 扩展坞标准缺少 USB2 或 USB3 项")
         for required in profile.usb_devices:
-            found = [row for row in devices if str(row.get("vendor_id", "")).lower() == required.vendor_id and str(row.get("product_id", "")).lower() == required.product_id]
+            label, inventory = required.label, devices
+            if nx_usb is not None:
+                if (required.vendor_id, required.product_id) in (head_usb.HUB_2, head_usb.HUB_3):
+                    if nx_devices is None:
+                        continue
+                    label = "NX " + label
+                    inventory = [row for row in nx_devices if row["device_class"] == "09"]
+                else:
+                    label = "RK3588 " + label
+            found = [row for row in inventory if str(row.get("vendor_id", "")).lower() == required.vendor_id
+                     and str(row.get("product_id", "")).lower() == required.product_id]
             count = len(found)
-            readings.append(f"{required.label} {required.vendor_id}:{required.product_id}：{count}/{required.count} 台。")
+            readings.append(f"{label} {required.vendor_id}:{required.product_id}：{count}/{required.count} 台。")
             if count != required.count:
-                failures.append(f"{required.label} 数量应为 {required.count}，实际 {count}")
+                failures.append(f"{label} 数量应为 {required.count}，实际 {count}")
             for row in found:
                 speed = _float(row.get("speed_mbps"))
                 if speed is None:
-                    missing.append(f"{required.label} 连接速率未提供")
+                    missing.append(f"{label} 连接速率未提供")
                 elif speed < required.min_speed_mbps:
-                    failures.append(f"{required.label} 速率 {speed:g}，要求至少 {required.min_speed_mbps:g} Mb/s")
+                    failures.append(f"{label} 速率 {speed:g}，要求至少 {required.min_speed_mbps:g} Mb/s")
                 else:
-                    readings.append(f"{required.label}：{speed:g} Mb/s，速率符合要求。")
+                    readings.append(f"{label}：{speed:g} Mb/s，速率符合要求。")
         return _outcome(readings, failures, missing, "必需 USB 设备齐全，数量与连接速率符合配置。")
     if identity == "RP029":
         ports = {f"/dev/{name}" if not str(name).startswith("/dev/") else str(name) for name in details.get("ports", [])}

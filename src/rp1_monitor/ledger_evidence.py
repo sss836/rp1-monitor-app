@@ -25,7 +25,8 @@ from .motion_sync import MotionSync
 TABLES = """sn_models manual_sample_origin board_snapshots board_evidence board_assessments
 calibration_checks light_observations calibration_confirmations wifi_tests dexhand_checks
 estop_pairing_checks functional_checks soc_observations segments attachments results
-report_source_history report_edit_history robot_result_cache report_edits""".split()
+report_source_history report_edit_history robot_result_cache report_edits
+sn_interactive_heads interactive_head_records""".split()
 KEYS = dict(
     segments="segment_id",
     attachments="attachment_id",
@@ -36,6 +37,8 @@ KEYS = dict(
     report_edits="row_key",
     robot_sample_binding="sample_id",
     sn_models="sn",
+    sn_interactive_heads="sn",
+    interactive_head_records="id",
     board_snapshots="sn",
     manual_sample_origin="sn",
     dexhand_capture_hashes="capture_id",
@@ -77,7 +80,7 @@ def items(store, sn):
         return read_rows(store, sn)
 
 
-def read_rows(store, sn):
+def read_rows(store, sn, *, include_empty_options=False):
     rows = {}
     for t in TABLES:
         rows[t] = [
@@ -101,6 +104,10 @@ def read_rows(store, sn):
         for row in group:
             row.pop("sequence", None)
             row.pop("seq", None)
+    # Use the very same shape for the wire facts, the post-upload guard and the
+    # submission digest. Old samples must not look edited after every upload.
+    if not include_empty_options and not rows["sn_interactive_heads"] and not rows["interactive_head_records"]:
+        del rows["sn_interactive_heads"], rows["interactive_head_records"]
     return rows
 
 
@@ -268,6 +275,7 @@ def prepare(store, sn, cid, tmp):
             if k
             not in (
                 "sn_models",
+                "sn_interactive_heads",
                 "robot_sample_binding",
                 "manual_sample_origin",
                 "board_snapshots",
@@ -435,6 +443,9 @@ def combine(groups):
         versions = reversed(groups) if t in ("report_edits", "robot_result_cache") else groups
         for tables in versions:
             counts = Counter()
+            # Pre-SYS-016 evidence predates the optional variant and its measurements.
+            if t in ("sn_interactive_heads", "interactive_head_records") and t not in tables:
+                continue
             for row in tables[t]:
                 raw = digest(encode(row))
                 counts[raw] += 1
@@ -634,7 +645,7 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
             prior_entries, current_entries = {}, {}
             verified = {}
             before = _saved_results(store, sn, prior_entries, verified=verified)
-            local = read_rows(store, sn)
+            local = read_rows(store, sn, include_empty_options=True)
             # Source tokens are only meaningful once measurements, cache and binding are loaded.
             for t in sorted(rows, key=lambda name: name == "report_edits"):
                 group = rows[t]
@@ -687,6 +698,9 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                         f"INSERT INTO {t}({names}) VALUES({args})", [row[k] for k in columns]
                     )
             store.report_identity(sn)
+            if rows.get("sn_interactive_heads") or rows.get("interactive_head_records"):
+                from . import interactive_head
+                interactive_head.validate_archive(store, sn)
             if cid:
                 from . import reimage
                 reimage.import_tags(store, sn, cid, documents)

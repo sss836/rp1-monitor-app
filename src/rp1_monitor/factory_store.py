@@ -648,6 +648,11 @@ class FactoryStore:
                 sample_id TEXT PRIMARY KEY, robot_id TEXT NOT NULL, synced_generation INTEGER);
             CREATE TABLE IF NOT EXISTS sn_models (
                 sn TEXT PRIMARY KEY, dof INTEGER NOT NULL CHECK(dof IN (24,28)));
+            CREATE TABLE IF NOT EXISTS sn_interactive_heads (sn TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS interactive_head_records (
+                id TEXT PRIMARY KEY, sn TEXT NOT NULL, cycle_id TEXT NOT NULL, robot_id TEXT NOT NULL,
+                observed_at TEXT NOT NULL, payload TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS interactive_head_sn ON interactive_head_records(sn,cycle_id,observed_at);
             CREATE TABLE IF NOT EXISTS dexhand_checks (
                 id TEXT PRIMARY KEY, sn TEXT NOT NULL, robot_id TEXT NOT NULL,
                 source_kind TEXT NOT NULL, side TEXT NOT NULL, summary TEXT NOT NULL, capture TEXT NOT NULL);
@@ -769,12 +774,38 @@ class FactoryStore:
             calibration = self.calibration_check(sn) or self.angle_calibration_check(sn) or self.zero_reference_check(sn)
             return calibration["report"]["dof"] if calibration else 24
 
-    def set_model_dof(self, sn, dof):
+    def has_interactive_head(self, sn):
+        with self.lock:
+            return bool(self.db.execute("SELECT 1 FROM sn_interactive_heads WHERE sn=?", (_sn(sn),)).fetchone())
+
+    def model_label(self, sn):
+        return f"{self.model_dof(sn)}轴" + ("＋交互头" if self.has_interactive_head(sn) else "")
+
+    def set_model_dof(self, sn, dof, *, interactive_head=None, connected_robot=None):
         sn = _sn(sn)
         if type(dof) is not int or dof not in (24, 28):
             raise ValueError("机型必须是24或28轴")
+        if interactive_head is not None and (type(interactive_head) is not bool or
+                                             (interactive_head and (dof != 28 or self.free_test))):
+            raise ValueError("交互头仅适用于有样品 SN 的 28 轴整机")
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if connected_robot is not None:
+                # Read the binding and the saved model in the same transaction as the preset.
+                binding = self.db.execute("SELECT robot_id FROM robot_sample_binding WHERE sample_id=?", (sn,)).fetchone()
+                if not binding or binding[0] != connected_robot or self.canonical_sn(sn) != sn:
+                    raise ValueError("连接与样品 SN 未核对，未应用预选机型")
+                self._check_identity(sn, connected_robot, "ros2")
+                saved = self.db.execute("SELECT dof FROM sn_models WHERE sn=?", (sn,)).fetchone()
+                if (saved and saved[0] != dof) or (not interactive_head and self.has_interactive_head(sn)):
+                    raise ValueError("预选机型与 SN 已存机型不一致，保留原机型，请在整机测试中核对")
+            # A DOF-only refresh from the ledger does not know the local hardware option.
+            if dof != 28 or interactive_head is False:
+                if self.db.execute("SELECT 1 FROM interactive_head_records WHERE sn=? LIMIT 1", (sn,)).fetchone():
+                    raise ValueError("本 SN 已有交互头联调记录，请保留 28 轴＋交互头机型")
+                self.db.execute("DELETE FROM sn_interactive_heads WHERE sn=?", (sn,))
+            elif interactive_head:
+                self.db.execute("INSERT OR IGNORE INTO sn_interactive_heads VALUES(?)", (sn,))
             if dof != 28 and self.db.execute("SELECT 1 FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone():
                 raise ValueError("本SN已有28轴灵巧手测试记录，不能更改机型")
             checks = (self.calibration_check(sn), self.angle_calibration_check(sn), self.zero_reference_check(sn))
@@ -968,6 +999,9 @@ class FactoryStore:
         return sorted(history.values(), key=wireless_order, reverse=True)
 
     def _check_identity(self, sn, robot_id, source_kind):
+        head = self.db.execute("SELECT robot_id FROM interactive_head_records WHERE sn=? LIMIT 1", (sn,)).fetchone()
+        if head and (head[0] != robot_id or source_kind != "ros2"):
+            raise ValueError("本 SN 已有另一台实机的交互头联调记录")
         origin = self.db.execute("SELECT robot_id,source_kind FROM manual_sample_origin WHERE sn=?", (sn,)).fetchone()
         if origin and tuple(origin) != (robot_id, source_kind):
             raise ValueError("该SN已有人工作业记录关联其他机器人或数据来源")
@@ -1008,6 +1042,9 @@ class FactoryStore:
             hand = self.db.execute("SELECT robot_id,source_kind FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone()
             if hand:
                 return dict(hand)
+            head = self.db.execute("SELECT robot_id FROM interactive_head_records WHERE sn=? LIMIT 1", (sn,)).fetchone()
+            if head:
+                return {"robot_id": head[0], "source_kind": "ros2"}
             origin = self.db.execute("SELECT robot_id,source_kind FROM manual_sample_origin WHERE sn=?", (sn,)).fetchone()
             if origin:
                 return dict(origin)
@@ -1022,6 +1059,7 @@ class FactoryStore:
                 SELECT sn,robot_id,source_kind FROM board_snapshots WHERE sn=:sn
                 UNION SELECT sn,robot_id,source_kind FROM manual_sample_origin WHERE sn=:sn
                 UNION SELECT sn,robot_id,source_kind FROM dexhand_checks WHERE sn=:sn
+                UNION SELECT sn,robot_id,'ros2' FROM interactive_head_records WHERE sn=:sn
                 UNION SELECT sample_id,robot_id,'ros2' FROM robot_sample_binding WHERE sample_id=:sn
                 UNION SELECT sn,robot_id,'ros2' FROM calibration_checks WHERE sn=:sn
                 UNION SELECT json_extract(manifest,'$.sn'),json_extract(manifest,'$.robot_id'),
@@ -1555,7 +1593,7 @@ class FactoryStore:
             self.db.execute("INSERT OR REPLACE INTO board_settings VALUES('rp1',?)", (_json(profile),))
         return profile
 
-    def save_board_snapshot(self, sn, robot_id, source_kind, reports, profile=None, *, batch_id=None):
+    def save_board_snapshot(self, sn, robot_id, source_kind, reports, profile=None, *, batch_id=None, nx_usb=None):
         sn = _sn(sn)
         robot_id, source_kind = _robot_id.validate_python(robot_id), _source_kind.validate_python(source_kind)
         if not isinstance(reports, dict) or len(reports) > len(BASIC_CHECKS):
@@ -1614,12 +1652,21 @@ class FactoryStore:
                 batch_id = previous["batch_id"]
             version = selected_image(heads)
             frozen_profile = standard.effective(version).model_dump(mode="json")
-            views = {identity: asdict(factory_board_view(identity, heads.get(identity), standard, heads)) for identity in BASIC_CHECKS}
+            usb = None
+            if self.has_interactive_head(sn):
+                from .head_usb import for_batch
+
+                usb = for_batch(sn, batch_id, heads, nx_usb, previous)
+            options = {"nx_usb": usb} if usb is not None else {}
+            views = {identity: asdict(factory_board_view(identity, heads.get(identity), standard, heads, **options))
+                     for identity in BASIC_CHECKS}
             counts = {label: sum(view["label"] == label for view in views.values()) for label in ("通过", "不通过", "未完成", "未检查")}
             assessment = dict(profile=frozen_profile, checks=views, counts=counts, image_version=version,
                               profile_source="image" if version in standard.image_profiles else "common",
                               inputs={identity: hashlib.sha256(_json(head).encode()).hexdigest() for identity, head in heads.items()})
             assessment["batch_id"] = batch_id
+            if usb is not None:
+                assessment["nx_usb"] = usb
             digest = hashlib.sha256(_json(assessment).encode()).hexdigest()
             assessment["assessed_at"] = _now()
             inserted = self.db.execute("INSERT OR IGNORE INTO board_assessments(sn,sha256,payload) VALUES(?,?,?)", (sn, digest, _json(assessment)))
@@ -1676,10 +1723,18 @@ class FactoryStore:
             if (not effective.bms_firmware_versions or not effective.imu_firmware_versions
                     or effective.model_dump(mode="json") != frozen["profile"]):
                 raise ValueError("当前测试标准与整轮判定不一致或固件基准缺失，请先核对标准。")
+            usb = None
+            if self.has_interactive_head(sn):
+                from .head_usb import for_batch
+
+                usb = for_batch(sn, frozen["batch_id"], heads, None, frozen)
+            elif "nx_usb" in frozen:
+                raise ValueError("原批次按交互头机型测试，请核对机型后重新自检。")
+            options = {"nx_usb": usb} if usb is not None else {}
             for key, head in heads.items():
                 if (not head or head["robot_id"] != original["robot_id"] or head["source_kind"] != original["source_kind"]
                         or frozen["checks"][key]["label"] != "通过"
-                        or factory_board_view(key, head, profile, heads).label != "通过"):
+                        or factory_board_view(key, head, profile, heads, **options).label != "通过"):
                     raise ValueError(f"原批次 {key} 缺少有效的通过证据，不能采用。")
             selection = dict(sn=sn, cycle=cycle, model=parent["model"], robot_id=original["robot_id"],
                              source=original["source_kind"], original=original["board_batch"], partial=partial,

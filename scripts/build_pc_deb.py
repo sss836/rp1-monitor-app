@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -21,6 +22,16 @@ DEFAULT_VERSION = runpy.run_path(str(ROOT / "src/rp1_monitor/__init__.py"))["__v
 APP_ROOT = "/opt/rp1-monitor-app"
 EXTRAS = "desktop,server,station"
 STATION_EXAMPLE = "deploy/station.toml.example"
+# Optional Ubuntu 24.04 amd64 payload from the verified PC/adb directory of the head SOP.
+HEAD_TOOLS = {
+    "adb_34.0.4-1build3_amd64.deb": "e36e005f1c4fc9b4c836f14f6a8c33efacb081e723977c4c8c6bbd0f3f44071c",
+    "android-libbase_34.0.4-1build3_amd64.deb": "528842562fdf34b62fedbd6c49733cd583ec249820575ce913062232431155d8",
+    "android-libboringssl_14.0.0+r11-4build1_amd64.deb": "5a86010e17484a0e7814d4976d21605fc8d75a4fa76dd8d02afa5aae61442099",
+    "android-libcutils_34.0.4-1build3_amd64.deb": "7bbde3f2e38cc9542128f0b9eeb8bd0fa1aacb795ce151b671ba690d469f5fa2",
+    "android-liblog_34.0.4-1build3_amd64.deb": "2b91d308ce13d133b69076a3f1fb254dccb51b72dfc216b1865d40a5cf1b53b2",
+    "android-libziparchive_34.0.4-1build3_amd64.deb": "eb6657afd452ec67ea0a726a76734bd65fe1e5f36b5ca4b97df9ab651d06a45a",
+}
+HEAD_DEPENDENCIES = ("libprotobuf32t64", "libbrotli1", "liblz4-1", "libusb-1.0-0", "libzstd1", "libbsd0")
 COLLECTOR_CALIBRATION_TOOLS = {
     "scripts/calibration_runtime.py": "src/rp1_monitor/calibration_runtime.py",
     "scripts/calibration_preflight.py": "src/rp1_monitor/calibration_preflight.py",
@@ -190,7 +201,24 @@ def prepare_source_and_wheels(output, wheelhouse=None, source_project=None, coll
     return source, resolved
 
 
-def prepare_package(source, wheelhouse, stage, version):
+def bundle_head_adb(directory, target, docs):
+    """Copy the private executable and its Android libraries, never run a maintainer script."""
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        for name, sha in HEAD_TOOLS.items():
+            package = directory / name
+            if (package.is_symlink() or not package.is_file() or
+                    hashlib.sha256(package.read_bytes()).hexdigest() != sha):
+                raise ValueError(f"Missing or unverified PC ADB package: {name}")
+            run(["dpkg-deb", "--extract", str(package), str(root)])
+        (target / "lib").mkdir(parents=True)
+        shutil.copyfile(root / "usr/lib/android-sdk/platform-tools/adb", target / "adb")
+        for lib in (root / "usr/lib/x86_64-linux-gnu/android").glob("*.so.0"):
+            shutil.copyfile(lib, target / "lib" / lib.name)
+        shutil.copytree(root / "usr/share/doc", docs)
+
+
+def prepare_package(source, wheelhouse, stage, version, *, head_adb_dir=None):
     """Create the package filesystem; this does not execute any maintainer script."""
     if not re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]*", version):
         raise ValueError("Invalid Debian version")
@@ -238,12 +266,16 @@ def prepare_package(source, wheelhouse, stage, version):
     ))
     write_file(stage / "DEBIAN/postinst", POSTINST, executable=True)
     write_file(stage / "DEBIAN/postrm", POSTRM, executable=True)
+    dependencies = DEPENDENCIES
+    if head_adb_dir:
+        bundle_head_adb(head_adb_dir, app / "head-tools", documentation / "head-tools")
+        dependencies += HEAD_DEPENDENCIES
     size = (sum(path.stat().st_size for path in stage.rglob("*") if path.is_file()) + 1023) // 1024
     write_file(stage / "DEBIAN/control", (
         f"Package: {PACKAGE}\nVersion: {version}\nSection: utils\nPriority: optional\n"
         f"Architecture: amd64\nInstalled-Size: {size}\n"
         "Maintainer: RP1 Monitor Maintainers\n"
-        f"Depends: {', '.join(DEPENDENCIES)}\n"
+        f"Depends: {', '.join(dependencies)}\n"
         "Description: RP1 PC monitor and editable factory result summaries\n"
         " PC-only Qt desktop, local factory summaries, relay and read-only web interface.\n"
         " Python dependencies install from the bundled wheels without network access.\n"
@@ -255,6 +287,8 @@ def prepare_package(source, wheelhouse, stage, version):
             path.chmod(0o755)
         elif path not in {stage / "usr/bin/rp1-monitor-app", stage / "DEBIAN/postinst", stage / "DEBIAN/postrm"}:
             path.chmod(0o644)
+    if head_adb_dir:
+        (app / "head-tools/adb").chmod(0o755)
     return stage
 
 
@@ -314,7 +348,8 @@ def collector_bundle_for_build(output, *, source=None, supplied=None, wheelhouse
     return candidate
 
 
-def build(output, *, version=DEFAULT_VERSION, wheelhouse=None, source=None, collector_bundle=None, collector_wheelhouse=None):
+def build(output, *, version=DEFAULT_VERSION, wheelhouse=None, source=None, collector_bundle=None, collector_wheelhouse=None,
+          head_adb_dir=None):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("Output already exists; choose a new directory. No existing package was replaced.")
@@ -328,7 +363,7 @@ def build(output, *, version=DEFAULT_VERSION, wheelhouse=None, source=None, coll
     release = runpy.run_path(str(ROOT / "src/rp1_monitor/collector_release.py"))
     release["verify"](robot_bundle)
     pc_source, resolved = prepare_source_and_wheels(output, wheelhouse, source, robot_bundle)
-    stage = prepare_package(pc_source, resolved, output / "package", version)
+    stage = prepare_package(pc_source, resolved, output / "package", version, head_adb_dir=head_adb_dir)
     target = output / f"{PACKAGE}_{version}_amd64.deb"
     run(["dpkg-deb", "--root-owner-group", "-Zxz", "--threads-max=2", "--build", str(stage), str(target)])
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
@@ -340,6 +375,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="New output directory; never overwritten")
     parser.add_argument("--version", default=DEFAULT_VERSION)
+    parser.add_argument("--head-adb-dir", type=Path, help="Bundle verified Ubuntu ADB tools from the head SOP pc/adb directory")
     parser.add_argument("--source", type=Path, help="Already exported rp1-monitor-pc source; copied cleanly before wheel building")
     parser.add_argument("--wheelhouse", type=Path, help="Existing complete dependency wheels; disables package-index access")
     parser.add_argument("--collector-bundle", type=Path, help="Verified Python 3.12 ARM64 collector ZIP to include")
@@ -347,7 +383,8 @@ def main():
     args = parser.parse_args()
     try:
         target = build(args.output, version=args.version, wheelhouse=args.wheelhouse, source=args.source,
-                       collector_bundle=args.collector_bundle, collector_wheelhouse=args.collector_wheelhouse)
+                       collector_bundle=args.collector_bundle, collector_wheelhouse=args.collector_wheelhouse,
+                       head_adb_dir=args.head_adb_dir)
     except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile, KeyError) as error:
         parser.exit(1, f"Build failed: {error}\nNew partial output, if any, has been kept for inspection.\n")
     print(target)

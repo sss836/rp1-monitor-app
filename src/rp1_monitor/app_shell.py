@@ -12,6 +12,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QComboBox,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -347,7 +348,7 @@ class AppMonitorWindow(MonitorWindow):
         trend_layout.addLayout(trend_body)
         self.pages.addWidget(trend)
         self.pages.addWidget(self.alert_page())
-        self.pages.addWidget(self.settings_page())
+        self.pages.addWidget(self.settings_page(free_test=free_test))
         self.pages.addWidget(self.operations_panel)
         self.pages.addWidget(self.operations_panel.board_panel)
         self.pages.addWidget(self.recordings_panel)
@@ -620,7 +621,9 @@ class AppMonitorWindow(MonitorWindow):
         layout.addStretch()
         return page
 
-    def settings_page(self):
+    def settings_page(self, *, free_test=False):
+        from .factory_test_catalog import FACTORY_MODELS
+
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 4, 0)
@@ -642,6 +645,17 @@ class AppMonitorWindow(MonitorWindow):
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(8)
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        if not free_test:
+            self.connection_model = QComboBox()
+            self.connection_model.setAccessibleName("连接前预选整机机型")
+            self.connection_model.addItem("自动 · 沿用样品 SN 的机型", None)
+            for index, (name, _, _) in enumerate(FACTORY_MODELS):
+                self.connection_model.addItem(name, index)
+            self.connection_model.setToolTip("仅用于下一次连接。读到 SN 后自动带入，可在整机测试中修改。")
+            model_row = QHBoxLayout()
+            model_row.addWidget(self.connection_model)
+            model_row.addWidget(label("连接后按 SN 带入，可在「整机测试」修改。"), 1)
+            form.addRow("整机机型", model_row)
         for title, widget in (
             ("连接方式", self.connection_mode),
             ("上位机服务", self.url),
@@ -891,6 +905,7 @@ class AppMonitorWindow(MonitorWindow):
     def _refresh_factory_board(self, sn):
         panel = self.factory_panel
         if sn and sn == panel.sn == panel.result_summary.sn:
+            self.operations_panel.board_panel.head_sn = sn if panel.store.has_interactive_head(sn) else ""
             snapshot = panel.result_rows[0].get("board") if panel.result_rows else None
             self.operations_panel.board_panel.set_factory_results(sn, panel.result_summary._rows, snapshot)
 
@@ -986,7 +1001,9 @@ class AppMonitorWindow(MonitorWindow):
                 and board.batch_context == (result["robot_id"], result["source_kind"], target["sn"])
                 and all(board.round_reports.get(k) == value for k, value in reports.items())):
             reports = board.round_reports
-        self.factory_panel.sync_board_snapshot(target["sn"], result["robot_id"], result["source_kind"], reports, target["profile"], batch_id=target["batch_id"])
+        self.factory_panel.sync_board_snapshot(target["sn"], result["robot_id"], result["source_kind"], reports,
+                                               target["profile"], batch_id=target["batch_id"],
+                                               nx_usb=getattr(board, "nx_usb", None))
         board.factory_save_note.setText(f"正在将本次检查保存到SN：{target['sn']}…")
 
     def sync_existing_board_results(self):
@@ -1030,7 +1047,8 @@ class AppMonitorWindow(MonitorWindow):
             board.factory_save_note.setText(f"未保存：{exc}。当前自检结果保留。")
             return
         source = next(iter(reports.values()))["source_kind"]
-        panel.sync_board_snapshot(sn, board.robot_id, source, reports, batch_id=batch_id)
+        panel.sync_board_snapshot(sn, board.robot_id, source, reports, batch_id=batch_id,
+                                  nx_usb=getattr(board, "nx_usb", None) if batch_id else None)
         board.factory_save_note.setText(f"正在将当前 {len(reports)} 项状态快照保存到SN：{sn}；保留原始时间和结论…")
 
     def factory_board_saved(self, sn, snapshot):

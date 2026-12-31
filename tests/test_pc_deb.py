@@ -265,3 +265,14 @@ def test_pc_bundle_reuses_verified_wheels_and_packages_current_calibration_tools
             assert archive.read(name) == data
             assert digests[name] == hashlib.sha256(data).hexdigest()
     assert builder.collector_bundle_for_build(tmp_path, source=pc_source, supplied=packed) == packed
+
+
+def test_optional_head_adb_rejects_missing_or_unknown_pc_packages(tmp_path):
+    source = tmp_path / "adb-pc"
+    source.mkdir()
+    target = tmp_path / "private"
+    for name in builder.HEAD_TOOLS:
+        (source / name).write_bytes(b"not the verified SOP package")
+    with pytest.raises(ValueError, match="unverified"):
+        builder.bundle_head_adb(source, target, tmp_path / "docs")
+    assert not target.exists()
