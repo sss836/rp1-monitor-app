@@ -267,6 +267,7 @@ class FactoryWorkbench(QWidget):
         self.host.head_button.setVisible(enabled)
         if not enabled:
             if code in self.case_items:
+                self.host.head_mirror.stop()
                 if self.current_code == code:
                     self.select_case("SYS-001")
                 self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(self.case_items.pop(code)))

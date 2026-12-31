@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from .board_check_view import BoardCheckView, board_check_view
+from .desktop_head_mirror import HeadMirror
 from .desktop_result_summary import ResultSummaryPanel
 from .factory_duration_policy import duration_status
 from .factory_models import FactorySegmentStart
@@ -264,6 +265,7 @@ class FactoryPanel(QScrollArea):
 
     def __init__(self, source_provider, directory=None, deploy_context_provider=None, *, free_test=False):
         super().__init__()
+        self.head_mirror = HeadMirror(self)
         self.source_provider = source_provider
         self.deploy_context_provider = deploy_context_provider or (lambda: {})
         self.hand_cancel = None
@@ -1193,6 +1195,8 @@ class FactoryPanel(QScrollArea):
             return
         changed = self.sn != sn
         if changed:
+            if self.sn:
+                self.head_mirror.stop()
             self._sync_progress = None
             self._sync_retry = self.motion_sync.path.exists()
             self._motion_next_poll = 0.0
@@ -3151,6 +3155,7 @@ class FactoryPanel(QScrollArea):
     def shutdown(self):
         if self.closed:
             return True
+        self.head_mirror.stop()
         mapping = getattr(getattr(self.workbench, "head_page", None), "gamepad_dialog", None)
         if mapping is not None and not mapping.cancel.is_set():
             mapping.reject()

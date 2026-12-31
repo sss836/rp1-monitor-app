@@ -10,6 +10,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
@@ -32,6 +33,8 @@ HEAD_TOOLS = {
     "android-libziparchive_34.0.4-1build3_amd64.deb": "eb6657afd452ec67ea0a726a76734bd65fe1e5f36b5ca4b97df9ab651d06a45a",
 }
 HEAD_DEPENDENCIES = ("libprotobuf32t64", "libbrotli1", "liblz4-1", "libusb-1.0-0", "libzstd1", "libbsd0")
+SCRCPY_RELEASE = "scrcpy-linux-x86_64-v5.2"
+SCRCPY_SHA256 = "b5a13b73dd82d39dd2816b68e28c2f1ef8944d116b29b21b7f0ffd4cda174a9d"
 COLLECTOR_CALIBRATION_TOOLS = {
     "scripts/calibration_runtime.py": "src/rp1_monitor/calibration_runtime.py",
     "scripts/calibration_preflight.py": "src/rp1_monitor/calibration_preflight.py",
@@ -218,7 +221,26 @@ def bundle_head_adb(directory, target, docs):
         shutil.copytree(root / "usr/share/doc", docs)
 
 
-def prepare_package(source, wheelhouse, stage, version, *, head_adb_dir=None):
+def bundle_head_mirror(archive, target, docs):
+    """Ship only the SOP client, server, window assets and license. Reuse the existing ADB."""
+    if archive.is_symlink() or not archive.is_file():
+        raise ValueError("Missing scrcpy archive from the head SOP")
+    with archive.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != SCRCPY_SHA256:
+            raise ValueError("Unverified scrcpy archive from the head SOP")
+        stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r:gz") as source:
+            for name in ("scrcpy", "scrcpy-server", "scrcpy.png", "disconnected.png", "LICENSE", "scrcpy.1"):
+                item = source.getmember(f"{SCRCPY_RELEASE}/{name}")
+                if not item.isfile():
+                    raise ValueError(f"Invalid scrcpy file: {name}")
+                dest = docs / "scrcpy" if name in ("LICENSE", "scrcpy.1") else target
+                dest.mkdir(parents=True, exist_ok=True)
+                with source.extractfile(item) as data, (dest / name).open("wb") as output:
+                    shutil.copyfileobj(data, output)
+
+
+def prepare_package(source, wheelhouse, stage, version, *, head_adb_dir=None, head_scrcpy=None):
     """Create the package filesystem; this does not execute any maintainer script."""
     if not re.fullmatch(r"[0-9][A-Za-z0-9.+:~\-]*", version):
         raise ValueError("Invalid Debian version")
@@ -270,6 +292,11 @@ def prepare_package(source, wheelhouse, stage, version, *, head_adb_dir=None):
     if head_adb_dir:
         bundle_head_adb(head_adb_dir, app / "head-tools", documentation / "head-tools")
         dependencies += HEAD_DEPENDENCIES
+    if head_scrcpy:
+        if not head_adb_dir:
+            raise ValueError("--head-scrcpy requires --head-adb-dir for offline workstations")
+        bundle_head_mirror(head_scrcpy, app / "head-tools", documentation / "head-tools")
+        dependencies += ("libudev1",)
     size = (sum(path.stat().st_size for path in stage.rglob("*") if path.is_file()) + 1023) // 1024
     write_file(stage / "DEBIAN/control", (
         f"Package: {PACKAGE}\nVersion: {version}\nSection: utils\nPriority: optional\n"
@@ -289,6 +316,8 @@ def prepare_package(source, wheelhouse, stage, version, *, head_adb_dir=None):
             path.chmod(0o644)
     if head_adb_dir:
         (app / "head-tools/adb").chmod(0o755)
+    if head_scrcpy:
+        (app / "head-tools/scrcpy").chmod(0o755)
     return stage
 
 
@@ -349,7 +378,7 @@ def collector_bundle_for_build(output, *, source=None, supplied=None, wheelhouse
 
 
 def build(output, *, version=DEFAULT_VERSION, wheelhouse=None, source=None, collector_bundle=None, collector_wheelhouse=None,
-          head_adb_dir=None):
+          head_adb_dir=None, head_scrcpy=None):
     output = Path(output)
     if output.exists() or output.is_symlink():
         raise ValueError("Output already exists; choose a new directory. No existing package was replaced.")
@@ -363,7 +392,8 @@ def build(output, *, version=DEFAULT_VERSION, wheelhouse=None, source=None, coll
     release = runpy.run_path(str(ROOT / "src/rp1_monitor/collector_release.py"))
     release["verify"](robot_bundle)
     pc_source, resolved = prepare_source_and_wheels(output, wheelhouse, source, robot_bundle)
-    stage = prepare_package(pc_source, resolved, output / "package", version, head_adb_dir=head_adb_dir)
+    stage = prepare_package(pc_source, resolved, output / "package", version, head_adb_dir=head_adb_dir,
+                            head_scrcpy=head_scrcpy)
     target = output / f"{PACKAGE}_{version}_amd64.deb"
     run(["dpkg-deb", "--root-owner-group", "-Zxz", "--threads-max=2", "--build", str(stage), str(target)])
     digest = hashlib.sha256(target.read_bytes()).hexdigest()
@@ -376,6 +406,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New output directory; never overwritten")
     parser.add_argument("--version", default=DEFAULT_VERSION)
     parser.add_argument("--head-adb-dir", type=Path, help="Bundle verified Ubuntu ADB tools from the head SOP pc/adb directory")
+    parser.add_argument("--head-scrcpy", type=Path, help="Bundle verified scrcpy 5.2 from the head SOP pc directory")
     parser.add_argument("--source", type=Path, help="Already exported rp1-monitor-pc source; copied cleanly before wheel building")
     parser.add_argument("--wheelhouse", type=Path, help="Existing complete dependency wheels; disables package-index access")
     parser.add_argument("--collector-bundle", type=Path, help="Verified Python 3.12 ARM64 collector ZIP to include")
@@ -384,7 +415,7 @@ def main():
     try:
         target = build(args.output, version=args.version, wheelhouse=args.wheelhouse, source=args.source,
                        collector_bundle=args.collector_bundle, collector_wheelhouse=args.collector_wheelhouse,
-                       head_adb_dir=args.head_adb_dir)
+                       head_adb_dir=args.head_adb_dir, head_scrcpy=args.head_scrcpy)
     except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile, KeyError) as error:
         parser.exit(1, f"Build failed: {error}\nNew partial output, if any, has been kept for inspection.\n")
     print(target)

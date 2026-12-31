@@ -25,6 +25,7 @@ from . import interactive_head as records
 from .desktop_factory import _table
 from .desktop_factory_workbench import _label
 from .desktop_head_gamepad import GamepadDialog
+from .desktop_head_mirror import MirrorControls
 from .factory_test_catalog import HEAD_CASE_CODE
 from .logging_setup import new_incident
 
@@ -66,8 +67,9 @@ class HeadChecksPage(QWidget):
         self.network_button = _button("一键测试三板互通", lambda: self.run_check("network"), primary=True)
         bar.addWidget(self.network_button)
         body.addLayout(bar)
-        body.addWidget(_label("自动读取三板版本并保存测试结果。头板 IP 仅用于连接，填写无线 IP 也只测有线互通。",
-                              "workbenchHelp"))
+        self.mirror_controls = MirrorControls(self.host.head_mirror, self.address)
+        self.address.textEdited.connect(self.host.head_mirror.stop)
+        body.addWidget(self.mirror_controls)
         links = QGridLayout()
         links.setHorizontalSpacing(12)
         links.setVerticalSpacing(4)

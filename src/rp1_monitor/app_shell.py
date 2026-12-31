@@ -362,6 +362,11 @@ class AppMonitorWindow(MonitorWindow):
             free_test=free_test,
         )
         self.pages.addWidget(self.factory_panel)
+        if not free_test and hasattr(self.factory_panel, "head_mirror"):
+            from .desktop_head_mirror import MirrorControls
+
+            self.head_mirror_controls = MirrorControls(self.factory_panel.head_mirror)
+            self.connection_form.insertRow(1, "交互头", self.head_mirror_controls)
         from .desktop_motor_maintenance import MotorMaintenancePanel
 
         self.motor_maintenance_panel = MotorMaintenancePanel()
@@ -1143,6 +1148,9 @@ class AppMonitorWindow(MonitorWindow):
         dialog.open()
 
     def clear_preview(self):
+        mirror = getattr(getattr(self, "factory_panel", None), "head_mirror", None)
+        if mirror and self.active_source_url:
+            mirror.stop()
         super().clear_preview()
         if self.shell_ready:
             self.update_factory_guidance()
