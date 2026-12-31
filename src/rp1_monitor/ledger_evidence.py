@@ -621,7 +621,7 @@ def _historical_motor_edits(store, sn, key, versions, head, measured):
     return True
 
 
-def _matching_edits(store, sn, cid, edits, warnings):
+def _matching_edits(store, sn, cid, edits, warnings, groups=()):
     """An edit is scoped to its measured input. A replaced source is history, not a vote."""
     grouped = {}
     for edit in edits:
@@ -652,6 +652,12 @@ def _matching_edits(store, sn, cid, edits, warnings):
                         "SELECT source_token,snapshot FROM report_source_history WHERE sn=? AND row_key=?", (sn, key))
                         if json.loads(payload).get("board_batch") == original["board_batch"]}
                     matching = [r for r in matching if r["source_token"] in tokens]
+        if not matching and groups:
+            from .ledger_edit_history import accounted_edits
+            if accounted_edits(store, sn, key, versions, states, by_id, measured.get(key), groups):
+                # The current receipt already includes its decision. Keep the full
+                # edit trail without replaying a form on another measurement.
+                continue
         if len(matching) == 1:
             selected.extend(matching)
         else:
@@ -720,7 +726,7 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
             for t in sorted(rows, key=lambda name: name == "report_edits"):
                 group = rows[t]
                 if t == "report_edits":
-                    group = _matching_edits(store, sn, cid, group, warnings)
+                    group = _matching_edits(store, sn, cid, group, warnings, groups)
                 columns = [
                     r[1]
                     for r in store.db.execute(f"PRAGMA table_info({t})")
@@ -994,8 +1000,14 @@ def restore(store, client, sn, n, owner, *, inventory=None, expected=None):
             if expected:
                 if any(current[k] != expected[k] for k in ("cycle_id","basis_digest","identity_digest")):
                     raise ValueError("下载期间平台实测或身份发生变化，已保留缓存，请重新同步")
-            if expected:
-                ledger.restore_summaries(dest, client, sn, cid)
+        # Manual restores and closed-cycle exports need the same checked bodies
+        # as automatic sync. A hash alone cannot identify a historical edit.
+        if closed:
+            if any(e["sn"] != sn or e["cycle_id"] != cid for e in remote["events"]):
+                raise ValueError("取回的摘要不属于当前轮次")
+            ledger.remember_cycle(dest, sn, cid, "CLOSED")
+            ledger.save_events(dest, ledger.core.merge(remote["events"]).values(), on_backend=True)
+        ledger.restore_summaries(dest, client, sn, cid)
         progress.stage("merge", "正在合并已校验的历史记录，保留本机修改")
         from .sn_correction import restore_history
         notes.extend(restore_history(dest, sn, documents, remote, files, owner,
@@ -1004,12 +1016,6 @@ def restore(store, client, sn, n, owner, *, inventory=None, expected=None):
         notes.extend(restore_pending(dest, sn, pending))
         pin(dest, sn, cid)
         dest.lock_sn_domain(sn, "MFG", owner)
-        if closed:
-            if any(e["sn"] != sn or e["cycle_id"] != cid for e in remote["events"]):
-                raise ValueError("取回的摘要不属于当前轮次")
-            ledger.remember_cycle(dest, sn, cid, "CLOSED")
-            ledger.save_events(dest, ledger.core.merge(remote["events"]).values(), on_backend=True)
-        ledger.restore_summaries(dest, client, sn, cid)
         state = ledger.status(dest, sn)
         if closed:
             state["history_path"] = str(dest.directory)
