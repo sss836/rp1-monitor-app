@@ -334,7 +334,7 @@ class NativePlatformService:
                 from .desktop_hand_state import cache_policy
                 cache_policy(store,sn,policy)
                 return {"hand_policy":policy}
-        if action in {"ledger_probe", "ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup", "ledger_restore", "ledger_find", "ledger_recover"}:
+        if action in {"ledger_identity_review", "ledger_probe", "ledger_status", "ledger_sync", "ledger_final_submit", "ledger_lookup", "ledger_restore", "ledger_find", "ledger_recover"}:
             return self._ledger(action, p)
         if action == "factory_results":
             return self._listing("/api/v1/factory/robot-result-archives", p, {"source_id", "robot_id", "serial_number", "status", "before", "limit"})
@@ -447,6 +447,13 @@ class NativePlatformService:
             binding = (owner, self.client.base_url, self.session()["generation"], sn)
             try:
                 ledger_sync.ensure(store)
+                if action == "ledger_identity_review":
+                    from .identity_review import review
+
+                    self._ledger_review = None
+                    if self.upload_refused or (self.update_check and not self.update_check.upload_allowed):
+                        raise ledger_sync.LedgerSyncError("ledger_identity_stale", "当前版本暂停上传，请先核对更新。")
+                    return review(store, self.client, p, binding)
                 if action == "ledger_probe":
                     return {"probe": ledger_evidence.probe(store, self.client, sn)}
                 if action == "ledger_recover":

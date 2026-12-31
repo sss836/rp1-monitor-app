@@ -77,7 +77,14 @@ def binding(home, root, enrollment):
     if not isinstance(robot, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", robot):
         raise ValueError("受管机器人编号无效")
     if header and (header["robot_id"], header["sn"]) != (robot, sn):
-        raise ValueError("测试档案与采集端编号或样品 SN 不一致")
+        if (not isinstance(header["robot_id"], str) or not header["robot_id"].isprintable()
+                or not header["sn"].isprintable()):
+            raise ValueError("测试档案身份格式无效，请先核对原件")
+        return dict(
+            plan="identity_conflict", healthy=False, machine=machine, robot_id=robot, sn=sn,
+            archive_robot_id=header["robot_id"], archive_sn=header["sn"],
+            proof=hashlib.sha256(rt._latest_bytes([machine, header, info])).hexdigest(),
+        ), info, release
     return dict(machine=machine, robot_id=robot, sn=sn), info, release
 
 
@@ -261,9 +268,27 @@ def protocol(robot):
     return True
 
 
+def check_review(home, root, request):
+    """Run again inside the collector management lock, including on the final write."""
+    report, info, release = binding(home, root, None)
+    robot = request["robot_id"]
+    if (report.get("plan") != "identity_conflict" or report["proof"] != request["identity_proof"]
+            or report["robot_id"] != robot or report["archive_robot_id"] != robot
+            or {report["sn"], report["archive_sn"]} != {request["sn"], request["source_sn"]}):
+        raise ValueError("核对期间身份已变化，请重新连接")
+    token = rt._process(root)
+    if not token or not rt._port_open() or not rt._owns_listener(token["pid"]):
+        raise ValueError("无法确认受管进程，请先在机器人采集端管理中核对运行状态")
+    owned_process(release, token, robot)
+    if rt._plain_parents(root / "state/mtbf-segments/offline-task.json", root).exists() or not protocol(robot):
+        raise ValueError("存在离线任务或无法确认采集端身份")
+    live_idle(robot)
+    return info
+
+
 def inspect(home, root, request):
     report, info, release = binding(home, root, request.get("enrollment"))
-    if report.get("plan") == "enroll":
+    if report.get("plan") in {"enroll", "identity_conflict"}:
         return report
     robot = report["robot_id"]
     expected = request["release"]

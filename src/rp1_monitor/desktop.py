@@ -1196,6 +1196,12 @@ class MonitorWindow(QMainWindow):
             if not same_endpoint():
                 fail("连接目标已变更，请重新连接并核对指纹")
                 return
+            if result.get("status") == "identity_conflict":
+                from .desktop_identity import show_conflict
+
+                fail(f"身份冲突，已暂停连接。请核对测试档案和采集端登记（诊断编号 {result['incident']}）")
+                show_conflict(self, result, lambda: current() and same_endpoint())
+                return
             if result.get("status") == "enrollment_required":
                 from .desktop_maintenance import enroll
 

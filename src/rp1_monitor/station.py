@@ -347,6 +347,25 @@ class StationManager:
                     if enrollment["host_pin"] != host_pin:
                         raise ValueError("登记期间 SSH 主机指纹变化，未安装")
                 maintenance = probe(candidate.transport, enrollment)
+                if maintenance["plan"] == "identity_conflict":
+                    robot = maintenance["robot_id"]
+                    reason = ""
+                    if query.expected_robot_id and query.expected_robot_id != robot:
+                        reason = "请先核对本窗口指定的机器人编号和 SSH 地址"
+                    elif enrollment or offline or robot in self.connections:
+                        reason = "请先核对原连接、已保存的记录和登记状态"
+                    elif self.store.engine.dialect.name != "postgresql":
+                        reason = "请先配置 PostgreSQL 长期历史库"
+                    else:
+                        address = host if query.ssh_port == 22 else f"[{host}]:{query.ssh_port}"
+                        self._stage_peer_key(pending_trust, query, address,
+                                             candidate.transport.get_remote_server_key(), robot)
+                    incident = new_incident()
+                    logging.getLogger("rp1.station").warning("station.identity_conflict", extra={
+                        "code": "E-STATION-IDENTITY", "incident": incident, "robot_id": robot})
+                    # The finally block closes the candidate and discards staged trust.
+                    return dict(status="identity_conflict", conflict=maintenance, host_pin=host_pin,
+                                blocked=reason, incident=incident)
                 if self.store.engine.dialect.name != "postgresql":
                     raise ValueError("SSH 只读诊断已完成。真机维护前需配置 PostgreSQL 长期历史库")
                 if maintenance["plan"] == "enroll":

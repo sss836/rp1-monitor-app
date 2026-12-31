@@ -36,8 +36,10 @@ def probe(transport, enrollment=None, robot=None):
     if robot:
         body["robot_id"] = robot
     report = CollectorManager.request_over_ssh(transport, body)
+    if robot and report.get("plan") == "identity_conflict":
+        raise ValueError("档案与采集端身份冲突，请在设备设置重新连接并核对")
     if (
-        report.get("plan") not in ACTIONS | {"enroll", "newer", "defer", "healthy"}
+        report.get("plan") not in ACTIONS | {"enroll", "newer", "defer", "healthy", "identity_conflict"}
         or not report.get("machine")
         or (robot and report.get("robot_id") != robot)
     ):

@@ -135,7 +135,8 @@ class SerialReviewDialog(QDialog):
         layout.addWidget(_label(f"机器人 {check['robot']}  ·  第 1 轮", "cardTitle"))
         layout.addWidget(_label(f"正式 SN　{check['primary']}　平台 {check['count']} 条\n"
                                 f"原编号　{check['source']}　工位事件 {check['local']} 条，"
-                                f"机器人事件 {check['device']} 条，无线 {check['wireless']} 条"))
+                                f"机器人事件 {check['device']} 条，旧摘要 {check.get('legacy', 0)} 条，"
+                                f"无线 {check['wireless']} 条"))
         changes = [label for key, label in (
             ("hw_changed", "主控指纹与平台不同"),
             ("os_changed", "系统实例与平台不同"),

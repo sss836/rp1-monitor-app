@@ -952,6 +952,10 @@ def _review_serial(home, root, request, header, installed, hw, os_id, now):
             or (header.get("last_submission") and header["sn"] == source)):
         raise ValueError("实机身份或已签发记录不允许合并，请重新核对")
     directory = _results_directory(home)
+    if "identity_proof" in request:
+        from .collector_maintenance import check_review
+
+        original = check_review(home, root, request)
     def snapshot(sn):
         events = _ledger_events(directory, robot, sn)
         if any(e["cycle_id"] != sn + "#1" for e in events.values()):
@@ -967,11 +971,22 @@ def _review_serial(home, root, request, header, installed, hw, os_id, now):
             raise ValueError("核对期间机器人记录已变化，请重新同步")
         _inactive(_current(root)[0])
         path = _sample_location(home, root, robot)
-        _write(path, {**_json(path), "sample_sn": target})
-        header = dict(header, sn=target, corrected_from=source, sn_bound_at=now,
-                      hw_fingerprint=hw, os_instance_id=os_id,
-                      sn_bound_by=str(request.get("bound_by") or "")[:128])
-        _publish_private(directory, directory / "identity.json", _latest_bytes(header))
+        if "identity_proof" in request:
+            # Preserve the exact pre-change metadata in the private archive, never overwrite a backup.
+            backup = _plain_parents(directory / ("identity-before-" + request["identity_proof"] + ".json"), home)
+            previous = _latest_bytes(dict(header=header, installation=original))
+            existing = _private_bytes(backup, 1024 * 1024)
+            if existing is None:
+                _publish_private(directory, backup, previous)
+            elif existing != previous:
+                raise ValueError("身份备份内容冲突，请先核对原件")
+        if installed != target or "identity_proof" not in request:
+            _write(path, {**_json(path), "sample_sn": target})
+        if header["sn"] != target or "identity_proof" not in request:
+            header = dict(header, sn=target, corrected_from=source, sn_bound_at=now,
+                          hw_fingerprint=hw, os_instance_id=os_id,
+                          sn_bound_by=str(request.get("bound_by") or "")[:128])
+            _publish_private(directory, directory / "identity.json", _latest_bytes(header))
     return dict(robot_id=robot, header=header, proof=proof, source_sn=source, sn=target,
                 target_wireless=current["wireless"], target_events=current["events"], **old)
 

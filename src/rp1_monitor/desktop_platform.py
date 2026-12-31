@@ -1756,7 +1756,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
                         note = "原件备份未确认，请查看本轮台账"
                     self.platform_notice.setText(
                         f"台账新增上传 {transfer.get('uploaded', 0)} 条 · 待上传 {ledger.get('unsent', 0)} 条 · {note}")
-                if action == "ledger_hand_policy":
+                if action in {"ledger_hand_policy", "ledger_identity_review"}:
                     # The dialog can open a second request. Release this worker first.
                     def show_hands():
                         if (not self._platform_closing and self._valid_session()
@@ -1838,6 +1838,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
         message = getattr(error, "message", None)
         if not isinstance(message, str) or not message:
             message = "平台操作未确认成功，请核对配置或刷新台账后重试。"
+        if self._request_action == "ledger_identity_review" and result["ticket"] == self._current_ticket:
+            self.connection_label.setText("身份核对未完成，请重新连接并核对台账。" + message)
         if self._request_action == "mtbf_result" and self.mtbf_panel.result_dialog:
             self.mtbf_panel.result_dialog.message.setText(message)
         if self._request_action in {"mtbf_start", "mtbf_end"}:

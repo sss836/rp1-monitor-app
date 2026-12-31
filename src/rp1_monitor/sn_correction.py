@@ -149,6 +149,7 @@ def inspect_serial(
     *,
     exchange=None,
     live=None,
+    review_scope=None,
 ):
     if state.get("correction_contract") != 1:
         return None
@@ -249,7 +250,7 @@ def inspect_serial(
                     [
                         binding,
                         context.get("generation"),
-                        context["relay_url"],
+                        review_scope or context["relay_url"],
                         request,
                         snap["proof"],
                         core.identity_digest(identity),
@@ -272,6 +273,7 @@ def inspect_serial(
                     hw_changed=hw_changed, os_changed=os_changed, header_changed=header_changed,
                     count=primary["event_count"],
                     device=len(snap["events"]),
+                    legacy=len(snap["legacy_entries"]),
                     local=len(ledger.local_events(store, source)),
                     wireless=len(snap["wireless"]),
                 )
@@ -323,6 +325,8 @@ def inspect_serial(
             reject("正式档案轮次不匹配。")
         wifi = _wifi(store, source, target, robot, snap)
         staged = signature()
+        if review_scope and exchange(context, dict(op="review_sn", **request)) != snap:
+            reject("核对期间机器人记录已变化，请重新连接。")
         receipt = client.call(
             "POST",
             ledger.BASE + quote(target, safe="") + "/sn-correction",
