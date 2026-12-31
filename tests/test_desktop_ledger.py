@@ -8,7 +8,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent  # noqa: E402
-from PySide6.QtWidgets import QApplication, QDialogButtonBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLabel  # noqa: E402
 
 from rp1_monitor.desktop_ledger import LedgerPanel, LedgerReminderDialog, delivery_text  # noqa: E402
 
@@ -66,6 +66,26 @@ def test_reminder_defaults_to_retest_and_needs_every_item_acknowledged():
     clean.uploader.setText("张三")
     assert clean.proceed.isEnabled() and clean.acknowledged() == []
     assert clean.findChild(QDialogButtonBox) is not None
+
+
+@pytest.mark.parametrize("scope", ["workstation", "platform", None])
+def test_head_backup_scope_in_panel_and_submission_review(scope):
+    data = ledger()
+    data["ledger"]["backup"]["head_scope"] = scope
+    panel = LedgerPanel(lambda *args: None, lambda: "RP1-0001")
+    panel.show_ledger(data)
+    dialog = LedgerReminderDialog(data["ledger"])
+    confirmation = " ".join(label.text() for label in dialog.findChildren(QLabel))
+    for message in (confirmation, panel.status.text()):
+        if scope == "workstation":
+            assert "SYS-016" in message and "未上传平台" in message and "RK3588" in message
+            assert "本机本轮已有数据已备份" not in message
+        elif scope == "platform":
+            assert "SYS-016 交互头原件已上传平台" in message
+        else:
+            assert "SYS-016" not in message
+    assert ("仅覆盖机身项目" in confirmation) == bool(scope)
+    assert not dialog.proceed.isEnabled()
 
 
 def test_panel_submits_only_after_the_executor_decides():

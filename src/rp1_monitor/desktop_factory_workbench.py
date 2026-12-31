@@ -24,7 +24,13 @@ from PySide6.QtWidgets import (
 from .dexhand_test import RULE as DEXHAND_RULE
 from .factory_case_review import QUESTIONS, RUN, available_decisions, can_skip_run
 from .factory_result_summary import current_measurement, motor_detail_issue
-from .factory_test_catalog import CATEGORY_NAMES, MOTION_CASE_CODES, WIFI_CASES, test_catalog
+from .factory_test_catalog import (
+    CATEGORY_NAMES,
+    HEAD_CASE_CODE,
+    MOTION_CASE_CODES,
+    WIFI_CASES,
+    test_catalog,
+)
 from .wifi_results import history_text
 from .wifi_results import verdict as wifi_verdict
 from .wifi_session import can_open as can_open_wifi
@@ -230,18 +236,40 @@ class FactoryWorkbench(QWidget):
 
         # Stable numeric order; grouping is available without sacrificing space for headers.
         for code, row in sorted(self.catalog.items()):
-            item = QTreeWidgetItem([f"{code}  {_SHORT_NAMES.get(code, row['name'])}", "未测"])
-            item.setData(0, Qt.ItemDataRole.UserRole, code)
-            item.setSizeHint(0, QSize(0, 31))
-            item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            self.tree.addTopLevelItem(item)
-            self.case_items[code] = item
+            self._add_case_item(code, row)
             self._build_page(row)
         self.tree.currentItemChanged.connect(self._tree_changed)
         host.notice.text_changed.connect(self._notice_changed)
         self.setStyleSheet(_STYLE)
         self.select_case("SYS-001")
         self.refresh_status([])
+
+    def _add_case_item(self, code, row):
+        item = QTreeWidgetItem([f"{code}  {_SHORT_NAMES.get(code, row['name'])}", "未测"])
+        item.setData(0, Qt.ItemDataRole.UserRole, code)
+        item.setSizeHint(0, QSize(0, 31))
+        item.setTextAlignment(1, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.tree.addTopLevelItem(item)
+        self.case_items[code] = item
+
+    def sync_head_option(self, enabled):
+        code = HEAD_CASE_CODE
+        self.host.head_button.setVisible(enabled)
+        if not enabled:
+            if code in self.case_items:
+                self.host.head_mirror.stop()
+                if self.current_code == code:
+                    self.select_case("SYS-001")
+                self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(self.case_items.pop(code)))
+                self.head_page.clear()
+            return
+        if code not in self.case_items:
+            if code not in self.catalog:
+                self.catalog[code] = next(row for row in test_catalog(28, interactive_head=True) if row["code"] == code)
+                self._build_page(self.catalog[code])
+            self._add_case_item(code, self.catalog[code])
+            self._filter_cases()
+        self.head_page.refresh()
 
     @property
     def current_page(self):
@@ -282,6 +310,14 @@ class FactoryWorkbench(QWidget):
             export_button.setEnabled(False)
             host.motion_export_buttons.append(export_button)
         body.addLayout(top)
+        if code == HEAD_CASE_CODE:
+            from .desktop_interactive_head import HeadChecksPage
+
+            self.head_page = HeadChecksPage(self)
+            body.addWidget(self.head_page)
+            self.case_pages[code] = page
+            self.pages.addWidget(page)
+            return
         for key, question in QUESTIONS.items():
             if key.split("/")[0] != code:
                 continue
@@ -498,6 +534,8 @@ class FactoryWorkbench(QWidget):
 
     def select_case(self, code):
         busy = self._busy or self.host.busy or getattr(getattr(self.host, "result_summary", None), "busy", False)
+        if code == HEAD_CASE_CODE and code not in self.case_items:
+            return False
         if code in WIFI_CASES and (code not in self.case_items or self.case_items[code].isDisabled()):
             return False
         if code not in self.case_pages or (busy and code != self.current_code):
@@ -511,6 +549,8 @@ class FactoryWorkbench(QWidget):
             with QSignalBlocker(self.tree):
                 self.tree.setCurrentItem(self.case_items[code])
         self.pages.setCurrentWidget(self.case_pages[code])
+        if code == HEAD_CASE_CODE:
+            self.head_page.refresh()
         if row["category"] == "MOTION":
             desired = {"SYS-009": "standing", "SYS-010": self._walk_type, "SYS-011": "stunt"}[code]
             with QSignalBlocker(host.test_type):
@@ -766,7 +806,7 @@ class FactoryWorkbench(QWidget):
         from . import reimage
         origins = reimage.labels(self.host.store, self.host.sn, self._rows) if self.host.sn else {}
         for code, item in self.case_items.items():
-            if code in WIFI_CASES:
+            if code in WIFI_CASES or code == HEAD_CASE_CODE:
                 continue
             row = by_code.get(code, {}) if self.host.sn else {}
             verdict = str(row.get("verdict") or "未测试")
@@ -837,7 +877,8 @@ class FactoryWorkbench(QWidget):
         total = sum(counts.values())
         message = (f"通过 {counts['passed']}/{total}   ·   未测 {counts['missing']}   ·   不通过 {counts['failed']}\n"
                    f"待核对 {counts['review']}   ·   模拟 {counts['simulated']}") if self.host.sn else "打开样品后显示本机测试进度"
-        self.pass_count.setText(f"已通过 {counts['passed']} / {total}" if self.host.sn else "待选样品")
+        count_title = "机身通过" if HEAD_CASE_CODE in self.case_items else "已通过"
+        self.pass_count.setText(f"{count_title} {counts['passed']} / {total}" if self.host.sn else "待选样品")
         self.case_summary.setText(message)
         self.case_progress.setRange(0, max(1, total))
         self.case_progress.setValue(counts["passed"])

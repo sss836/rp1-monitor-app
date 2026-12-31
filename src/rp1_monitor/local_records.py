@@ -148,6 +148,11 @@ class LocalRecordIndex:
                         "SELECT min(observed_at),max(observed_at) FROM robot_result_cache WHERE sn=?", (sn,)
                     ).fetchone()
                     times.extend(value for value in robot_times if value)
+                    model_label = store.model_label(sn)
+                    head_times = store.db.execute(
+                        "SELECT min(observed_at),max(observed_at) FROM interactive_head_records WHERE sn=?", (sn,)
+                    ).fetchone()
+                    times.extend(value for value in head_times if value)
                     domain = dict(
                         store.db.execute("SELECT * FROM sn_domain WHERE sn=?", (sn,)).fetchone()
                     )
@@ -158,7 +163,7 @@ class LocalRecordIndex:
                 counts = Counter(r["verdict"] for r in projects)
                 result = RecordSummary(
                     sn,
-                    rows[0]["model"],
+                    model_label,
                     domain["system"],
                     bool(domain["locked"]),
                     identity.get("robot_id", ""),

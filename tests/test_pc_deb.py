@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -265,3 +266,34 @@ def test_pc_bundle_reuses_verified_wheels_and_packages_current_calibration_tools
             assert archive.read(name) == data
             assert digests[name] == hashlib.sha256(data).hexdigest()
     assert builder.collector_bundle_for_build(tmp_path, source=pc_source, supplied=packed) == packed
+
+
+def test_optional_head_adb_rejects_missing_or_unknown_pc_packages(tmp_path):
+    source = tmp_path / "adb-pc"
+    source.mkdir()
+    target = tmp_path / "private"
+    for name in builder.HEAD_TOOLS:
+        (source / name).write_bytes(b"not the verified SOP package")
+    with pytest.raises(ValueError, match="unverified"):
+        builder.bundle_head_adb(source, target, tmp_path / "docs")
+    assert not target.exists()
+
+
+def test_offline_head_mirror_pins_client_server_assets_and_license(pc_source, wheelhouse, tmp_path, monkeypatch):
+    archive = tmp_path / "simulated.tar.gz"
+    with tarfile.open(archive, "w:gz") as output:
+        for name in ("scrcpy", "scrcpy-server", "scrcpy.png", "disconnected.png", "adb", "LICENSE", "scrcpy.1"):
+            output.add(file_at(tmp_path / "tools", name, name), arcname=f"{builder.SCRCPY_RELEASE}/{name}")
+    with pytest.raises(ValueError, match="Unverified"):
+        builder.bundle_head_mirror(archive, tmp_path / "unverified", tmp_path / "docs")
+    assert not (tmp_path / "unverified").exists()
+    monkeypatch.setattr(builder, "SCRCPY_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest())
+    monkeypatch.setattr(builder, "bundle_head_adb", lambda _, dest, docs: file_at(dest, "adb", "workstation"))
+    stage = builder.prepare_package(pc_source, wheelhouse, tmp_path / "stage", builder.DEFAULT_VERSION,
+                                    head_adb_dir=tmp_path, head_scrcpy=archive)
+    folder = stage / "opt/rp1-monitor-app/head-tools"
+    assert (folder / "adb").read_text() == "workstation"
+    assert (folder / "scrcpy-server").read_text() == "scrcpy-server"
+    assert (folder / "scrcpy").stat().st_mode & 0o777 == 0o755
+    assert (stage / "usr/share/doc/rp1-monitor-app/head-tools/scrcpy/LICENSE").read_text() == "LICENSE"
+    assert "libudev1" in (stage / "DEBIAN/control").read_text()

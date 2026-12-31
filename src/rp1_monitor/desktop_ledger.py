@@ -40,6 +40,15 @@ ROBOT_STATES = {
 }
 
 
+def head_backup_notice(backup):
+    """Describe SYS-016 storage without claiming a robot receipt or a PDF result."""
+    if backup.get("head_scope") == "workstation":
+        return "SYS-016 交互头数据保存在本机，未上传平台。请在「交互头联调」核对 RK3588 留档回执。"
+    if backup.get("head_scope") == "platform" and backup.get("fingerprint"):
+        return "SYS-016 交互头原件已上传平台，联调结果请查看本机报告。"
+    return ""
+
+
 def conflict_details(conflict, *, can_restore=False):
     lines = []
     for e in conflict["heads"]:
@@ -332,6 +341,9 @@ class LedgerReminderDialog(QDialog):
                                 f"{ledger['event_count']} 条记录  ·  {(ledger.get('basis_digest') or '')[:12]}"))
         layout.addWidget(_label("确认后，平台将归档 CSV 和证据、提交质检、生成 PDF 并发送飞书。"
                                 "各项目保留原测试人员。后续复测需重新提交。"))
+        head_notice = head_backup_notice(ledger.get("backup") or {})
+        if head_notice:
+            layout.addWidget(_label(head_notice + "本次整机报告结论仅覆盖机身项目。", "cardTitle"))
         if message := wireless_review_text(ledger.get("wireless_review")):
             layout.addWidget(_label(message))
         self.tester = QLineEdit()
@@ -363,7 +375,8 @@ class LedgerReminderDialog(QDialog):
             layout.addWidget(_label("报告会分别列出未测试、需复测和待复核项目。"
                                     "逐项核对后勾选。不适用项目仍单独标明。"))
         else:
-            layout.addWidget(_label(f"SN {ledger['sn']} 全部适用项目已通过。", "cardTitle"))
+            scope = "机身" if head_notice else ""
+            layout.addWidget(_label(f"SN {ledger['sn']} {scope}全部适用项目已通过。", "cardTitle"))
         self.note = QPlainTextEdit()
         self.note.setPlaceholderText("说明（可选，例如待测试项目的原因）")
         self.note.setMaximumHeight(72)
@@ -865,9 +878,13 @@ class LedgerPanel(QWidget):
             result_state = "有待传" if ledger["unsent"] else "已上传，仍需裁决" if ledger.get("conflicts") else "已同步"
             coverage = ("本机本轮已有数据已备份" if backup["complete"] else
                         "平台已接收可读原件，待补全" if backup.get("fingerprint") else "未完整备份，请重试同步")
+            if backup["complete"] and backup.get("head_scope") == "workstation":
+                coverage = "本轮机身原件已备份"
             problems.append("测试结果" + result_state +
                 f" · 原始日志 {counts.get('segment',0)} 份 · 曲线 {counts.get('chart',0)} 份 · 附件 {counts.get('attachment',0)} 份" +
                 " · " + coverage)
+            if notice := head_backup_notice(backup):
+                problems.append(notice)
             if not backup.get("observer"):
                 problems.append("未连接当前样品的采集端，仅核对本机；机器人上未取回的日志不在本次备份范围内。")
             problems.extend(backup["missing"])

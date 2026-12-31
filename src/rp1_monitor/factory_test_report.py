@@ -356,6 +356,60 @@ def _chapters(rows, board, verdicts):
         yield "</section>"
 
 
+def _head_section(snapshot):
+    from . import head_gamepad, head_network, head_versions, interactive_head
+    from .factory_test_catalog import HEAD_CASE_CODE
+
+    yield f"<h2>{HEAD_CASE_CODE} 交互头联调</h2>"
+    capture = snapshot["capture"]
+    if not capture:
+        yield "<p>本轮尚未读取三板版本，现场测试未登记。</p>"
+        return
+    yield (f"<p>{_text(snapshot['cycle_id'])} · 版本读取时间 {_text(capture['observed_at'])}<br>"
+           f"版本记录 {_text(capture['id'])}</p>")
+
+    def package_rows():
+        for board, name in head_versions.NAMES.items():
+            info = capture["boards"][board]
+            source = " · ".join(filter(None, (info["address"], info["model"])))
+            for package in head_versions.PACKAGES[board]:
+                yield name, source, package, info["error"] or info["versions"].get(package, "未读到")
+
+    def test_rows():
+        for key in interactive_head.CHECKS:
+            row = snapshot["checks"].get(key, {})
+            name, rule = interactive_head.check_label(key, row)
+            detail = "\n".join(filter(None, (row.get("at"), row.get("capture_id", "")[:8], row.get("note"))))
+            yield name, rule, interactive_head.RESULTS.get(row.get("result"), "未测试"), detail
+
+    yield _table(("板卡", "读取来源", "软件包", "已安装版本"), package_rows(), "", "head-versions")
+    links = snapshot["checks"].get("network", {}).get("pings")
+    if links:
+        def link_rows():
+            for key in head_network.ROUTES:
+                row = links[key]
+                result = head_network.LABELS[head_network.status(row)]
+                yield (head_network.direction(key), f"{row['source']} → {row['target']}",
+                       *head_network.readings(row), " ".join(filter(None, (result, row["error"]))))
+
+        yield _table(("方向", "源 IP → 目标 IP", "收/发", "丢包率", "平均延时 (ms)", "结果"),
+                     link_rows(), "", "head-links")
+    yield _table(("项目", "判据", "本组最新结果", "测试时间、版本记录及备注"), test_rows(), "", "head-results")
+    item = snapshot["checks"].get("gamepad", {})
+    if data := item.get("gamepad"):
+        title, _ = interactive_head.check_label("gamepad", item)
+        yield f'<section class="head-pad"><h2>SYS-016 {title}明细</h2>'
+        yield (f"<p>{_text(item['at'])} · {_text(item['note'])} · {head_gamepad.ENDINGS[data['end']]}<br>"
+               f"NX 输入 {data['frames']['nx']} 帧 · RK3588 /joy {data['frames']['rk']} 帧 · "
+               f"版本记录 {_text(item['capture_id'][:8])}</p>")
+        yield _table(("操作", "主控字段", "NX 输入", "RK3588 /joy", "穿透结果"), head_gamepad.lines(data), "", "head-pad-rows")
+        if head_gamepad.is_quick(data):
+            yield "<p>快检仅验证 A 键、左摇杆一个方向及两端复位，其他控件未逐项测试。</p>"
+        else:
+            yield "<p>摇杆显示有符号峰值和回中状态。扳机核对半扣、全扣及松开。未提供的可选键不计入总数。</p>"
+        yield "</section>"
+
+
 def _local_report_only(url):
     raise ValueError("整机报告仅使用内嵌数据")
 
@@ -371,6 +425,9 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         identity = store.report_identity(sn) or {}
         from . import factory_deploy_revision as revision
         deploy = revision.describe(revision.current(store, sn))
+        from . import interactive_head
+        has_head = store.has_interactive_head(sn)
+        head = interactive_head.current(store, sn) if has_head and selected_cases is None else None
         rows = store.report_rows(sn)
         for row in rows:
             if row.get("completion_note"):
@@ -420,7 +477,7 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
              f'<title>RP1 整机出厂测试报告 · {_text(sn)}</title><style>{style}</style></head><body class="{body_class}">',
              '<h1>RP1 整机出厂测试报告</h1>',
              f"<p>样品 SN　<b class='sample-id'>{_text(sn)}</b>　　 机器人　{_text(identity.get('robot_id'))}　　 "
-             f"机型　RP1 · {_text(rows[0]['model'])}<br>上位机　{_text(rows[0]['station_id'])}　　 "
+             f"机型　RP1 · {_text(rows[0]['model'])}{'＋交互头' if has_head else ''}<br>上位机　{_text(rows[0]['station_id'])}　　 "
              f"编制时间　{_text(generated.isoformat(timespec='seconds'))}</p>"]
     parts.append(f"<p>roboparty_deploy 提交号　{_text(deploy)}</p>")
     if board and (selected_cases is None or "SYS-001" in selected_cases):
@@ -437,7 +494,9 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         parts.append('<p class="alert">模拟数据（simulated）</p>')
     if selected_cases is not None:
         parts.append("<p>本次上传项目　" + _text("、".join(sorted(selected_cases))) + "</p>")
-    scope = "所选项目结论" if selected_cases is not None else "测试结论"
+    scope = "所选项目结论" if selected_cases is not None else ("机身测试结论" if head else "测试结论")
+    if head:
+        parts.append(f"<p><strong>交互头联调　{_text(interactive_head.summary(head))}</strong></p>")
     parts.append(f'<p class="conclusion"><strong>{scope}　{status}</strong>　'
                  + "　".join(f"{_text(k)} {v} 项" for k, v in totals.items()) + "</p><h2>逐项测试结果</h2>")
     overview = []
@@ -450,6 +509,10 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
             overview.extend(("", child["source_id"], child["test_name"], child["verdict"])
                             for child in rows if child["case_code"] == "SYS-010" and child["level"] == "子项")
     parts.append(_table(("类别", "编号", "测试项目", "现场结论"), overview, "暂无项目。", "overview"))
+    if head:
+        parts.append('<section class="interactive-head">')
+        parts.extend(_head_section(head))
+        parts.append("</section>")
     parts.extend(_chapters(rows, board, verdicts))
     if inspection:
         origin = "独立标准" if inspection["profile"] == "image" else "通用标准"

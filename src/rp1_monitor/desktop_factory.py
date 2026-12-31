@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
 )
 
 from .board_check_view import BoardCheckView, board_check_view
+from .desktop_head_mirror import HeadMirror
 from .desktop_result_summary import ResultSummaryPanel
 from .factory_duration_policy import duration_status
 from .factory_models import FactorySegmentStart
@@ -59,7 +60,9 @@ from .factory_test_catalog import (
     BOARD_CASE_CODES,
     CATEGORY_NAMES,
     ESTOP_PAIRING_CASE_CODE,
+    FACTORY_MODELS,
     FUNCTION_CASE_CODES,
+    HEAD_CASE_CODE,
     MOTION_CASE_CODES,
     MOTOR_PARAMETERS_CASE_CODE,
     TEST_FAMILIES,
@@ -262,6 +265,7 @@ class FactoryPanel(QScrollArea):
 
     def __init__(self, source_provider, directory=None, deploy_context_provider=None, *, free_test=False):
         super().__init__()
+        self.head_mirror = HeadMirror(self)
         self.source_provider = source_provider
         self.deploy_context_provider = deploy_context_provider or (lambda: {})
         self.hand_cancel = None
@@ -338,6 +342,7 @@ class FactoryPanel(QScrollArea):
         self.sn_edit.setPlaceholderText("输入或扫描整机SN")
         self.sn_edit.setAccessibleName("整机SN")
         self.sn_edit.lineEdit().returnPressed.connect(self.open_sn)
+        self.sn_edit.editTextChanged.connect(self._edited_sn)
         row.addWidget(self.sn_edit, 1)
         self._button(row, "打开临时记录" if free_test else "打开 / 新建SN", self.open_sn)
         if free_test:
@@ -348,8 +353,15 @@ class FactoryPanel(QScrollArea):
                                              self.start_free_test)
         self.free_test_button.setObjectName("factorySecondaryAction")
         self.model = QComboBox()
-        self.model.addItem("RP1 · 24轴", 24)
-        self.model.addItem("RP1 · 28轴", 28)
+        self.head_model_index = None
+        self._pending_model = None
+        for name, dof, head in FACTORY_MODELS:
+            if head:
+                if free_test:
+                    continue
+                self.head_model_index = self.model.count()
+            # All axis-dependent checks keep using the body DOF.
+            self.model.addItem(name, dof)
         self.model.setAccessibleName("工厂SN机型")
         self.model.currentIndexChanged.connect(self.model_changed)
         row.addWidget(self.model)
@@ -359,6 +371,11 @@ class FactoryPanel(QScrollArea):
         self.current_sn = _text("当前SN：未选择")
         identity_strip = QHBoxLayout()
         identity_strip.addWidget(self.current_sn, 1)
+        self.head_button = QPushButton("交互头联调")
+        self.head_button.setObjectName("factorySecondaryAction")
+        self.head_button.clicked.connect(self.open_head_checks)
+        self.head_button.hide()
+        identity_strip.addWidget(self.head_button)
         layout.addLayout(identity_strip)
 
         motion_connection = QWidget()
@@ -768,6 +785,23 @@ class FactoryPanel(QScrollArea):
     def select_case(self, code):
         return self.workbench.select_case(code)
 
+    def open_head_checks(self):
+        if self.select_case(HEAD_CASE_CODE):
+            self.work_tabs.setCurrentIndex(0)
+            self.verticalScrollBar().setValue(0)
+
+    def _edited_sn(self, value):
+        if self._pending_model and self._pending_model[0] != value.strip():
+            self._pending_model = None
+            self.current_sn.setText(f"样品 SN：{self.sn} · RP1 / {self.store.model_label(self.sn)} · 本地测试工作台")
+
+    def _restore_model(self):
+        index = (self.head_model_index if not self.store.free_test and self.store.has_interactive_head(self.sn)
+                 else self.model.findData(self.store.model_dof(self.sn)))
+        blocked = self.model.blockSignals(True)
+        self.model.setCurrentIndex(index)
+        self.model.blockSignals(blocked)
+
     def select_category(self, category):
         return self.workbench.select_category(category)
 
@@ -1121,20 +1155,19 @@ class FactoryPanel(QScrollArea):
         except ValueError as exc:
             self.notice.setText(str(exc))
             return
-        model = self.model.currentData()
-        known = sn in self.store.sample_ids()
-        if known:
-            model = self.store.model_dof(sn)
-        self._open_checked_sn(sn, model)
+        index = self.model.currentIndex()
+        if self._pending_model and self._pending_model[0] == sn:
+            index = self._pending_model[1]
+        self._open_checked_sn(sn, self.model.itemData(index), interactive_head=index == self.head_model_index)
 
-    def _open_checked_sn(self, sn, model):
+    def _open_checked_sn(self, sn, model, *, interactive_head=False):
         remote = getattr(self, "robot_results", None)
         if remote and remote.sample and sn != remote.sample and remote._connection()[0] == remote.key:
             self.notice.setText(f"已连接机器人登记的样品 SN 为 {remote.sample}，请在本机历史中查看其他样品。")
             return
         try:
             if sn not in self.store.sample_ids():
-                self.store.set_model_dof(sn, model)
+                self.store.set_model_dof(sn, model, interactive_head=interactive_head)
             rows = self.store.results(sn)
             if not any(row["history"] for row in rows) and not self.store.list_segments(sn):
                 self.store.save_result(sn, 1, "incomplete", "创建SN，待填写测试结果")
@@ -1152,6 +1185,8 @@ class FactoryPanel(QScrollArea):
             return
         changed = self.sn != sn
         if changed:
+            if self.sn:
+                self.head_mirror.stop()
             self._sync_progress = None
             self._sync_retry = self.motion_sync.path.exists()
             self._motion_next_poll = 0.0
@@ -1163,29 +1198,44 @@ class FactoryPanel(QScrollArea):
             self.key_data_note.setText("已切换SN，请选择本SN的记录查看关键统计。")
             self.curve_note.setText("已切换SN，请选择对应日志查看曲线。电脑原文件保留。")
         self.sn = sn
+        self._pending_model = None
         if changed:
             self.recheck_wifi_image()
         self._update_manual_origin()
-        self.model.blockSignals(True)
-        self.model.setCurrentIndex(self.model.findData(self.store.model_dof(sn)))
-        self.model.blockSignals(False)
+        self._restore_model()
         self.sn_edit.setEditText(sn)
-        self.current_sn.setText(f"样品 SN：{sn} · RP1 / {self.store.model_dof(sn)}轴 · 本地测试工作台")
         self.refresh_local()
         self.select_item()
         self.sn_changed.emit(sn)
 
     def model_changed(self):
         if self.sn:
+            if self.board_in_progress() or self.board_queue:
+                self._restore_model()
+                self.notice.setText("正在执行或保存硬件自检，请完成后再切换机型。")
+                return
+            pending = self.sn_edit.currentText().strip()
+            if not self.store.free_test and pending != self.sn:
+                # The operator can scan the next SN before choosing its body. Never
+                # change the open sample or enable its tools for the pending body.
+                self._pending_model = (pending, self.model.currentIndex()) if pending else None
+                label = self.model.currentText()
+                self._restore_model()
+                if pending:
+                    self.current_sn.setText(f"当前 {self.sn} · 新建 {pending} 将用 {label}，已有样品沿用原机型。请点击打开。")
+                return
+            self._pending_model = None
             try:
-                self.store.set_model_dof(self.sn, self.model.currentData())
+                self.store.set_model_dof(self.sn, self.model.currentData(),
+                                         interactive_head=self.model.currentIndex() == self.head_model_index)
             except ValueError as error:
                 self.notice.setText(str(error))
-                self.model.blockSignals(True)
-                self.model.setCurrentIndex(self.model.findData(self.store.model_dof(self.sn)))
-                self.model.blockSignals(False)
+                self._restore_model()
+                if self.workbench.current_code == HEAD_CASE_CODE:
+                    self.workbench.head_page.feedback.setText(str(error))
             self.refresh_local()
             self.select_item()
+            self.sn_changed.emit(self.sn)
         self.update_model_controls()
 
     def update_model_controls(self):
@@ -1224,7 +1274,9 @@ class FactoryPanel(QScrollArea):
         if self.store.free_test:
             self.current_sn.setText(f"自由测试 · {self.sn} · {self.model.currentData()}轴 · 仅保存本机临时结果")
         else:
-            self.current_sn.setText(f"样品 SN：{self.sn} · RP1 / {self.model.currentData()}轴 · 本地测试工作台")
+            self._restore_model()
+            self.current_sn.setText(f"样品 SN：{self.sn} · RP1 / {self.store.model_label(self.sn)} · 本地测试工作台")
+            self.workbench.sync_head_option(self.model.currentIndex() == self.head_model_index)
         if hasattr(self, "deploy_revision_label"):
             from . import factory_deploy_revision as revision
             self.deploy_revision_label.setText("部署版本　" + revision.describe(revision.current(self.store, self.sn)))
@@ -1432,7 +1484,8 @@ class FactoryPanel(QScrollArea):
 
         _, reason = eligibility(self)
         layout.addWidget(_text("SYS-014 和 SYS-015 为无线专项，不计入必测项。"))
-        rows = test_catalog(self.model.currentData(), wifi=True)
+        rows = test_catalog(self.model.currentData(), wifi=True,
+                            interactive_head=self.model.currentIndex() == self.head_model_index)
         table.setRowCount(len(rows))
         for index, row in enumerate(rows):
             children = row.get("subchecks", [])
@@ -2090,17 +2143,19 @@ class FactoryPanel(QScrollArea):
         self.board_profile_values = self.store.save_board_profile(values)
         return self.board_profile_values
 
-    def sync_board_snapshot(self, sn, robot_id, source_kind, reports, profile=None, *, batch_id=None):
+    def sync_board_snapshot(self, sn, robot_id, source_kind, reports, profile=None, *, batch_id=None, nx_usb=None):
         """Keep the SN captured by the caller even when another local job is running."""
         if self.closing or not sn or not reports:
             return
-        self.board_queue.append((sn, robot_id, source_kind, json.loads(json.dumps(reports)), json.loads(json.dumps(profile or self.board_profile_values)), batch_id))
+        self.board_queue.append((sn, robot_id, source_kind, json.loads(json.dumps(reports)),
+                                 json.loads(json.dumps(profile or self.board_profile_values)), batch_id,
+                                 json.loads(json.dumps(nx_usb)) if nx_usb else None))
         self._drain_board_sync()
 
     def _drain_board_sync(self):
         if self.busy or self.result_summary.busy or not self.board_queue or self.closed:
             return
-        sn, robot_id, source_kind, reports, profile, batch_id = self.board_queue.pop(0)
+        sn, robot_id, source_kind, reports, profile, batch_id, nx_usb = self.board_queue.pop(0)
         # shutdown waits for queued evidence writes, without making a robot request.
         def saved(board):
             if self.sn == sn:
@@ -2109,7 +2164,8 @@ class FactoryPanel(QScrollArea):
             self.board_saved.emit(sn, board)
         def failed(exc):
             self.board_saved.emit(sn, {"error": str(exc)})
-        self._job(lambda: self.store.save_board_snapshot(sn, robot_id, source_kind, reports, profile, batch_id=batch_id), saved, failed, allow_closing=True)
+        self._job(lambda: self.store.save_board_snapshot(sn, robot_id, source_kind, reports, profile,
+                                                        batch_id=batch_id, nx_usb=nx_usb), saved, failed, allow_closing=True)
 
     @staticmethod
     def _fill(table, row, values):
@@ -3048,6 +3104,11 @@ class FactoryPanel(QScrollArea):
     def shutdown(self):
         if self.closed:
             return True
+        self.head_mirror.stop()
+        mapping = getattr(getattr(self.workbench, "head_page", None), "gamepad_dialog", None)
+        if mapping is not None and not mapping.cancel.is_set():
+            mapping.reject()
+            return False
         if self.wifi_dialog:
             self.wifi_dialog.reject()
             return False

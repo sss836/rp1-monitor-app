@@ -2,6 +2,11 @@
 
 SUITE_CODE = "SYS"
 SUITE_NAME = "整机测试"
+FACTORY_MODELS = (
+    ("RP1 · 24轴", 24, False),
+    ("RP1 · 28轴", 28, False),
+    ("RP1 · 28轴＋交互头", 28, True),
+)
 TEST_FAMILIES = {
     "SYS": "整机测试",
     "UNIT-AGING": "单元老化测试",
@@ -48,9 +53,10 @@ def standalone_catalog():
 
 
 WIFI_CASES = {"SYS-014": "Wi-Fi 连接测试", "SYS-015": "机器人 AP 热点"}
+HEAD_CASE_CODE = "SYS-016"
 
 
-def test_catalog(dof=24, *, wifi=False):
+def test_catalog(dof=24, *, wifi=False, interactive_head=False):
     from .factory_basic_checks import BASIC_CHECKS
 
     rows = [dict(code=BASIC_CASE_CODE, category="CTRL", name="基础自检（17项）", source_id="BASIC_CHECKS",
@@ -75,4 +81,7 @@ def test_catalog(dof=24, *, wifi=False):
     if wifi:
         rows.extend(dict(code=code, category="CTRL", name=name, source_id="Wi-Fi · 2.0.5 无线专项",
                          item=1, applicable=True) for code, name in WIFI_CASES.items())
+    if dof == 28 and interactive_head:
+        rows.append(dict(code=HEAD_CASE_CODE, category="FUNC", name="交互头联调",
+                         source_id="三板版本与人工测试记录", item=4, applicable=True))
     return rows

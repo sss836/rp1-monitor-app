@@ -1749,7 +1749,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
                     if ledger.get("upload_allowed") is False:
                         note = "当前只读取台账，尚未上传"
                     elif backup.get("complete"):
-                        note = "原件备份完成"
+                        note = ("机身原件备份完成，SYS-016 未上传平台"
+                                if backup.get("head_scope") == "workstation" else "原件备份完成")
                     elif backup.get("fingerprint"):
                         note = "平台已接收可读原件，仍有待核对项"
                     else:

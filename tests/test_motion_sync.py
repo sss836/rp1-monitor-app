@@ -178,12 +178,13 @@ def test_native_buttons_sync_off_page_and_save_after_disconnect(system, tmp_path
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
 
-    from rp1_monitor import factory_client
     from rp1_monitor.desktop_factory import FactoryPanel
 
     robot, client, _ = system
     app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(factory_client, "FactoryClient", lambda url: client)
+    # A lazily imported reviewer must never retain this test's robot identity.
+    # Patch only the HTTP transport; pytest restores it on the shared class.
+    monkeypatch.setattr(FactoryClient, "_client", lambda self: client._client())
     monkeypatch.setattr(QMessageBox, "question", lambda *_: QMessageBox.StandardButton.Yes)
     panel = FactoryPanel(lambda: client.url, directory=tmp_path / "desktop")
     panel.store.set_model_dof(SN, 24)

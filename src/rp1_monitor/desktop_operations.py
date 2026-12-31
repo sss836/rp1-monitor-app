@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import head_usb
 from .board_check_view import BoardCheckView, board_check_view
 from .capabilities import evaluate_capabilities
 from .desktop_chat import CHAT_STYLE, ChatInput, ChatMessage, message_row, text_label
@@ -55,6 +56,7 @@ class OperationWorker(QThread):
     def __init__(self, url, action, token="", body=None):
         super().__init__()
         self.url, self.action, self.token, self.body = url, action, token, body
+        self.nx_target = self.nx_proof = None
 
     def run(self):
         try:
@@ -109,7 +111,10 @@ class OperationWorker(QThread):
                         json=query,
                     )
                 response.raise_for_status()
-                self.done.emit(response.json())
+                data = response.json()
+                if self.action == "board_status" and self.nx_target:
+                    self.nx_proof = head_usb.for_completed(self.nx_target, data)
+                self.done.emit(data)
         except httpx.HTTPStatusError as exc:
             try:
                 detail = exc.response.json().get("detail")
@@ -704,6 +709,9 @@ class BoardDiagnosticsPanel(QWidget):
         self.running = False
         self.reports = {}
         self.native_context = None
+        self.head_sn = ""
+        self.nx_usb = {}
+        self._saved_nx_usb = {}
         self._native_bms_report_id = None
         self._pending_run = None
         self._cooldown_until = 0.0
@@ -1175,10 +1183,12 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         self._saved_parent = next((r for r in group if r["level"] == "项目"), {})
         self._saved_reports = {}
         self._saved_batch_id = None
+        self._saved_nx_usb = {}
         batch = self._saved_parent.get("board_batch")
         if batch and snapshot and batch == snapshot.get("board_batch"):
             self._saved_reports = {c["id"]: c["latest"] for c in snapshot["checks"] if c["latest"]}
             self._saved_batch_id = snapshot["assessment"]["batch_id"]
+            self._saved_nx_usb = snapshot["assessment"].get("nx_usb", {})
         self._use_saved_round()
         self._refresh_view()
 
@@ -1215,6 +1225,10 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
     def _view(self, identity, shown):
         saved = self._saved_view()
         if saved is None:
+            if (self.head_sn and self.head_sn == self.factory_sn.text().strip()
+                    and identity in head_usb.CHECKS and not self.history_toggle.isChecked()):
+                usb = head_usb.for_batch(self.head_sn, self.batch_id, shown, self.nx_usb, {})
+                return factory_board_view(identity, shown.get(identity), self.factory_profile, shown, nx_usb=usb)
             return factory_board_view(identity, shown.get(identity), self.factory_profile, shown)
         row = saved.get(identity, {})
         lines = (row.get("actual_result") or "本轮尚未取得报告。").splitlines()
@@ -1310,6 +1324,9 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
         if self.table.currentRow() != row:
             self.table.setCurrentCell(row, 1)
         note = self.notes.get(identity, "仅按需运行所选被动检查，不自动重试。")
+        if self.head_sn and self.head_sn == self.factory_sn.text().strip() and identity in head_usb.CHECKS:
+            note = ("交互头机型 · 读取 NX 扩展 USB2/USB3 Hub，主控板载 Hub 和 USB-CAN 仍在 RK3588 核对。"
+                    if not self.history_toggle.isChecked() else "历史快照仅含主控原始报告，不代表 NX 扩展坞结论。")
         self.selection_note.setText(note)
         self.detail_title.setText(f"{identity} · {self.plugins[identity]}" if identity.startswith("RP") else self.plugins[identity])
         shown = self.shown_reports()
@@ -1349,6 +1366,11 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             + report["message"] + "\n\n"
             + json.dumps(report.get("details", {}), ensure_ascii=False, indent=2)
         )
+        if not self.history_toggle.isChecked() and identity in head_usb.CHECKS:
+            proof = (self._saved_nx_usb if self._saved_view() is not None else self.nx_usb).get(identity)
+            if (proof and proof["sn"] == self.factory_sn.text().strip()
+                    and proof["report_id"] == report.get("report_id")):
+                self.raw_details.appendPlainText("\nNX USB 原始清单\n" + json.dumps(proof, ensure_ascii=False, indent=2))
 
     def _toggle_raw_evidence(self, checked):
         self.raw_details.setVisible(checked)
@@ -1396,6 +1418,7 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
             self.status.setText(f"SN无效，未开始检查：{exc}")
             return
         self.batch_id = str(uuid4())
+        self.nx_usb.clear()
         self.batch_context = (self.robot_id, self.source_kind, self.factory_sn.text().strip())
         self._batch_url = self.source_url()
         self._last_batch_job = None
@@ -1544,6 +1567,18 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 **self._pending_run, "robot_id": self.robot_id, "source_kind": self.source_kind,
                 "batch_id": self.batch_id if batch else self._pending_run["token"],
             })
+            if (self.source_kind == "ros2" and self.head_sn and self.head_sn == self.factory_sn.text().strip()
+                    and body["plugin_id"] in head_usb.CHECKS):
+                self._pending_run["nx_target"] = dict(sn=self.head_sn, robot_id=self.robot_id, check=body["plugin_id"],
+                                                      batch_id=self.batch_id if batch else self._pending_run["token"])
+        pending = self._pending_run or {}
+        if action == "board_status" and pending.get("nx_target") and pending.get("job_id") and self.connected:
+            target = pending["nx_target"]
+            context = self.native_context() if self.native_context else {}
+            if (target["sn"] == self.factory_sn.text().strip() == self.head_sn
+                    and context.get("connected") and context.get("robot_id") == target["robot_id"] == self.robot_id
+                    and context.get("relay_url", "").rstrip("/") == self.source_url().rstrip("/")):
+                worker.nx_target = dict(target, job_id=pending["job_id"])
         generation = self.generation
         link_epoch = self._link_epoch
         self.busy = True
@@ -1589,6 +1624,10 @@ QTableWidget#boardChecks:focus { border:1px solid #2b59e8; }
                 if link_epoch != self._link_epoch:
                     return
                 try:
+                    proof = getattr(worker, "nx_proof", None)
+                    if (proof and self._pending_run and self._pending_run.get("job_id") == proof["job_id"]
+                            and proof["sn"] == self.factory_sn.text().strip() == self.head_sn):
+                        self.nx_usb[proof["check"]] = proof
                     self.apply_status(result)
                 except (ValueError, KeyError, TypeError, AttributeError) as exc:
                     import logging

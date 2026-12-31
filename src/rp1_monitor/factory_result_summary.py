@@ -391,6 +391,10 @@ def _board_rows(store, rows, board):
                 row["verdict"] = "待复核"
                 row["actual_result"] += "\n允许版本清单未提供，读取成功不代表版本合规。"
         _board_rule(row, head, frozen, profile)
+        if "nx_usb" in assessment and row["source_id"] in {"RP011", "RP012"}:
+            row["criterion_source"] += " · 交互头机型，外接扩展坞读取自 NX"
+            row["criterion"] += ("\n板载 Hub、USB-CAN 在 RK3588，扩展 USB2/USB3 Hub 在 NX。"
+                                 if row["source_id"] == "RP011" else "\n核对 NX 外接扩展坞。")
         if frozen and assessment.get("image_version"):
             source = "独立标准" if assessment.get("profile_source") == "image" else "通用标准"
             row["criterion_source"] += f" · 实测镜像 {assessment['image_version']} · {source}"
@@ -990,7 +994,8 @@ def report_rows(store, sn, *, include_robot_inputs=False):
         if binding and "SYS-001" in cached:
             cached.update(board_model_entries(store, sn, binding["robot_id"], dof, mismatched))
         board_keys = [r["row_key"] for r in rows if r["case_code"] == "SYS-001"]
-        _board_rows(store, rows, select_board(board, cached, board_keys))
+        selected_board = select_board(board, cached, board_keys)
+        _board_rows(store, rows, selected_board)
         clocks = source_clocks(store, sn) if cached or include_robot_inputs else None
         pending_transaction = store.db.in_transaction
         for row in rows:
@@ -1068,6 +1073,24 @@ def report_rows(store, sn, *, include_robot_inputs=False):
                 if row.get("robot_summary") and row["row_key"] == "SYS-006":
                     row["zero_summary_only"] = (remote["row"].get("test_name") == "软件归零与刻线核对"
                                                 or remote["row"].get("criterion_source", "").startswith("SYS-006 人工核对"))
+        # Both variants have 28 axes. A changed USB topology must not reuse a
+        # historical pass from the other variant, even via a cached robot row.
+        assessment = ((selected_board or {}).get("assessment") or {})
+        with_head = store.has_interactive_head(sn)
+        if with_head or "nx_usb" in assessment:
+            for key in ("RP011", "RP012"):
+                child = by_key["SYS-001/" + key]
+                if child["verdict"] != "通过":
+                    continue
+                receipt = assessment.get("nx_usb", {}).get(key)
+                frozen = (assessment.get("checks") or {}).get(key, {})
+                if (with_head and receipt and not receipt.get("error") and frozen.get("label") == "通过"
+                        and child.get("board_batch") and child["board_batch"] == selected_board.get("board_batch")):
+                    continue
+                child["verdict"] = "不通过" if with_head and frozen.get("label") == "不通过" else "待复核"
+                child["actual_result"] = ("缺少当前机型同批通过的 USB 原件，请按当前机型重新自检。\n"
+                                          + child["actual_result"])
+                child.pop("_robot_candidate", None)
         parent = by_key["SYS-001"]
         if reason := board_issue(by_key):
             parent["board_issue"] = reason

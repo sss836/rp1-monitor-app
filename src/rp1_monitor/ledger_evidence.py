@@ -22,10 +22,11 @@ from .logging_setup import new_incident
 from .motion_sync import MotionSync
 
 # Tables are local constants. Never use SQL identifiers supplied by a backup.
+HEAD_TABLES = ("sn_interactive_heads", "interactive_head_records")
 TABLES = """sn_models manual_sample_origin board_snapshots board_evidence board_assessments
 calibration_checks light_observations calibration_confirmations wifi_tests dexhand_checks
 estop_pairing_checks functional_checks soc_observations segments attachments results
-report_source_history report_edit_history robot_result_cache report_edits""".split()
+report_source_history report_edit_history robot_result_cache report_edits""".split() + list(HEAD_TABLES)
 KEYS = dict(
     segments="segment_id",
     attachments="attachment_id",
@@ -36,6 +37,8 @@ KEYS = dict(
     report_edits="row_key",
     robot_sample_binding="sample_id",
     sn_models="sn",
+    sn_interactive_heads="sn",
+    interactive_head_records="id",
     board_snapshots="sn",
     manual_sample_origin="sn",
     dexhand_capture_hashes="capture_id",
@@ -100,7 +103,7 @@ def items(store, sn):
         return read_rows(store, sn)
 
 
-def read_rows(store, sn):
+def read_rows(store, sn, *, include_empty_options=False):
     rows = {}
     for t in TABLES:
         rows[t] = [
@@ -124,6 +127,11 @@ def read_rows(store, sn):
         for row in group:
             row.pop("sequence", None)
             row.pop("seq", None)
+    # The local snapshot and submission guards must have the very same shape.
+    # Never invalidate an older sample just because this client knows SYS-016.
+    if not include_empty_options and not any(rows[name] for name in HEAD_TABLES):
+        for name in HEAD_TABLES:
+            del rows[name]
     return rows
 
 
@@ -171,6 +179,12 @@ def partial(store, sn, tmp, files, missing, blocks):
 
 
 def prepare(store, sn, cid, tmp):
+    """Build complete portable facts for local use, including optional measurements."""
+    manifest, blocks, _, _ = _prepare(store, sn, cid, tmp, include_head=True)
+    return manifest, blocks
+
+
+def _prepare(store, sn, cid, tmp, *, include_head):
     identity = store.report_identity(sn) or {}
     for info in MotionSync(store).pending().values():
         if info["sn"] == sn:
@@ -205,7 +219,20 @@ def prepare(store, sn, cid, tmp):
     except (OSError, ValueError):
         projection = []
         missing.append(incident("实测明细生成失败，已保留可读的原始记录"))
-    tables = items(store, sn)
+    # The original v1 platform validates the exact table set, including nested
+    # corrected SNs. Project only the wire copy. Keep the very same full local
+    # snapshot for change detection throughout upload, review and submission.
+    local = items(store, sn)
+    scope = {}
+
+    def wire_tables(snapshot):
+        if any(name in snapshot for name in HEAD_TABLES):
+            scope["head_scope"] = "platform" if include_head else "workstation"
+            if not include_head:
+                return {name: rows for name, rows in snapshot.items() if name not in HEAD_TABLES}
+        return snapshot
+
+    tables = wire_tables(local)
     history = []
     with store.lock:
         links = list(store.db.execute("SELECT source,robot_id,proof FROM sn_corrections WHERE target=? ORDER BY source", (sn,)))
@@ -217,7 +244,7 @@ def prepare(store, sn, cid, tmp):
         with store.lock:
             wireless = [json.loads(row[0]) for row in store.db.execute(
                 "SELECT payload FROM robot_wifi_cache WHERE sample=? ORDER BY rowid",(sn,))]
-        history.append(dict(sn=source, robot_id=robot, proof=proof, tables=items(store, source),
+        history.append(dict(sn=source, robot_id=robot, proof=proof, tables=wire_tables(items(store, source)),
                             events=ledger.local_events(store, source, source+"#1"), rows=[], wireless=wireless))
     current = {r["record_id"] for r in projection}
     for prior_row in tables["report_source_history"]:
@@ -291,6 +318,7 @@ def prepare(store, sn, cid, tmp):
             if k
             not in (
                 "sn_models",
+                "sn_interactive_heads",
                 "robot_sample_binding",
                 "manual_sample_origin",
                 "board_snapshots",
@@ -324,7 +352,7 @@ def prepare(store, sn, cid, tmp):
         model=model,
         files=files,
         missing=missing,
-    ), blocks
+    ), blocks, local, scope
 
 
 def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
@@ -347,7 +375,9 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
         raise ValueError("仅支持量产整机数据")
     guard_cycle(store, sn, cid)
     with tempfile.TemporaryDirectory(dir=store.directory) as d:
-        manifest, blocks = prepare(store, sn, cid, Path(d))
+        manifest, blocks, local, scope = _prepare(
+            store, sn, cid, Path(d), include_head=ledger.supports_head_backup(state)
+        )
         manifest["missing"].extend(review)
         manifest["missing"].extend(observer_issues)
         # Both a rejected transaction and unresolved edit warnings mean an incomplete
@@ -361,7 +391,7 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
             reasons = reasons[:1999] + [f"另有 {len(reasons)-1999} 项待核对，请查阅本机记录"]
         manifest["missing"] = [s[:255] + "…" if len(s)>256 else s for s in reasons]
         if any("本机只有摘要" in w for w in manifest["missing"]):
-            return {"complete": False, "missing": manifest["missing"]}
+            return {"complete": False, "missing": manifest["missing"], **scope}
         progress.stage("upload", "比对平台缺失的原件分块")
         sent = 0
         keys = list(dict.fromkeys(k for f in manifest["files"] for k in f["parts"]))
@@ -391,12 +421,11 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
         pin(store, sn, cid)
         counts = Counter(x["kind"] for x in manifest["files"])
         missing = manifest["missing"]
-        tables = json.loads((Path(d) / "facts.json").read_bytes())["tables"]
-        if items(store, sn) != tables:
+        if items(store, sn) != local:
             missing.append("同步期间有本机新记录，请再次同步")
         elif checked is not None and not missing:
             # Include this workstation's own acknowledged manifest, never a concurrent upload.
-            marker = _coverage([*checked, result["fingerprint"]], tables)
+            marker = _coverage([*checked, result["fingerprint"]], local)
             with store.lock, store.db:
                 store.db.execute("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)",
                                  ("restored:" + cid, marker))
@@ -407,7 +436,8 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
             uploaded=sent,
             reused=len(keys) - sent,
             fingerprint=result["fingerprint"],
-            tables_digest=digest(encode(tables)),
+            tables_digest=digest(encode(local)),
+            **scope,
         )
 
 
@@ -481,6 +511,9 @@ def combine(groups):
         versions = reversed(groups) if t in ("report_edits", "robot_result_cache") else groups
         for tables in versions:
             counts = Counter()
+            # Pre-SYS-016 evidence predates the optional variant and its measurements.
+            if t in HEAD_TABLES and t not in tables:
+                continue
             for row in tables[t]:
                 raw = digest(encode(row))
                 counts[raw] += 1
@@ -750,7 +783,7 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
             verified = {}
             prior_swap, current_swap = {}, {}
             before = _saved_results(store, sn, prior_entries, verified=verified, swap=prior_swap)
-            local = read_rows(store, sn)
+            local = read_rows(store, sn, include_empty_options=True)
             # Source tokens are only meaningful once measurements, cache and binding are loaded.
             for t in sorted(rows, key=lambda name: name == "report_edits"):
                 group = rows[t]
@@ -805,6 +838,9 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                         f"INSERT INTO {t}({names}) VALUES({args})", [row[k] for k in columns]
                     )
             store.report_identity(sn)
+            if rows.get("sn_interactive_heads") or rows.get("interactive_head_records"):
+                from . import interactive_head
+                interactive_head.validate_archive(store, sn)
             if cid:
                 from . import reimage
                 reimage.import_tags(store, sn, cid, documents)

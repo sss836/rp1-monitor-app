@@ -15,6 +15,7 @@ class LedgerPlatform:
 
     def __init__(self, model="28轴", *, unified=False):
         self.unified = unified
+        self.interactive_head_backup_contract = None
         self.blocks = {}
         self.receipts = {}
         self.events, self.identity, self.submissions = {}, None, []
@@ -43,6 +44,8 @@ class LedgerPlatform:
                     "basis_digest": core.basis_digest(self.cycle_events(cycle_id), cycle_id),
                     "events": [dict(e, summary=None) for e in self.cycle_events(cycle_id)],
                     "submissions": self.submissions,
+                    **({"interactive_head_backup_contract": self.interactive_head_backup_contract}
+                       if self.interactive_head_backup_contract is not None else {}),
                     **({"unified_submission_contract": 1, "review_contract": 1, "backup_contract": 1}
                        if self.unified else {})}
         if rest == ["events"]:

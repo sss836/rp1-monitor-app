@@ -1,5 +1,7 @@
 """Read the connected robot's sample and display its portable, read-only results."""
 
+import logging
+import sqlite3
 import time
 
 from PySide6.QtCore import Qt
@@ -14,6 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .factory_test_catalog import FACTORY_MODELS
+from .logging_setup import new_incident
 from .robot_result_sync import generation, is_pending, synchronize
 
 
@@ -24,6 +28,7 @@ class RobotResultsPanel(QWidget):
         self.worker = None
         self.merging = False
         self.key = None
+        self._model_request = None
         self.sample = ""
         self.entries = {}
         self.version = -1
@@ -111,6 +116,28 @@ class RobotResultsPanel(QWidget):
         key = tuple(context.get(field) for field in ("robot_id", "relay_url", "station_url", "station_token_file", "generation"))
         return key, dict(context)
 
+    def prepare_model(self, robot, url, generation, selected):
+        # A brief preview outage can precede the first SN read. A different
+        # connection (even to the same relay address) never inherits this request.
+        self._model_request = None if selected is None else (robot, url.rstrip("/"), generation, selected)
+
+    def _apply_model(self, sn, key):
+        if not self._model_request:
+            return ""
+        robot, url, generation_id, selected = self._model_request
+        self._model_request = None
+        if (robot, url, generation_id) != (key[0], key[1].rstrip("/"), key[-1]):
+            return ""
+        name, dof, head = FACTORY_MODELS[selected]
+        try:
+            self.host.store.set_model_dof(sn, dof, interactive_head=head, connected_robot=robot)
+        except (ValueError, sqlite3.Error) as exc:
+            incident = new_incident()
+            logging.getLogger("rp1.factory").exception("connection.model", extra={"incident": incident})
+            message = str(exc) if type(exc) is ValueError else "预选机型保存失败，请在整机测试中核对"
+            return f"{name} · {message}（诊断编号 {incident}）"
+        return f"已沿用预选机型 {name}"
+
     def disconnected(self):
         self.key = None
         self.sample = ""
@@ -176,28 +203,43 @@ class RobotResultsPanel(QWidget):
                 return
             entries = {entry["row_key"]: entry for entry in result["entries"]}
             ledger = result.get("ledger") or {}
+            paused = ledger.get("state") in {"identity_conflict", "needs_identity", "cycle_behind"}
             if ledger.get("wireless_count"):
                 entries.update(self._wireless_entries(sn, key[0]))
-            if not host.busy and not host.result_summary.busy:
-                if host.sn != sn:
+            model_info = ""
+            deferred = self._model_request and (host.board_in_progress() or host.board_queue)
+            if not host.busy and not host.result_summary.busy and not deferred:
+                if not paused:
+                    model_info = self._apply_model(sn, key)
+                if host.sn != sn or model_info:
                     host.activate_sn(sn)
-                elif self.entries != entries:
+                elif self.entries != entries or ledger.get("head_imported"):
                     host.refresh_local()
+                elif ledger.get("head_count") or ledger.get("head_issue"):
+                    if host.store.has_interactive_head(sn):
+                        host.workbench.head_page.refresh()
             else:
                 self.next_read = 0
             self._render(entries)
-            if ledger.get("state") in {"identity_conflict", "needs_identity", "cycle_behind"}:
+            if paused:
+                self._model_request = None
                 reason = ledger.get("message") or "请按铭牌核对并确认机器人档案 SN。"
                 self.status.setText(f"{key[0]} · SN {sn} · 同步已暂停。{reason}")
                 host.refresh_case_status()
                 return
             info = f"已读取机器人 {key[0]} · 样品 SN {sn} · {len(self.entries)} 条最新项目及子项结果"
+            if model_info:
+                info += " · " + model_info
             if ledger.get("wireless_issue"):
                 info += " · " + ledger["wireless_issue"]
             elif ledger.get("wireless_count"):
                 info += f" · 无线历史 {ledger['wireless_count']} 条"
             elif ledger and "wireless_count" not in ledger:
                 info += " · 无线档案待同步"
+            if ledger.get("head_issue"):
+                info += " · " + ledger["head_issue"]
+            elif ledger.get("head_count"):
+                info += f" · RK3588 已确认交互头记录 {ledger['head_count']} 条"
             self.status.setText(info)
             host.refresh_case_status()
             check = getattr(host, "on_backup_check", None)

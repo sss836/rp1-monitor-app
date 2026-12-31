@@ -8,6 +8,7 @@ import os
 from types import SimpleNamespace
 
 import pytest
+from PySide6.QtCore import QCoreApplication, QEvent
 from test_desktop_platform import MockPlatform, app, session, wait_for  # noqa: F401
 
 from rp1_monitor import station_config
@@ -69,8 +70,12 @@ def close(app, window):  # noqa: F811
         window.cancel_platform_task()
         wait_for(app, lambda: window.platform_worker is None)
     window.close()
+    wait_for(app, lambda: not window.isVisible())
     window.deleteLater()
     app.processEvents()
+    # No app.exec() in these tests. Match the desktop shutdown path so the
+    # next simulated station cannot inherit this window and its plot widgets.
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def sign_in(app, window):  # noqa: F811

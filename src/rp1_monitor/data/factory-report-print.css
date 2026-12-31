@@ -23,6 +23,17 @@ th { font-weight: bold; } thead { display: table-header-group; }
 .overview th:nth-child(3) { width: 40%; } .self-check th:first-child { width: 17%; }
 .self-check th:nth-child(4) { width: 29%; } .project-details th:first-child { width: 20%; }
 .project-details th:nth-child(2) { width: 42%; }
+.interactive-head th:first-child { width: 15%; }
+.head-versions th:nth-child(2) { width: 27%; }
+.head-versions th:nth-child(3) { width: 30%; }
+.head-links th:nth-child(1) { width: 18%; }
+.head-links th:nth-child(2) { width: 32%; }
+.head-links th:nth-child(6) { width: 17%; }
+.head-results th:nth-child(2) { width: 33%; }
+.head-results th:nth-child(3) { width: 20%; }
+.head-pad-rows th,.head-pad-rows td { padding: 1.3mm; font-size: 8.5pt; }
+.interactive-head .head-pad-rows th:first-child { width: 20%; }
+.head-pad-rows th:last-child { width: 22%; }
 .stats th:first-child { width: 28%; } .stats td,.stats th { font-size: 8pt; padding: 1.3mm; }
 .battery td,.battery th { font-size: 8pt; padding: 1mm; }
 .pair { display: table; table-layout: fixed; width: 100%; border-spacing: 2mm; break-inside: avoid; }

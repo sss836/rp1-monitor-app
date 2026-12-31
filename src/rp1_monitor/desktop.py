@@ -1313,6 +1313,8 @@ class MonitorWindow(QMainWindow):
     def preflight_source(self, url, mode, generation):
         if generation != self.connection_generation:
             return
+        selector = getattr(self, "connection_model", None)
+        preset = selector.currentData() if selector is not None and mode == "relay" else None
         worker = ConnectionProbe(url, mode)
         self.probe = worker
 
@@ -1365,6 +1367,11 @@ class MonitorWindow(QMainWindow):
             factory = getattr(self, "factory_panel", None)
             if factory and hasattr(factory, "mark_disconnected"):
                 factory.mark_disconnected()
+                if selector is not None and getattr(factory, "robot_results", None):
+                    selected = preset if identity["source_kind"] == "ros2" and preset == selector.currentData() else None
+                    factory.robot_results.prepare_model(identity["robot_id"], url, generation, selected)
+                    if selected is not None:
+                        selector.setCurrentIndex(0)
             self.source_label.setText("模拟数据 · 非实机" if identity["source_kind"] == "simulated" else "ROS2来源 · 实机待验收")
             self.upload_label.setText("中央上报：等待所选机器人实时数据")
             self.quality_label.setText("所选机器人数据待接入；新鲜度未知")

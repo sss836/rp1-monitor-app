@@ -178,8 +178,11 @@ class CollectorManager:
             capture = request["action"] == "capture-deployment"
             channel.settimeout(15)
             helpers = RUNTIME_HELPERS.get(request["action"], ())
-            if request["action"] == "factory-ledger" and "identity_proof" in request:
-                helpers += ("collector_maintenance",)
+            if request["action"] == "factory-ledger":
+                if request.get("op") == "interactive_head":
+                    helpers = ("head_gamepad", "head_archive")
+                if "identity_proof" in request:
+                    helpers += ("collector_maintenance",)
             channel.exec_command(_runtime_command(helpers=helpers))
             channel.sendall(body)
             channel.shutdown_write()

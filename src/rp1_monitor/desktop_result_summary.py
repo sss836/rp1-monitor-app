@@ -114,6 +114,10 @@ class ResultSummaryPanel(QWidget):
         self.notice = _label("选择项目修改结论。可一次保存多项，原始记录和改判历史都会保留。")
         self.notice.setAccessibleName("汇总保存与导出状态")
         layout.addWidget(self.notice)
+        self.head_summary = _label()
+        self.head_summary.setAccessibleName("交互头本机联调记录")
+        self.head_summary.hide()
+        layout.addWidget(self.head_summary)
         station = QHBoxLayout()
         station.addWidget(QLabel("上位机编号（选填）"))
         self.station_edit = QComboBox()
@@ -434,18 +438,21 @@ class ResultSummaryPanel(QWidget):
         if ledger.get("summary_issue"):
             parts.append(ledger["summary_issue"])
         backup = ledger.get("backup") or {}
+        from .desktop_ledger import delivery_text, head_backup_notice
+
+        if notice := head_backup_notice(backup):
+            parts.append(notice)
         if backup.get("complete") is False:
             if (ledger.get("recovery_notes") and backup.get("fingerprint")
                     and backup.get("missing") == ["历史原件待核对，尚未完成本轮合并"]):
-                parts.append("本机原件已备份，历史合并待核对")
+                parts.append("机身原件已备份，历史合并待核对" if backup.get("head_scope") == "workstation"
+                             else "本机原件已备份，历史合并待核对")
             elif backup.get("fingerprint"):
                 parts.append("平台已接收可读原件，备份待补全 · " + "、".join(backup.get("missing", [])[:2]))
             else:
                 parts.append("原件备份未完成 · " + "、".join(backup.get("missing", [])[:2] or ["请重试同步"]))
         self.ledger_status.setToolTip("\n".join(backup.get("missing", [])))
         if ledger.get("last_receipt"):
-            from .desktop_ledger import delivery_text
-
             parts.append(delivery_text(ledger["last_receipt"], ledger.get("basis_digest"), ledger.get("wireless_review")))
         self.ledger_status.setText("  ·  ".join(parts))
         self._render_ledger()
@@ -505,12 +512,40 @@ class ResultSummaryPanel(QWidget):
         self.refresh()
         return True
 
+    def show_head_summary(self, snapshot):
+        from . import head_versions, interactive_head
+
+        if not snapshot or snapshot["sn"] != self.sn:
+            self.head_summary.clear()
+            self.head_summary.hide()
+            return
+        capture = snapshot["capture"]
+        text = ["SYS-016 交互头联调（本机记录）"]
+        if capture:
+            text.extend(f"{name} {capture['boards'][key]['versions'].get(head_versions.PACKAGES[key][0], '未读到')}"
+                        for key, name in head_versions.NAMES.items())
+        else:
+            text.append("未读取版本")
+        for key in interactive_head.CHECKS:
+            row = snapshot["checks"].get(key, {})
+            name, _ = interactive_head.check_label(key, row)
+            text.append(f"{name} {interactive_head.RESULTS.get(row.get('result'), '未测试')}")
+        for key in ("network", "gamepad"):
+            if row := snapshot["checks"].get(key):
+                text.append(row["note"])
+        self.head_summary.setText(" · ".join(text))
+        self.head_summary.show()
+
     def refresh(self):
         if self.busy or self.closing:
             return False
         previous = {r["row_key"]: (r["source_token"], r["edit_token"], r["verdict"])
                     for r in self._rows if r.get("sample_id") == self.sn}
         try:
+            self.show_head_summary(None)
+            if self.sn and self.store.has_interactive_head(self.sn):
+                from . import interactive_head
+                self.show_head_summary(interactive_head.current(self.store, self.sn))
             self._rows = self.store.report_rows(self.sn) if self.sn else []
         except Exception as exc:
             # Never show another SN's rows after a failed switch/read.
@@ -616,7 +651,7 @@ class ResultSummaryPanel(QWidget):
             simulation = "（模拟数据，不代表实机验收）" if row.get("source_kind") == "simulated" else ""
             origin = (row["robot_summary"] + "\n") if row.get("robot_summary") else ""
             self.identity_label.setText(
-                f"SN：{self.sn}　机型：{row.get('model', '')}　分类：{row.get('category', '')}\n"
+                f"SN：{self.sn}　机型：{self.store.model_label(self.sn)}　分类：{row.get('category', '')}\n"
                 f"本地编号：{row.get('case_code', '')}　层级：{row.get('level', '')}\n"
                 f"原始来源ID：{row.get('source_id') or '—'}　记录ID：{row.get('record_id') or '—'}\n"
                 f"数据来源：{row.get('source_kind') or '未知'} {simulation}\n"

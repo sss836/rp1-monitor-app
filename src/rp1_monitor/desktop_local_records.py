@@ -573,7 +573,7 @@ class LocalRecordsPage(QTabWidget):
             w.editingFinished.connect(self.refresh_local)
         for key, caption, values in (
             ("system", "测试性质", ["MFG", "RD"]),
-            ("model", "机型", ["24轴", "28轴"]),
+            ("model", "机型", ["24轴", "28轴", "28轴＋交互头"]),
             ("upload_state", "单独归档状态", STATES),
             ("review_state", "审核状态", ["pending_review", "approved", "rejected"]),
         ):
