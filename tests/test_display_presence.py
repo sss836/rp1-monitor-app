@@ -109,7 +109,7 @@ def test_real_cookie_csrf_online_then_offline_no_heartbeat_after_stop(tmp_path, 
     assert "synthetic" not in (tmp_path / "display-installation-id").read_text()
 
 
-@pytest.mark.parametrize("status", [401, 403, 404])
+@pytest.mark.parametrize("status", [401, 403, 404, (409, "workstation_taken"), (409, "workstation_mismatch")])
 def test_revoked_or_older_site_stops_only_publisher(tmp_path, platform_wire, status):
     url, _user, calls, statuses = platform_wire
     statuses.append(status)
@@ -121,6 +121,9 @@ def test_revoked_or_older_site_stops_only_publisher(tmp_path, platform_wire, sta
     pulse(publisher, {"robot_id": "real-1", "online": True})
     assert len(calls) == 1 and client.session()["authenticated"]
     assert not publisher.session.valid()
+    if isinstance(status, tuple):
+        assert "大屏共享暂停，测试数据可单独同步" in publisher.session.notice
+        assert "未授权" not in publisher.session.notice
 
 
 def test_site_account_and_role_isolation(tmp_path, platform_wire):

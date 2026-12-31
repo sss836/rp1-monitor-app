@@ -547,23 +547,13 @@ class FactoryPanel(QScrollArea):
                 lambda _checked=False, value=kind: self.confirm_functional_check(value))
         function_layout.addLayout(function_buttons)
         body.addWidget(self.functional_check_box)
-        history = QWidget()
-        history.setObjectName("factoryMotionCard")
-        history.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        history_layout = QVBoxLayout(history)
-        history_layout.setContentsMargins(0, 0, 0, 0)
-        history_header = QHBoxLayout()
-        history_label = _text("历史片段")
-        history_label.setObjectName("factoryMotionHeading")
-        history_header.addWidget(history_label)
-        self.history_counts = _text("等待连接")
-        self.history_counts.setObjectName("factoryMotionCaption")
-        history_header.addWidget(self.history_counts, 1)
-        self.motion_history_button = self._button(history_header, "补读所选历史片段", self.import_motion_history)
-        history_layout.addLayout(history_header)
-        self.remote_table = _table(["SN / 类型", "机器人 / 来源", "状态 / 片段ID", "有效点（健康 / 运动）", "开始时间", "本机副本"])
-        history_layout.addWidget(self.remote_table)
-        body.addWidget(history)
+        from .desktop_motion_history import MotionHistory
+        self.remote_table = _table(["开始时间", "测试类型", "记录时长", "运控有效点", "健康有效点",
+                                    "本机", "机器人", "平台", "记录状态", "操作"])
+        self.motion_history = MotionHistory(self, self.remote_table)
+        self.history_counts = self.motion_history.counts
+        self.motion_history_button = self.motion_history.sync
+        body.addWidget(self.motion_history.widget)
         buttons = QHBoxLayout()
         self.motion_result_button = self._button(buttons, "保存到第4项结果", self.save_motion_evidence)
         buttons.addStretch(1)
@@ -1227,6 +1217,7 @@ class FactoryPanel(QScrollArea):
             finally:
                 self.sn_edit.blockSignals(previous)
         if not self.sn:
+            self.motion_history.check()
             if hasattr(self, "workbench"):
                 self.workbench.refresh_status([])
             return
@@ -1238,7 +1229,7 @@ class FactoryPanel(QScrollArea):
             from . import factory_deploy_revision as revision
             self.deploy_revision_label.setText("部署版本　" + revision.describe(revision.current(self.store, self.sn)))
         self.local_rows = self.store.list_segments(self.sn)
-        self._render_remote_rows(force=True)
+        self.motion_history.check()
         self.local_table.setRowCount(len(self.local_rows))
         for index, row in enumerate(self.local_rows):
             valid = row["valid_counts"]
@@ -1361,6 +1352,7 @@ class FactoryPanel(QScrollArea):
     def refresh_case_status(self):
         rows = self.result_summary._rows
         self.workbench.refresh_status(rows)
+        self.motion_history.render_result()
         from .desktop_hands import refresh
         refresh(self)
         self.case_status_changed.emit(self.sn or "")
@@ -1726,6 +1718,10 @@ class FactoryPanel(QScrollArea):
                     raise ValueError("主控返回的镜像信息无效")
                 if sn:
                     self.validate_motor_maintenance_context(context)
+                    from . import reimage
+
+                    if reimage.observe(self.store, sn, robot, env):
+                        self._refresh_image_status(sn)
                 self.wifi_environment = env
                 self.wifi_issue = ""
                 image = wifi_session.selected_image(self)
@@ -1750,6 +1746,12 @@ class FactoryPanel(QScrollArea):
         worker.finished.connect(finished)
         worker.start()
 
+    def _refresh_image_status(self, sn):
+        if self.workbench._rows_sn == sn:
+            self.workbench.refresh_status(self.workbench._rows)
+        if self.result_summary.sn == sn and not self.result_summary.busy:
+            self.result_summary._render_rows()
+
     def bind_wifi_read(self, session, env, image):
         """A live wired read can unlock wireless tests without creating RP002 evidence."""
         from .wifi_device import image_key
@@ -1759,6 +1761,10 @@ class FactoryPanel(QScrollArea):
                 or image_key(env) != image or selected_image(self) not in (None, image)):
             raise ValueError("核验期间机器人或镜像已变更，请重新打开测试")
         report_id = self.store.wifi_report_id(session[0], session[1], image)
+        from . import reimage
+
+        if reimage.observe(self.store, session[0], session[1], env):
+            self._refresh_image_status(session[0])
         self._wifi_epoch += 1
         self._wifi_timer.stop()
         self.wifi_environment = env
@@ -2497,49 +2503,6 @@ class FactoryPanel(QScrollArea):
         self.update_motion_controls()
         self.workbench._update_confirmation_controls()
 
-    def _motion_history(self):
-        selection = self._motion_selection()
-        return [row for row in self.remote_rows
-                if row["state"] != "recording" and self._motion_row_key(row) == selection]
-
-    def _render_remote_rows(self, *, force=False):
-        rows = self._motion_history()
-        shown = getattr(self, "_motion_history_shown", None)
-        ready = self._motion_ready()
-        if not force and rows == shown and ready == getattr(self, "_history_ready", None):
-            return
-        self._history_ready = ready
-        selection = self._motion_selection()
-        local_ids = {row["segment_id"] for row in self.local_rows if self._motion_row_key(row) == selection}
-        saved = sum(row["segment_id"] in local_ids for row in rows)
-        detail = f"已保存 {saved} 段　待补读 {len(rows) - saved} 段"
-        self.history_counts.setText(("上次确认 · " if not ready else "") + detail if rows else
-                                    "当前选择暂无片段" if ready else "等待连接核对")
-        if not force and rows == shown:
-            return
-        if shown is None:
-            shown = []
-        index = self.remote_table.currentRow()
-        selected = shown[index]["segment_id"] if 0 <= index < len(shown) else None
-        self._motion_history_shown = rows
-        self.remote_table.setRowCount(len(rows))
-        states = {"sealed": "已结束", "interrupted": "已中断", "fault": "记录故障"}
-        for index, row in enumerate(rows):
-            valid = row["valid_counts"]
-            state = states.get(row["state"], row["state"])
-            started = datetime.fromisoformat(row["started_at"].replace("Z", "+00:00")).astimezone()
-            imported = row["segment_id"] in local_ids
-            self._fill(self.remote_table, index, [f"{row['sn']} / {TYPES[row['test_type']]}",
-                       f"{row['robot_id']} / {row['source_kind']}", f"{state} / {row['segment_id']}",
-                       f"{valid.get('health', '—')} / {valid.get('motion', '—')}", started.strftime("%m-%d %H:%M:%S"),
-                       "已保存" if imported else "待补读"])
-            for column in range(self.remote_table.columnCount()):
-                cell = self.remote_table.item(index, column)
-                cell.setToolTip(cell.text())
-            self.remote_table.item(index, 5).setForeground(QColor("#01836a" if imported else "#aa5707"))
-            if row["segment_id"] == selected:
-                self.remote_table.selectRow(index)
-
     def update_duration(self):
         if hasattr(self, "workbench"):
             self.workbench.refresh_status()
@@ -2563,7 +2526,9 @@ class FactoryPanel(QScrollArea):
         bound = self.store.sn_identity(self.sn) if self.sn and idle and ready else None
         wrong_robot = bool(bound and (bound["robot_id"], bound["source_kind"]) != selection[2:])
         supported = selection[1] != "stunt" or self.model.currentData() == 24
-        if not ready:
+        if not ready and self.sn and not (active or self._motion_pending or self._motion_active_id):
+            status = "待开始" if supported else "28 轴不适用"
+        elif not ready:
             status = "状态待确认"
         elif active and not ours:
             status = f"{active['sn']} · {TYPES[active['test_type']]}录制中"
@@ -2642,8 +2607,7 @@ class FactoryPanel(QScrollArea):
         self.motion_retry_button.setEnabled(idle and supported and not wrong_robot)
         self.motion_release_button.setEnabled(idle)
         self.motion_refresh_button.setEnabled(idle and self._motion_target() is not None)
-        self._render_remote_rows()
-        self.motion_history_button.setEnabled(idle and ready and bool(self._motion_history()))
+        self.motion_history.check()
         self.motion_result_button.setVisible(any(
             r["sn"] == self.sn and r["test_type"] == selection[1] for r in self.local_rows))
         for button in self.motion_export_buttons:
@@ -2825,11 +2789,6 @@ class FactoryPanel(QScrollArea):
         self._job(operation, complete, on_error=self._motion_action_failed,
                   progress=f"正在确认 {request.sn} 的{TYPES[request.test_type]}记录…")
 
-    def _selected_remote(self):
-        index = self.remote_table.currentRow()
-        rows = getattr(self, "_motion_history_shown", [])
-        return rows[index] if 0 <= index < len(rows) else None
-
     def save_motion_evidence(self):
         if self.busy or self.closing:
             return
@@ -2885,21 +2844,6 @@ class FactoryPanel(QScrollArea):
         self._job(operation, lambda value: self._motion_imported(value, epoch), on_error=self._motion_action_failed,
                   progress=f"正在结束并自动校验保存 {row['sn']} 的{TYPES[row['test_type']]}记录…",
                   after_success=self.select_local)
-
-    def import_motion_history(self):
-        if self.busy or self.closing or not self._motion_ready():
-            return
-        history = self._motion_history()
-        row = self._selected_remote() or max(history, key=lambda item: item["started_at"], default=None)
-        if row is None:
-            self.notice.setText("当前样品和测试项目没有已结束的记录。")
-            return
-        client = self.client
-        self._motion_epoch += 1
-        epoch = self._motion_epoch
-        self._job(lambda: self._download_segment(client, row, False),
-                  lambda value: self._motion_imported(value, epoch), on_error=self._motion_action_failed,
-                  progress="正在取回选中的历史片段…", after_success=self.select_local)
 
     def _motion_imported(self, value, epoch):
         imported, listing = value
@@ -2968,7 +2912,7 @@ class FactoryPanel(QScrollArea):
             self.notice.setText("日志已校验并导入电脑；本地操作不依赖中央服务。")
         self._job(lambda: self.store.import_segment(manifest, manifest.parent / "segment.sqlite"), complete)
 
-    def select_local(self):
+    def select_local(self, *, draw_curve=False, expected=None):
         if self.busy:
             return
         index = self.local_table.currentRow()
@@ -2988,7 +2932,12 @@ class FactoryPanel(QScrollArea):
                 self.metric_selector.addItem(f"{spec['label']} ({spec['key']}){unavailable}", spec["key"])
             self.curve_note.setText(f"{row['sn']} · {row['segment_id']} · 缺失项：" + ("、".join(row["missing_counts"]) or "清单未记录缺失"))
             self.render_key_data(summary)
-        self._job(lambda: (self.store.metrics(row["segment_id"]), self.store.segment_summary(row["segment_id"])), complete)
+        def load():
+            if expected:
+                from .motion_history import local_file
+                local_file(self.store, expected)
+            return self.store.metrics(row["segment_id"]), self.store.segment_summary(row["segment_id"])
+        self._job(load, complete, after_success=self.show_curve if draw_curve else None)
 
     def render_key_data(self, summary):
         duration = summary["duration_seconds"]
@@ -3111,7 +3060,7 @@ class FactoryPanel(QScrollArea):
         if self.battery_swap_dialog:
             self.battery_swap_dialog.reject()
         self.duration_timer.stop()
-        if (self.busy or self.board_queue or self._motion_worker is not None or self._wifi_worker is not None
+        if (not self.motion_history.shutdown() or self.busy or self.board_queue or self._motion_worker is not None or self._wifi_worker is not None
                 or getattr(getattr(self, "robot_results", None), "worker", None)):
             self._drain_board_sync()
             return False

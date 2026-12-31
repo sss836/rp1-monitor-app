@@ -42,7 +42,8 @@ class NativePlatformError(BridgeError):
             "ledger_basis_stale": "提交依据已变化，请重新同步、核对后再提交。",
             "ledger_conflict": "本轮有结论冲突，请点击同步，核对候选记录和原件。",
             "ledger_catalog_stale": "机型或目录已变化，请点击同步，核对机型和适用项目。",
-            "ledger_stale_pass": "实测与复核记录需要核对，请在本轮台账查看对应项目。",
+            "ledger_stale_pass": "报告未提交。实测与复核记录需要核对，已上传的原件保留。",
+            "ledger_reimage_required": "实测镜像已升级，请核对本版 SYS-001 自检和 SYS-004 参数。已上传的原件保留。",
             "ledger_motor_incomplete": "电机回执不完整。请先从原工位同步同次原件，仍有缺项时再做只读检查。",
             "ledger_backup_stale": "本次判定的台账和备份不一致，请同步后重新核对。",
             "ledger_backup_identity": "原件的机器人、机型或轮次与当前样品不符，请核对原工位备份。",
@@ -173,6 +174,28 @@ class PlatformSessionClient(JsonHttpClient):
         from .display_presence import DisplaySession
 
         return DisplaySession(self, directory, ca_file=self._ca_file, allow_http=self._allow_http)
+
+    def motion_reader(self, generation, cancelled):
+        """An independent GET transport. Slow history must not occupy the upload worker."""
+        from copy import copy
+
+        user, expiry = self.user, self.expires_at
+        if generation != self.generation or not user:
+            raise NativePlatformError("login_required", 401)
+        if self.system != "MFG":
+            raise NativePlatformError("forbidden", 403)
+        reader = MotionReader(self.base_url, ca_file=self._ca_file, allow_http=self._allow_http,
+                              system="MFG", timeout=10)
+        reader.user = dict(user)
+        reader.expires_at = expiry
+        reader.generation = generation
+        reader.cancel_event = cancelled
+        for cookie in self.cookies:
+            if cookie.name == "rp1_session":
+                reader.cookies.set_cookie(copy(cookie))
+        reader.active = lambda: self.generation == generation and self.user is user
+        reader.check_cancel()
+        return reader
 
     def call(self, method, path, *, payload=None, body=None, key=None, public=False):
         self.check_cancel()
@@ -329,3 +352,22 @@ class PlatformSessionClient(JsonHttpClient):
     def upload_trace(self, archive_id, raw_bytes, digest):
         from .factory_bridge import PlatformClient
         return PlatformClient.upload_trace(self, archive_id, raw_bytes, digest)
+
+
+class MotionReader(PlatformSessionClient):
+    """A history read must never turn into synchronization or submission."""
+
+    active = None
+
+    def call(self, method, path, **options):
+        if method != "GET" or not path.startswith("/api/v1/factory/robot-ledgers/") or options:
+            raise NativePlatformError("forbidden", 403)
+        return super().call(method, path)
+
+    def check_cancel(self):
+        super().check_cancel()
+        session = self.session()
+        if (self.active and not self.active()) or not session["authenticated"]:
+            raise NativePlatformError("login_required", 401)
+        if not session["can_submit_factory"]:
+            raise NativePlatformError("forbidden", 403)

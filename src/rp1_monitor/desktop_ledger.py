@@ -153,7 +153,7 @@ class SerialReviewDialog(QDialog):
             layout.addWidget(self.change)
             self.change.currentIndexChanged.connect(self._update)
         if changes:
-            layout.addWidget(_label("若无法确认同机，请取消。合并后按当前系统的实测证据核对基础自检和 Wi-Fi。"))
+            layout.addWidget(_label("若无法确认同机，请取消。仅确认镜像版本升高后才需补测 SYS-001 和 SYS-004。"))
         self.nameplate = QLineEdit()
         self.nameplate.setPlaceholderText("请按机身铭牌输入完整正式 SN")
         self.reason = QLineEdit()
@@ -201,7 +201,7 @@ class ControllerReviewDialog(QDialog):
                                 f"原指纹 {check['old'][:12]}…　当前 {check['new'][:12]}…　"
                                 + ("系统实例已变化" if check["os_changed"] else "系统实例未变")))
         layout.addWidget(_label("确认后会登记身份变更并双向合并记录。原件和历史报告保留。"
-                                "本次主控需核实基础自检和 Wi-Fi，其他受影响项目请按实际情况复测。"))
+                                "仅确认镜像版本升高后才需补测 SYS-001 基础自检和 SYS-004 电机参数。"))
         self.mode = QComboBox()
         self.mode.addItem("请选择核对结果", None)
         self.mode.addItem("同一台整机，主控未更换", "fingerprint_changed")
@@ -853,9 +853,11 @@ class LedgerPanel(QWidget):
         if backup:
             counts = backup.get("counts", {})
             result_state = "有待传" if ledger["unsent"] else "已上传，仍需裁决" if ledger.get("conflicts") else "已同步"
+            coverage = ("本机本轮已有数据已备份" if backup["complete"] else
+                        "平台已接收可读原件，待补全" if backup.get("fingerprint") else "未完整备份，请重试同步")
             problems.append("测试结果" + result_state +
                 f" · 原始日志 {counts.get('segment',0)} 份 · 曲线 {counts.get('chart',0)} 份 · 附件 {counts.get('attachment',0)} 份" +
-                (" · 本机本轮已有数据已备份" if backup["complete"] else " · 未完整备份，请重试同步"))
+                " · " + coverage)
             if not backup.get("observer"):
                 problems.append("未连接当前样品的采集端，仅核对本机；机器人上未取回的日志不在本次备份范围内。")
             problems.extend(backup["missing"])

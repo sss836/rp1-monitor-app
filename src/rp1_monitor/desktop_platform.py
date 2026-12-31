@@ -269,6 +269,10 @@ class LazyPlatformService:
         if self._service is not None and not self._closed and not self._cancelled.is_set():
             return self._service.display_session()
 
+    def motion_reader(self, generation, cancelled):
+        if self._service is not None and not self._closed:
+            return self._service.motion_reader(generation, cancelled)
+
     def close(self):
         self._closed = True
         self.cancel_current()
@@ -1330,6 +1334,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
             self._ledger_summary.clear_ledger()
         was_authenticated = self.session.get("authenticated")
         self.session = deepcopy(value)
+        if self._ledger_summary and hasattr(self.factory_panel, "motion_history"):
+            self.factory_panel.motion_history.bind(self.platform_service, self.session)
         if was_authenticated and not value.get("authenticated"):
             self._select_site_login(False)
         if not self._mtbf_can_upload():
@@ -1550,7 +1556,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
                 self._ledger_summary.notice.setText(message)
                 self.platform_notice.setText(message)
             elif result["changed"] or result["missing"] or result["reimaged"]:
-                message = "已识别系统重刷。" if result["reimaged"] else ""
+                message = "系统实例有变更记录。" if result["reimaged"] else ""
                 message += f"平台有 {result['backups']} 份历史备份，缺 {result['missing']} 份日志或附件。点同步核对并恢复。"
                 self._ledger_summary.notice.setText(message)
                 self.platform_notice.setText(message)
@@ -1735,9 +1741,21 @@ class PlatformMonitorWindow(AppMonitorWindow):
                         return
                     if ledger.get("recovered") or ledger.get("transfer", {}).get("segments"):
                         self.factory_panel.refresh_local()
+                    if hasattr(self.factory_panel, "motion_history"):
+                        self.factory_panel.motion_history.invalidate()
                     self._ledger_summary.show_ledger(ledger)
                     self._syncing_sn = None
-                    self.platform_notice.setText("已读取当前轮次台账，请核对未上传记录和冲突项。")
+                    transfer, backup = ledger.get("transfer") or {}, ledger.get("backup") or {}
+                    if ledger.get("upload_allowed") is False:
+                        note = "当前只读取台账，尚未上传"
+                    elif backup.get("complete"):
+                        note = "原件备份完成"
+                    elif backup.get("fingerprint"):
+                        note = "平台已接收可读原件，仍有待核对项"
+                    else:
+                        note = "原件备份未确认，请查看本轮台账"
+                    self.platform_notice.setText(
+                        f"台账新增上传 {transfer.get('uploaded', 0)} 条 · 待上传 {ledger.get('unsent', 0)} 条 · {note}")
                 if action == "ledger_hand_policy":
                     # The dialog can open a second request. Release this worker first.
                     def show_hands():
@@ -1760,6 +1778,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
                     elif restored["sn"] == self._ledger_summary.sn:
                         if not self._ledger_summary.busy and not self._ledger_summary.pending_count(restored["sn"]):
                             self.factory_panel.refresh_local()
+                        if hasattr(self.factory_panel, "motion_history"):
+                            self.factory_panel.motion_history.invalidate()
                         self._ledger_summary.show_ledger(restored)
                         self._ledger_summary.notice.setText(f"已取回并校验 {restored['recovered']} 份原件。")
             except (ValueError, TypeError, KeyError, AttributeError):

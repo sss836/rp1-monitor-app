@@ -324,3 +324,25 @@ def test_conflicting_cached_identity_still_blocks_seal(system):
         FactoryPanel._download_segment(SimpleNamespace(motion_sync=sync, store=store), client, row, True)
     assert robot.active["segment_id"] == row["segment_id"]
     assert not store.list_segments(SN)
+
+@pytest.mark.parametrize("mode", ["standing", "walking", "running", "stunt"])
+def test_history_import_through_observer_and_relay(system, mode):
+    from rp1_monitor import motion_history
+
+    observer, client, store = system
+    store.set_model_dof(SN, 24)
+    uid = begin(client, mode)["segment_id"]
+    capture(observer, 0, 3)
+    args = dict(robot=client, target=tuple(ID.values()))
+    assert not motion_history.refresh(store, SN, sync=True, **args).items
+    client.seal(uid)
+    preview = motion_history.refresh(store, SN, **args)
+    assert preview.visible(mode)[0].copies == {"robot"}
+    assert not store.list_segments(SN)
+    result = motion_history.refresh(store, SN, sync=True, **args)
+    assert result.restored["robot"] == 1 and not result.failed, result.failed
+    assert result.items[uid].copies == {"local", "robot"}
+    assert not motion_history.refresh(store, SN, sync=True, **args).restored["robot"]
+    local = motion_history.refresh(store, SN)
+    assert local.visible(mode)[0].uid == uid
+    assert local.visible(mode)[0].local

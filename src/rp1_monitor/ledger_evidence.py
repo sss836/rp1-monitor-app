@@ -287,6 +287,10 @@ def prepare(store, sn, cid, tmp):
         doc["sn_history"] = history
     if tags := reimage.acquisitions(store, sn, cid):
         doc["acquisitions"] = tags
+    readings = [row for row in reimage.image_readings(store, sn, cid)
+                if row["robot_id"] == identity.get("robot_id") and identity.get("source_kind") == "ros2"]
+    if readings:
+        doc["image_readings"] = readings
     facts.write_bytes(encode(doc))
     files.append(file_info(facts, "facts", "index", "实测记录.json", 0, blocks))
     return dict(
@@ -306,14 +310,29 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
     cid = state["cycle_id"]
     _, n = ledger.core.parse_cycle(cid)
     route = base(sn, n)
-    if state["problems"] or state["unsent"]:
+    review = [*state.get("wireless_issues", []), *state.get("pending_issues", [])]
+    if state.get("image_issue"):
+        review.append(state["image_issue"])
+    pending = set(state.get("deferred_ids", ()))
+    if pending and pending != {e["event_id"] for e in ledger.local_events(
+            store, sn, cid, where=" AND on_backend=0")}:
+        return {"complete": False, "missing": ["同步期间台账发生变化，请再次同步"]}
+    if (any(issue not in review for issue in state["problems"])
+            or state["unsent"] != len(pending) or (pending and not state.get("pending_issues"))):
         return {"complete": False, "missing": state["problems"] or ["仍有未上传的台账记录"]}
     if store.free_test or store.sn_domain(sn)["system"] != "MFG":
         raise ValueError("仅支持量产整机数据")
     guard_cycle(store, sn, cid)
     with tempfile.TemporaryDirectory(dir=store.directory) as d:
         manifest, blocks = prepare(store, sn, cid, Path(d))
+        manifest["missing"].extend(review)
         manifest["missing"].extend(observer_issues)
+        # Match the API's reason length/count bounds even when all board children
+        # need review. Never lose the incomplete flag or discard any original file.
+        reasons = list(dict.fromkeys(manifest["missing"]))
+        if len(reasons) > 2000:
+            reasons = reasons[:1999] + [f"另有 {len(reasons)-1999} 项待核对，请查阅本机记录"]
+        manifest["missing"] = [s[:255] + "…" if len(s)>256 else s for s in reasons]
         if any("本机只有摘要" in w for w in manifest["missing"]):
             return {"complete": False, "missing": manifest["missing"]}
         progress.stage("upload", "比对平台缺失的原件分块")
@@ -466,7 +485,7 @@ def publish_file(path, target):
         raise ValueError("证据路径不能使用软链接")
     if target.exists():
         if file_info(target, "", "", "", 0, {})["sha256"] != path.name:
-            raise ValueError("本机已存在不同的同名原件，未覆盖")
+            raise HistoryPending("本机已存在不同的同名原件，已保留双方原件，未覆盖")
     else:
         os.link(path, target)
 
@@ -623,7 +642,7 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                         os.fsync(fp.fileno())
                         os.link(fp.name, meta)
                 if json.loads(meta.read_bytes()) != raw:
-                    raise ValueError("本机原始清单冲突")
+                    raise HistoryPending("本机原始清单冲突，已保留双方原件")
             else:
                 publish_file(path, store.attachments / uid)
     with store.lock:
@@ -677,8 +696,10 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                             if t == "report_edits":
                                 warnings.append(f"{key} 有不同版本，已保留原值，请在台账核对")
                                 continue
-                            if t == "segments" and ids[key]["manifest"] == row["manifest"]:
-                                continue
+                            if t == "segments":
+                                if json.loads(ids[key]["manifest"]) == json.loads(row["manifest"]):
+                                    continue
+                                raise HistoryPending("同一片段 ID 的原件清单不一致，未覆盖")
                             raise ValueError("本机已有同编号不同内容，未覆盖")
                         ids[key] = row
                     names = ",".join(columns)
@@ -870,7 +891,10 @@ def restore(store, client, sn, n, owner, *, inventory=None, expected=None):
                 if not path.exists():
                     os.link(existing, path)
     if batched:
-        prefetch(client, route, wanted.values(), archive, BLOCK)
+        try:
+            prefetch(client, route, wanted.values(), archive, BLOCK)
+        except ValueError as exc:
+            raise HistoryPending(incident("历史原件批量下载或校验失败，未合并")) from exc
     for snapshot in inventory:
         m = snapshot["manifest"]
         for f in m["files"]:
@@ -879,7 +903,10 @@ def restore(store, client, sn, n, owner, *, inventory=None, expected=None):
             path = files.get(f["sha256"])
             if not path:
                 progress.stage("verify", f"核验历史文件 {len(files)+1}/{len(wanted)}")
-                path = fetch(client, route, f, archive, batched=batched)
+                try:
+                    path = fetch(client, route, f, archive, batched=batched)
+                except ValueError as exc:
+                    raise HistoryPending(incident("历史原件下载或校验失败，未合并")) from exc
             if f["kind"] == "partial":
                 pending.add((f["ref"], path))
             files[f["sha256"]] = path
@@ -994,7 +1021,7 @@ def _original(store, f):
         return None
     info = file_info(path, "", "", "", 0, {})
     if any(info[k] != f[k] for k in ("sha256", "parts", "size")):
-        raise ValueError(f"{uid} 本机与平台原件内容不同，已保留本机，请核对")
+        raise HistoryPending(f"{uid} 本机与平台原件内容不同，已保留本机，请核对")
     return path
 
 
@@ -1075,7 +1102,7 @@ def probe(store, client, sn):
     before, after = (ledger.core.instance_tag(sn, x) for x in (identity, local))
     new_os = bool(before and after and before != after)
     return dict(sn=sn, missing=missing, changed=changed, backups=len(snapshots),
-                reimaged=new_os or bool(after and remote.get("reimage_instance") == after))
+                reimaged=new_os or bool(after and (remote.get("installation_instance") or remote.get("reimage_instance")) == after))
 
 
 def automatic(store, client, sn, state, owner, *, checked=None):

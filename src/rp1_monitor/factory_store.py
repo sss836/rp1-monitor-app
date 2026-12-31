@@ -1307,7 +1307,8 @@ class FactoryStore:
                                    (_sn(sn), source))
             return max((json.loads(row["payload"]) for row in rows), key=_result_order, default=None)
 
-    def import_segment(self, manifest_path, data_path):
+    def import_segment(self, manifest_path, data_path, *, before_publish=None, repair_missing=False,
+                       platform_copy=False):
         manifest = FactorySegmentManifest.model_validate(_read_json(manifest_path)).model_dump(mode="json")
         if is_free_session(manifest["sn"]) != self.free_test:
             raise ValueError("自由测试片段与正式样品分开保存，请在对应的测试窗口取回")
@@ -1318,43 +1319,80 @@ class FactoryStore:
             for count in [*manifest["sample_counts"].values(), *manifest["valid_counts"].values(), *manifest["missing_counts"].values(), manifest["event_count"]]
         ):
             raise ValueError("日志容量或计数无效")
-        identifier, sn = manifest["segment_id"], _sn(manifest["sn"])
-        with self.lock, tempfile.TemporaryDirectory(prefix=".import-", dir=self.packages) as temporary:
-            self._check_identity(sn, manifest["robot_id"], manifest["source_kind"])
+        sn = _sn(manifest["sn"])
+        with tempfile.TemporaryDirectory(prefix=".import-", dir=self.packages) as temporary:
+            with self.lock:
+                self._check_identity(sn, manifest["robot_id"], manifest["source_kind"])
             staging = Path(temporary)
             staged_data = staging / "segment.sqlite"
             _copy_file(data_path, staged_data, manifest["bytes"], manifest["sha256"])
             _validate_database(staged_data, manifest)
-            destination = self.packages / identifier
-            row = self.db.execute("SELECT manifest,imported_at FROM segments WHERE segment_id=?", (identifier,)).fetchone()
-            if row:
-                if json.loads(row["manifest"]) != manifest:
-                    raise ValueError("相同片段ID的内容冲突；已有文件保留，不会覆盖")
-                if not destination.is_dir() or destination.is_symlink():
-                    raise ValueError("已导入片段的本地文件缺失，请人工核对；不覆盖原记录")
-                if _read_json(destination / "manifest.json") != manifest:
-                    raise ValueError("电脑已保存清单不符，拒绝覆盖")
-                _verify_file(destination / "segment.sqlite", manifest["bytes"], manifest["sha256"])
-                return {**manifest, "imported_at": row["imported_at"], "duplicate": True}
-            staged_manifest = staging / "manifest.json"
-            with staged_manifest.open("x", encoding="utf-8") as stream:
-                os.chmod(staged_manifest, 0o600)
-                stream.write(_json(manifest))
-                stream.flush()
-                os.fsync(stream.fileno())
-            _sync_directory(staging)
-            if destination.exists():
-                # Recover a completed file publication whose index commit was interrupted.
-                if destination.is_symlink() or _read_json(destination / "manifest.json") != manifest:
-                    raise ValueError("本地已有同ID冲突文件，拒绝覆盖")
-                _verify_file(destination / "segment.sqlite", manifest["bytes"], manifest["sha256"])
-            else:
-                os.rename(staging, destination)
+            # Copying and scanning millions of samples must not hold the UI/index lock.
+            with self.lock:
+                self._check_identity(sn, manifest["robot_id"], manifest["source_kind"])
+                if before_publish is not None:
+                    before_publish()
+                return self._publish_segment(manifest, staging, repair_missing=repair_missing,
+                                             platform_copy=platform_copy)
+
+    def _publish_segment(self, manifest, staging, *, repair_missing=False, platform_copy=False):
+        identifier, sn = manifest["segment_id"], manifest["sn"]
+        destination = self.packages / identifier
+        row = self.db.execute("SELECT manifest,imported_at FROM segments WHERE segment_id=?", (identifier,)).fetchone()
+        if row:
+            if json.loads(row["manifest"]) != manifest:
+                raise ValueError("相同片段ID的内容冲突；已有文件保留，不会覆盖")
+            if repair_missing:
+                if destination.is_symlink() or destination.resolve() != destination:
+                    raise ValueError("片段路径异常，未恢复")
+                destination.mkdir(mode=0o700, exist_ok=True)
+                original = destination / "segment.sqlite"
+                index = destination / "manifest.json"
+                missing = [p for p in (original, index) if not os.path.lexists(p)]
+                if index not in missing and _read_json(index) != manifest:
+                    raise ValueError("本机清单不符，不覆盖")
+                if original not in missing:
+                    _verify_file(original, manifest["bytes"], manifest["sha256"])
+                if index in missing:
+                    with (staging / index.name).open("x", encoding="utf-8") as fp:
+                        os.fchmod(fp.fileno(), 0o600)
+                        fp.write(_json(manifest))
+                        fp.flush()
+                        os.fsync(fp.fileno())
+                for path in missing:
+                    os.link(staging / path.name, path, follow_symlinks=False)
+                _sync_directory(destination)
                 _sync_directory(self.packages)
-            imported_at = _now()
-            with self.db:
-                self.db.execute("INSERT INTO segments VALUES(?,?,?,?,?)", (identifier, sn, 5 if manifest["test_type"] == "stunt" else 4, _json(manifest), imported_at))
-            return {**manifest, "imported_at": imported_at, "duplicate": False}
+                return {**manifest, "imported_at": row["imported_at"], "duplicate": not missing}
+            if not destination.is_dir() or destination.is_symlink():
+                raise ValueError("已导入片段的本地文件缺失，请人工核对；不覆盖原记录")
+            if _read_json(destination / "manifest.json") != manifest:
+                raise ValueError("电脑已保存清单不符，拒绝覆盖")
+            _verify_file(destination / "segment.sqlite", manifest["bytes"], manifest["sha256"])
+            return {**manifest, "imported_at": row["imported_at"], "duplicate": True}
+        staged_manifest = staging / "manifest.json"
+        with staged_manifest.open("x", encoding="utf-8") as stream:
+            os.chmod(staged_manifest, 0o600)
+            stream.write(_json(manifest))
+            stream.flush()
+            os.fsync(stream.fileno())
+        _sync_directory(staging)
+        if destination.exists():
+            # Recover a completed file publication whose index commit was interrupted.
+            if destination.is_symlink() or _read_json(destination / "manifest.json") != manifest:
+                raise ValueError("本地已有同ID冲突文件，拒绝覆盖")
+            _verify_file(destination / "segment.sqlite", manifest["bytes"], manifest["sha256"])
+        else:
+            os.rename(staging, destination)
+            _sync_directory(self.packages)
+        imported_at = _now()
+        with self.db:
+            self.db.execute("INSERT INTO segments VALUES(?,?,?,?,?)", (identifier, sn, 5 if manifest["test_type"] == "stunt" else 4, _json(manifest), imported_at))
+            if platform_copy:
+                # Same transaction as the index, never mark a pre-existing PC measurement.
+                self.db.execute("INSERT OR IGNORE INTO ledger_meta VALUES(?,?)",
+                                ("motion-platform-copy:" + identifier, manifest["sha256"]))
+        return {**manifest, "imported_at": imported_at, "duplicate": False}
 
     def attach_motor_receipt(self, sn, path, *, note="", status=None, completed=None, expected_sha256=None):
         """A durable receipt can be linked again without repeating a device operation."""

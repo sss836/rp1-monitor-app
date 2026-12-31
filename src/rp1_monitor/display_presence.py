@@ -240,6 +240,10 @@ class DisplayPublisher:
                 session.assets = {}
                 session.binding_warning = "平台未接受资产关联，下一次仅上报实机状态"
                 session.notice = session.binding_warning
+            elif exc.status == 409 and exc.code in {"workstation_taken", "workstation_mismatch"}:
+                session.notice = ("工位编号已绑定另一安装标识" if exc.code == "workstation_taken"
+                                  else "上报工位与登录工位不一致") + "，大屏共享暂停，测试数据可单独同步"
+                session.stop()
             # Older sites and revoked/forbidden sessions quietly stop publication.
             elif exc.status in {401, 403, 404, 405, 409}:
                 session.notice = "此平台暂不支持状态上报" if exc.status in {404, 405} else "平台未授权状态上报，已停止"

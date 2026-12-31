@@ -30,6 +30,30 @@ def _segments(inputs):
         yield inputs
 
 
+def playback_only(store, row, inputs):
+    """A pending default generated solely by opening backed-up samples is not a retest.
+
+    Never skip explicit edits, decisions, robot results, or new measurements.
+    The original files remain available to the normal backup path.
+    """
+    if (row["row_key"] not in KINDS or row.get("edited") or row.get("robot_summary")
+            or row["verdict"] != "待复核" or not inputs):
+        return False
+    groups = inputs if row["row_key"] == "SYS-010" else [inputs]
+    if any(not isinstance(group,list) or len(group) != 2 or group[1] is not None for group in groups):
+        return False
+    observations = list(_segments(inputs))
+    if not observations:
+        return False
+    with store.lock:
+        for m in observations:
+            copy = store.db.execute("SELECT value FROM ledger_meta WHERE key=?",
+                                    ("motion-platform-copy:" + m["segment_id"],)).fetchone()
+            if not copy or copy[0] != m.get("sha256"):
+                return False
+    return True
+
+
 def older_only(store, sn, key, old_token, new_token, *, decision=False):
     """Do not transfer an edit to another action, robot, rule, or measurement."""
     if key not in KINDS or old_token == new_token:

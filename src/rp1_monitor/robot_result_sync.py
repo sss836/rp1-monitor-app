@@ -122,7 +122,7 @@ def _motion_matches(row, inputs, remote):
     for segment in inputs[0]:
         if (segment["test_type"] != kind or segment["sn"] != recorded["sample_id"]
                 or segment["robot_id"] != recorded["robot_id"] or segment["source_kind"] != "ros2"
-                or segment["state"] == "recording" or segment["summary"].get("error")):
+                or segment["state"] == "recording" or segment.get("summary", {}).get("error")):
             continue
         span = (_utc(segment["started_at"]), _utc(segment["ended_at"]))
         if None not in span and span in spans:
@@ -296,12 +296,14 @@ def board_model_entries(store, sn, robot_id, dof, mismatched):
     return recovered
 
 
-def _entries(store, sn, robot_id):
+def _entries(store, sn, robot_id, *, pending_uploads=None):
+    from .motion_merge import playback_only
+
     dof = store.model_dof(sn)
     entries = []
     for row in report_rows(store, sn, include_robot_inputs=True):
         inputs = row.get("_robot_inputs", ())
-        if row.get("_robot_candidate"):
+        if row.get("_robot_candidate") and not playback_only(store, row, inputs):
             entries.append(row["_robot_candidate"])
         if row["row_key"] == "SYS-013":
             for hand in inputs:
@@ -331,14 +333,29 @@ def _entries(store, sn, robot_id):
             if entry:
                 entries.append(entry)
     # The ledger limits the whole UTF-8 envelope. Never mark a cut motor record as synced.
-    from .factory_ledger import MAX_MOTOR_SUMMARY_BYTES, canonical
+    return _bounded_entries(entries, pending_uploads)
 
+
+def _bounded_entries(entries, pending):
+    from .factory_ledger import BOARD_GROUP, MAX_MOTOR_SUMMARY_BYTES, MAX_SUMMARY_BYTES, canonical
+
+    waiting = set()
     for entry in entries:
-        if (entry["row_key"] in MOTOR_RESULT_KEYS
-                and len(canonical({"entry": entry})) > MAX_MOTOR_SUMMARY_BYTES):
-            raise ValueError(f"{entry['row_key']} 电机记录超过台账单项 {MAX_MOTOR_SUMMARY_BYTES // 1024**2} MiB 上限，"
-                             "本次未同步。完整记录保留在本机，请导出原件核对。")
-    return entries
+        key = entry["row_key"]
+        limit = MAX_MOTOR_SUMMARY_BYTES if key in MOTOR_RESULT_KEYS else MAX_SUMMARY_BYTES
+        if len(canonical({"entry": entry})) <= limit:
+            continue
+        size = f"{limit // 1024**2} MiB" if limit >= 1024**2 else f"{limit // 1024} KiB"
+        issue = f"{key} 记录超过台账单项 {size} 上限，此摘要未同步。完整记录保留在本机。"
+        if pending is None:
+            raise ValueError(issue)
+        pending.append(issue)
+        waiting.add(key)
+        if key in BOARD_GROUP:
+            waiting.update(BOARD_GROUP)
+        if key.startswith("SYS-010/"):
+            waiting.add("SYS-010")
+    return [entry for entry in entries if entry["row_key"] not in waiting]
 
 
 def generation(store, sn):

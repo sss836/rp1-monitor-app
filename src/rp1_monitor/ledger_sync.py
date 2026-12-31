@@ -30,6 +30,7 @@ from . import factory_ledger as core
 from . import ledger_progress as progress
 from .collector_runtime import board_rank
 from .deploy_policy import station_headers
+from .factory_bridge import BridgeError
 from .factory_client import _local_url
 
 # Ledger tables are sync metadata, not test records: no column is called ``sn``, so the
@@ -430,7 +431,19 @@ def complete_motor_copies(store, sn):
     return record_entries(store,sn,entries,origin=origin_of(store),operator="",seen_ids=ids)
 
 
-def record_local(store, sn, *, seen_ids=None, client=None):
+def download_interrupted(exc):
+    """Only historical reads may fail independently of an authorized upload."""
+    if isinstance(exc, BridgeError) and (exc.status in {401, 403, 409}
+                                         or exc.code in {"cancelled", "forbidden", "login_required"}):
+        return False
+    return (isinstance(exc, OSError)
+            or isinstance(exc, LedgerSyncError) and exc.code == "ledger_summary_unavailable"
+            or isinstance(exc, BridgeError) and (
+                exc.status in {404, 405, 500, 501, 502, 503, 504} or
+                exc.code in {"network_error", "request_deadline_exceeded", "backup_missing", "backup_damaged"}))
+
+
+def record_local(store, sn, *, seen_ids=None, client=None, pending_reads=None):
     """This desktop's latest row results become events even when the robot is not connected."""
     from .robot_result_sync import _entries
 
@@ -441,7 +454,7 @@ def record_local(store, sn, *, seen_ids=None, client=None):
         if not identity or identity["source_kind"] != "ros2":
             return []
         row = (identity["robot_id"],)
-    entries = _entries(store, sn, row[0])
+    entries = _entries(store, sn, row[0], pending_uploads=pending_reads)
     if client and entries:
         cycle = current_cycle(store, sn)[0]
         events = local_events(store, sn, cycle)
@@ -452,7 +465,27 @@ def record_local(store, sn, *, seen_ids=None, client=None):
         missing = {e["event_id"] for e in events if e["row_key"] in comparing
                    and e["summary"] is None and e["summary_sha256"]}
         if missing:
-            restore_summaries(store, client, sn, cycle, event_ids=missing)
+            try:
+                restore_summaries(store, client, sn, cycle, event_ids=missing)
+                if pending_reads is not None and any(
+                    e["event_id"] in missing and e["summary"] is None
+                    for e in local_events(store, sn, cycle)
+                ):
+                    raise LedgerSyncError("ledger_summary_unavailable", "平台尚未提供比对所需摘要")
+            except (BridgeError, OSError, LedgerSyncError) as exc:
+                if pending_reads is None or not download_interrupted(exc):
+                    raise
+                # Preserve lineage. Only defer candidates whose parents cannot be compared.
+                from .ledger_evidence import incident
+
+                waiting = {e["row_key"] for e in local_events(store, sn, cycle)
+                           if e["event_id"] in missing and e["summary"] is None}
+                if any(k.startswith("SYS-010/") for k in waiting):
+                    waiting.add("SYS-010")
+                if waiting.intersection(core.BOARD_GROUP):
+                    waiting.update(core.BOARD_GROUP)
+                entries = [r for r in entries if r["row_key"] not in waiting]
+                pending_reads.append(incident("历史摘要未取回，待比对 " + "、".join(sorted(waiting))))
     return record_entries(store, sn, entries, origin=origin_of(store), operator="", seen_ids=seen_ids)
 
 
@@ -581,6 +614,7 @@ def status(store, sn):
         row = entry.get("row") if isinstance(entry, dict) else summary.get("row")
         row = row if isinstance(row, dict) else {}
         line.update(has_summary=bool(summary), source_station=head.get("origin"),
+                    source_kind=row.get("source_kind") if head.get("kind") == "measurement" else None,
                     tested_at=times.get(line["row_key"]), result_count=counts[line["row_key"]],
                     summary_hash=head.get("summary_sha256"), actual_result=str(row.get("actual_result") or ""))
     board_batch = states.get("SYS-001", {}).get("board_batch")
@@ -710,7 +744,7 @@ def _pull(store, client, sn):
         from .desktop_hand_state import cache_policy
         cache_policy(store,sn,remote["hand_policy"])
     meta = dict(contract=remote.get("measurement_contract"), robot=(remote.get("identity") or {}).get("robot_id"),
-                reimage=remote.get("reimage_instance"), reviewed=remote.get("verified_reviews", []),
+                reimage=remote.get("installation_instance") or remote.get("reimage_instance"), reviewed=remote.get("verified_reviews", []),
                 basis=remote.get("basis_digest"), hand_policy=remote.get("hand_policy") or {})
     with store.lock, store.db:
         store.db.execute("INSERT OR REPLACE INTO ledger_meta VALUES(?,?)",
@@ -831,6 +865,34 @@ def _batches(events):
         yield batch
 
 
+def _deferred_events(events):
+    """A restored server may lack events cached only as hashes here.
+
+    Leave those and their dependents pending. A complete, independent test can
+    still be sent. Keep one board assessment together as in _batches.
+    """
+    deferred = {e["event_id"] for e in events if e["summary"] is None and e["summary_sha256"]}
+    if not deferred:
+        return deferred
+    links = {}
+    assessments = {}
+    for e in events:
+        for parent in e["parents"]:
+            links.setdefault(parent, set()).add(e["event_id"])
+        if e["row_key"] in core.BOARD_GROUP and len(e["evidence"]) == 1:
+            assessments.setdefault(e["evidence"][0], set()).add(e["event_id"])
+    for group in assessments.values():
+        for uid in group:
+            links.setdefault(uid, set()).update(group)
+    queue = list(deferred)
+    while queue:
+        for uid in links.get(queue.pop(), ()):
+            if uid not in deferred:
+                deferred.add(uid)
+                queue.append(uid)
+    return deferred
+
+
 def _wireless_candidates(store, state, robot):
     """Only the platform can match a second workstation's summaries to a remote RP002."""
     from .factory_board_profile import environment_of
@@ -872,12 +934,13 @@ def _wireless_review(store, state, robot, contract):
     from . import ledger_evidence
 
     enabled = type(contract) is int and contract == 1
+    review_issues = []
     try:
         records, scope = _wireless_candidates(store, state, robot)
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         # Keep the normal ledger usable, but never silently submit conflicting evidence.
         if enabled:
-            state["problems"].append("无线原件或机器人摘要校验失败，请核对原工位记录并重新同步。")
+            review_issues.append("无线原件或机器人摘要校验失败，请核对原工位记录并重新同步。")
         records, scope = [], "invalid"
     counts = {code: sum(item["record"]["code"] == code for item in records)
               for code in ("SYS-014", "SYS-015")}
@@ -889,11 +952,13 @@ def _wireless_review(store, state, robot, contract):
             code = row["code"]
             stamp = core.utc_time(row["saved"])
             if code in first and first[code] == stamp:
-                state["problems"].append(code + " 多份不同无线原件实测时间相同，请核对或复测")
+                review_issues.append(code + " 多份不同无线原件实测时间相同，请核对或复测")
                 latest[code] = "待复核"
             else:
                 first.setdefault(code, stamp)
                 latest.setdefault(code, row["verdict"])
+    state["wireless_issues"] = list(dict.fromkeys(review_issues))
+    state["problems"].extend(state["wireless_issues"])
     state["wireless_review"] = dict(enabled=enabled, scope=scope, counts=counts, latest=latest,
                                     summaries=sum(item["origin"] == "robot" for item in records),
                                     digest=ledger_evidence.digest(ledger_evidence.encode(records)))
@@ -907,6 +972,8 @@ def review_basis(state):
     basis = {k: state[k] for k in ("sn", "cycle_id", "event_count", "basis_digest", "model",
                                     "catalog_digest", "identity_digest", "review_contract")}
     basis["selection_digest"] = state.get("selection_digest")
+    if state.get("image_upgrade"):
+        basis["image_upgrade"] = state["image_upgrade"]
     if (state.get("hand_policy") or {}).get("digest"):
         basis["hand_digest"] = state["hand_policy"]["digest"]
     if state.get("wireless_review", {}).get("enabled"):
@@ -966,6 +1033,8 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
         store.lock_sn_domain(sn, "MFG", owner)
     cycle_id, state = remote["cycle"]["cycle_id"], remote["cycle"]["state"]
     problems = []
+    deferred = set()
+    pending_issues = []
     known = remote.get("identity") or {}
     if not isinstance(known, dict) or known.get("sn", sn) != sn:
         raise _invalid()
@@ -988,8 +1057,11 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
             if remote["cycle"]["cycle_id"] != cycle_id or core.identity_digest(remote.get("identity")) != core.identity_digest(known):
                 raise LedgerSyncError("ledger_identity_stale", "平台轮次或档案已变化，请重新同步。")
         pending = local_events(store, sn, cycle_id, where=" AND on_backend=0")
-        if any(e["summary"] is None and e["summary_sha256"] for e in pending):
-            raise LedgerSyncError("ledger_summary_unavailable", "平台缺少本机曾同步的事件，请在原工位恢复完整摘要后重试。")
+        deferred = _deferred_events(pending)
+        if deferred:
+            pending = [e for e in pending if e["event_id"] not in deferred]
+            pending_issues.append(f"平台缺少历史事件，{len(deferred)} 条待原工位补齐摘要后重试。")
+            problems.extend(pending_issues)
         for batch in _batches(pending):
             ids = {e["event_id"] for e in batch}
             digest = hashlib.sha256("".join(sorted(ids)).encode()).hexdigest()
@@ -1031,8 +1103,10 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
     result["correction_contract"] = remote.get("correction_contract")
     result["corrected_sources"] = remote.get("corrected_sources", [])
     result["uploaded_events"] = uploaded_events
+    result["deferred_ids"] = sorted(deferred)
+    result["pending_issues"] = pending_issues
     result["identity"] = known
-    result["reimage_instance"] = remote.get("reimage_instance")
+    result["reimage_instance"] = remote.get("installation_instance") or remote.get("reimage_instance")
     result["decision_review"] = remote.get("decision_review")
     result["decided_heads"] = remote.get("decided_heads", {})
     result["model_unresolved"] = (remote.get("unified_submission_contract") == 1
@@ -1158,6 +1232,10 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
     current = sync_backend(store, client, sn, station_id=station_id, owner=owner)
     if current["cycle_state"] == "CLOSED":
         raise LedgerSyncError("ledger_cycle_closed", current["problems"][0])
+    if current.get("pending_issues"):
+        raise LedgerSyncError("ledger_summary_unavailable", current["pending_issues"][0])
+    if current.get("wireless_issues"):
+        raise LedgerSyncError("ledger_submission_unavailable", current["wireless_issues"][0])
     if current["problems"]:
         raise LedgerSyncError("ledger_identity_stale", current["problems"][0])
     if current["unsent"]:

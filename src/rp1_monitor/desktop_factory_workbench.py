@@ -167,16 +167,6 @@ class FactoryWorkbench(QWidget):
         host.start_button.setObjectName("workbenchPrimary")
         host.read_button.setObjectName("workbenchPrimary")
         host.motion_notice.setTextFormat(Qt.TextFormat.PlainText)
-        host.remote_table.setMinimumHeight(84)
-        host.remote_table.setMaximumHeight(155)
-        host.remote_table.verticalHeader().hide()
-        remote_header = host.remote_table.horizontalHeader()
-        remote_header.setStretchLastSection(False)
-        remote_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
-        remote_header.setMinimumSectionSize(105)
-        remote_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        remote_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
-
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -719,7 +709,7 @@ class FactoryWorkbench(QWidget):
                 from .factory_ledger import utc_time
                 source = reimage.installation_source(self.host.store, session[0], recent.get("measurement_id"))
                 if source:
-                    status = ("需补测" if code == "SYS-014" and source != "刷机后实测" else status) + " · " + source
+                    status += " · " + source
                 if sum(utc_time(x["saved"]) == utc_time(recent["saved"]) for x in matching) > 1:
                     status = "待核对 · 同时存在多份记录"
                 details = history_text(recent, wifi)
@@ -780,7 +770,7 @@ class FactoryWorkbench(QWidget):
                 continue
             row = by_code.get(code, {}) if self.host.sn else {}
             verdict = str(row.get("verdict") or "未测试")
-            if code == "SYS-001" and origins.get(code) == "历史自检，需补测":
+            if code in ("SYS-001", "SYS-004") and origins.get(code) == "镜像升级，需补测":
                 verdict = "未测试"
             motor_issue = motor_detail_issue(code, row.get("actual_result"), verdict)
             if motor_issue and verdict == "通过":

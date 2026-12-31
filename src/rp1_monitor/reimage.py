@@ -1,10 +1,15 @@
 """Installation provenance. An import, reconnect or review never records an acquisition."""
 
 import json
+from datetime import datetime, timezone
 
 from . import factory_ledger as core
+from . import image_retest
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS ledger_image_readings(
+    sample TEXT NOT NULL, cycle TEXT NOT NULL, observed_at TEXT NOT NULL, payload TEXT NOT NULL,
+    PRIMARY KEY(sample,cycle,observed_at,payload));
 CREATE TABLE IF NOT EXISTS ledger_acquisition(
     sample TEXT, cycle TEXT, code TEXT, reference TEXT, instance TEXT NOT NULL,
     PRIMARY KEY(sample,cycle,code,reference));
@@ -48,6 +53,8 @@ def acquisitions(store, sn, cid):
 
 def import_tags(store, sn, cid, documents):
     for doc in documents:
+        for item in doc.get("image_readings", ()):
+            _insert(store, sn, cid, item)
         for row in doc.get("acquisitions", []):
             table = {
                 "SYS-001": "board_assessments",
@@ -91,39 +98,166 @@ def current_references(store, sn, cid, tag):
             (sn, identity["robot_id"]),
         ):
             expected = core.instance_tag(source, identity)
-            current.update(r["reference"] for r in acquisitions(store, source, source + "#1")
-                           if r["instance"] == expected)
+            current.update(
+                r["reference"]
+                for r in acquisitions(store, source, source + "#1")
+                if r["instance"] == expected
+            )
         return current
 
 
-def describe(store, state, records):
-    sn, cid = state["sn"], state["cycle_id"]
-    tag = state.get("reimage_instance")
-    if not tag:
-        return
-    current = current_references(store, sn, cid, tag)
-    wifi = next((e["record"] for e in records if e["record"]["code"] == "SYS-014"), {})
-    required = []
-    if state.get("board_batch") not in current:
-        required.append("SYS-001 基础自检")
+def image_readings(store, sn, cid):
+    with store.lock:
+        if not store.db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='ledger_image_readings'"
+        ).fetchone():
+            return []
+        return [
+            json.loads(row[0])
+            for row in store.db.execute(
+                "SELECT payload FROM ledger_image_readings WHERE sample=? AND cycle=? ORDER BY observed_at,payload",
+                (sn, cid),
+            )
+        ]
+
+
+def _insert(store, sn, cid, item):
     if (
-        state["wireless_review"]["scope"] != "matched"
-        or wifi.get("measurement_id") not in current
-        or wifi.get("verdict") not in ("通过", "不通过")
+        item.get("sn") != sn
+        or item.get("cycle_id") != cid
+        or not item.get("robot_id")
+        or item.get("source_kind") != "ros2"
+        or not image_retest.utc(item.get("at"))
+        or not image_retest.version(item.get("environment"))
     ):
-        required.append("SYS-014 Wi-Fi")
-    state["retest"] = required
-    state["reimage_notice"] = (
-        "已识别刷机或主控变更，需补测 " + "、".join(required)
-        if required
-        else "已识别刷机或主控变更，本次自检和 Wi-Fi 已实测，请核对结论"
+        raise ValueError("实测镜像版本或归属不一致")
+    store.db.execute(
+        "INSERT OR IGNORE INTO ledger_image_readings VALUES(?,?,?,?)",
+        (sn, cid, item["at"], json.dumps(item, ensure_ascii=False, sort_keys=True)),
     )
-    if required:
-        state["reimage_blocker"] = state["reimage_notice"]
-    elif any(
-        r["row_key"] == "SYS-001" and r["original"] not in ("通过", "不通过") for r in state["rows"]
+
+
+def observe(store, sn, robot, environment):
+    """Persist only verified version changes. A live read is never a self-test."""
+    from . import ledger_sync
+
+    version = image_retest.version(environment)
+    if (
+        not sn
+        or not robot
+        or not version
+        or store.free_test
+        or store.sn_domain(sn)["system"] != "MFG"
     ):
-        state["reimage_blocker"] = "请复核本次 SYS-001 结论"
+        return False
+    with store.lock:
+        identity = store.report_identity(sn)
+        if identity and identity != {"robot_id": robot, "source_kind": "ros2"}:
+            return False
+        ledger_sync.ensure(store)
+        cid, status, _ = ledger_sync.current_cycle(store, sn)
+        if status == "CLOSED":
+            return False
+        latest = next(
+            (
+                item
+                for item in reversed(image_readings(store, sn, cid))
+                if item["robot_id"] == robot
+            ),
+            None,
+        )
+        if latest and image_retest.version(latest["environment"]) == version:
+            return False
+        env = {
+            key: {k: environment[key][k] for k in ("BOARD", "VERSION", "REVISION")}
+            for key in ("image", "runtime")
+        }
+        with store.db:
+            _insert(
+                store,
+                sn,
+                cid,
+                dict(
+                    sn=sn,
+                    cycle_id=cid,
+                    robot_id=robot,
+                    source_kind="ros2",
+                    environment=env,
+                    at=datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        return True
+
+
+def policy(store, sn, batch, parameter):
+    from . import ledger_sync
+
+    with store.lock:
+        identity = store.report_identity(sn)
+        if not identity or identity["source_kind"] != "ros2":
+            return None
+        cid, _, opened = ledger_sync.current_cycle(store, sn)
+        tables = dict(
+            board_evidence=[
+                dict(row)
+                for row in store.db.execute(
+                    "SELECT * FROM board_evidence WHERE sn=? AND plugin_id='RP002'", (sn,)
+                )
+            ],
+            board_assessments=[
+                dict(row)
+                for row in store.db.execute(
+                    "SELECT * FROM board_assessments WHERE sn=? AND sha256=?", (sn, batch)
+                )
+            ],
+        )
+        doc = dict(
+            sn=sn, cycle_id=cid, tables=tables, image_readings=image_readings(store, sn, cid)
+        )
+    return image_retest.evaluate(
+        sn,
+        identity["robot_id"],
+        [doc],
+        batch,
+        parameter,
+        opened=image_retest.utc(opened),
+        cutoff=datetime.now(timezone.utc),
+    )
+
+
+def describe(store, state, records):
+    state.pop("reimage_blocker", None)
+    state.pop("reimage_notice", None)
+    state["retest"] = []
+    rows = {row["row_key"]: row for row in state["rows"]}
+    parameter = image_retest.parameter_time(rows.get("SYS-004", {}))
+    try:
+        change = policy(store, state["sn"], state.get("board_batch"), parameter)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+        from .ledger_evidence import incident
+
+        state["image_upgrade"] = None
+        state["image_issue"] = incident("镜像原件校验失败，请核对原工位记录")
+        state["problems"].append(state["image_issue"])
+        return
+    state["image_upgrade"] = change
+    if not change:
+        return
+    names = {"SYS-001": "SYS-001 基础自检", "SYS-004": "SYS-004 电机参数"}
+    required = [names[code] for code in change["required"]]
+    state["retest"] = required
+    prefix = f"实测镜像 {change['previous']} → {change['version']}"
+    if required:
+        state["reimage_blocker"] = prefix + "，需补测 " + "、".join(required)
+    else:
+        pending = [
+            names[k] for k in names if rows.get(k, {}).get("original") not in ("通过", "不通过")
+        ]
+        if pending:
+            state["reimage_blocker"] = prefix + "，请复核本次 " + "、".join(pending)
+    state["reimage_notice"] = state.get(
+        "reimage_blocker", prefix + "，已完成本版自检和电机参数测试"
+    )
 
 
 def labels(store, sn, rows):
@@ -141,19 +275,27 @@ def labels(store, sn, rows):
                 "SELECT source_token FROM ledger_restored WHERE sample=? AND cycle=?", (sn, cid)
             )
         }
-        tag = core.instance_tag(sn, ledger_sync.robot_archive(store, sn))
-        current = current_references(store, sn, cid, tag)
-        meta = store.db.execute(
-            "SELECT value FROM ledger_meta WHERE key=?", ("projection:" + cid,)
-        ).fetchone()
-        changed = tag and meta and json.loads(meta[0]).get("reimage") == tag
+        by_key = {row["row_key"]: row for row in rows}
+        change = None
+        damaged = False
+        if by_key.keys() & {"SYS-001", "SYS-004"}:
+            try:
+                change = policy(
+                    store,
+                    sn,
+                    by_key.get("SYS-001", {}).get("board_batch"),
+                    image_retest.parameter_time(by_key.get("SYS-004", {})),
+                )
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                damaged = True
         result = {}
-        for row in rows:
-            key = row["row_key"]
+        for key, row in by_key.items():
             if row.get("source_token") in restored:
                 result[key] = "历史原件"
-            if changed and row.get("board_batch"):
-                result[key] = "刷机后实测" if row["board_batch"] in current else "历史自检，需补测"
+            if change and key in ("SYS-001", "SYS-004"):
+                result[key] = "镜像升级，需补测" if key in change["required"] else "本版实测"
+            elif damaged and key in ("SYS-001", "SYS-004"):
+                result[key] = "镜像证据待核对"
         return result
 
 

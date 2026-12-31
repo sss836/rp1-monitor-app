@@ -144,6 +144,17 @@ class NativePlatformService:
         finally:
             self._lock.release()
 
+    def motion_reader(self, generation, cancelled):
+        # Uploads use a non-blocking operation lock. Never acquire it for browsing.
+        client = self.client
+        if self._closed or not client:
+            raise NativePlatformError("login_required", 401)
+        reader = client.motion_reader(generation, cancelled)
+        reader.active = lambda: (not self._closed and self.client is client
+                                 and client.generation == generation)
+        reader.check_cancel()
+        return reader
+
     def close(self):
         self._closed = True
         self.cancel_current()
@@ -504,7 +515,8 @@ class NativePlatformService:
                         observer_issues = [ledger_evidence.incident("未核对机器人记录，请确认采集连接和样品身份")]
                 if latest["cycle_state"] != "CLOSED":
                     progress.stage("local", "正在核对本机记录和人工修改")
-                    ledger_sync.record_local(store, sn, seen_ids=seen, client=self.client)
+                    ledger_sync.record_local(store, sn, seen_ids=seen, client=self.client,
+                        pending_reads=observer_issues if action == "ledger_sync" and allowed and not pending else None)
                 if action == "ledger_sync":
                     if pending:
                         if observer_issues:
@@ -543,9 +555,20 @@ class NativePlatformService:
                             checked = None
                             observer_issues = [*observer_issues, "历史原件待核对，尚未完成本轮合并"]
                             state["recovery_notes"] = [str(exc)]
-                        except (ValueError, OSError, BridgeError) as exc:
-                            state["problems"].append(str(exc) if isinstance(exc, ValueError) else
-                                                     ledger_evidence.incident("历史原件取回中断，已保留本机记录，请重新同步"))
+                        except (ValueError, OSError, BridgeError, ledger_sync.LedgerSyncError) as exc:
+                            # The event POST succeeded. A failed historical download cannot
+                            # attest completeness, but is not an upload or identity failure.
+                            if (isinstance(exc, ledger_sync.LedgerSyncError) and
+                                    exc.code != "ledger_summary_unavailable"):
+                                raise
+                            if ledger_sync.download_interrupted(exc):
+                                checked = None
+                                note = ledger_evidence.incident("历史原件下载未完成，请稍后重试")
+                                observer_issues = [*observer_issues, "历史原件待核对，尚未完成本轮合并"]
+                                state["recovery_notes"] = [note]
+                            else:
+                                state["problems"].append(str(exc) if isinstance(exc, ValueError) else
+                                                         ledger_evidence.incident("历史原件取回中断，已保留本机记录，请重新同步"))
                     state["transfer"] = dict(pulled=pulled_events, uploaded=uploaded_events,
                         segments=len({s["segment_id"] for s in store.list_segments(sn)} - before_segments))
                     status = {"state": "synced" if allowed and not state["problems"] else "read_only",
@@ -553,8 +576,8 @@ class NativePlatformService:
                     ledger_sync.remember_status(store, sn, "platform", status)
                     try:
                         state = ledger_sync.restore_conflict_summaries(store, self.client, state)
-                    except BridgeError as exc:
-                        if exc.code not in {"network_error", "request_deadline_exceeded"}:
+                    except (BridgeError, OSError) as exc:
+                        if not ledger_sync.download_interrupted(exc):
                             raise
                         state["summary_issue"] = ledger_evidence.incident("实测摘要下载中断，请重新同步台账核对复测时间。")
                     except ledger_sync.LedgerSyncError as exc:
@@ -613,7 +636,15 @@ class NativePlatformService:
         Start and end act on the robot's run recording only, never on a policy or motor. Records
         are credited locally as measured time. The v1 platform receives eligible journal events only.
         """
-        from . import ledger_sync, mtbf_auto, mtbf_identity, mtbf_result, mtbf_sync, mtbf_offline, mtbf_flow
+        from . import (
+            ledger_sync,
+            mtbf_auto,
+            mtbf_flow,
+            mtbf_identity,
+            mtbf_offline,
+            mtbf_result,
+            mtbf_sync,
+        )
         from .logging_setup import new_incident
 
         session = self.session()

@@ -438,6 +438,8 @@ class ResultSummaryPanel(QWidget):
             if (ledger.get("recovery_notes") and backup.get("fingerprint")
                     and backup.get("missing") == ["历史原件待核对，尚未完成本轮合并"]):
                 parts.append("本机原件已备份，历史合并待核对")
+            elif backup.get("fingerprint"):
+                parts.append("平台已接收可读原件，备份待补全 · " + "、".join(backup.get("missing", [])[:2]))
             else:
                 parts.append("原件备份未完成 · " + "、".join(backup.get("missing", [])[:2] or ["请重试同步"]))
         self.ledger_status.setToolTip("\n".join(backup.get("missing", [])))
@@ -566,6 +568,8 @@ class ResultSummaryPanel(QWidget):
                 name += "  · 未保存"
             issue = motor_detail_issue(row["row_key"], row.get("actual_result"), row.get("verdict"))
             verdict = row.get("verdict")
+            if labels.get(row["row_key"]) == "镜像升级，需补测":
+                verdict = "需补测"
             if issue and verdict == "通过":
                 verdict = "待复核"
             if issue:
