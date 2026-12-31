@@ -1099,6 +1099,7 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
         "identity_digest": core.identity_digest(known),
         "catalog_digest": core.catalog_digest(model_of(store, sn), items)}
     result["measurement_contract"] = remote.get("measurement_contract")
+    result["submission_preflight_contract"] = remote.get("submission_preflight_contract")
     result["controller_check_contract"] = remote.get("controller_check_contract")
     result["correction_contract"] = remote.get("correction_contract")
     result["corrected_sources"] = remote.get("corrected_sources", [])
@@ -1226,6 +1227,25 @@ def _check_wireless_receipt(receipt, submission, *, matched=False):
                         raise _invalid()
 
 
+def _check_submission_plan(client, current, n, body):
+    if current.get("submission_preflight_contract") != 1:
+        return
+    path = f"{BASE}{quote(current['sn'], safe='')}/cycles/{n}/submission-preflight"
+    check = client.call("POST", path, payload=dict(body))
+    if not isinstance(check, dict) or check.get("cycle_id") != current["cycle_id"]:
+        raise _invalid()
+    if check.get("state") == "SUBMITTED" and check.get("report_id"):
+        # Recover the original receipt via the existing idempotent operation.
+        return
+    if (check.get("state") != "READY" or check.get("model") != current["model"]
+            or check.get("overall") != current["overall_if_submitted"]
+            or check.get("selection_digest") != current["selection_digest"]
+            or any(check.get(key) != body[key] for key in ("basis_digest", "backup_fingerprint", "event_count"))
+            or not isinstance(check.get("plan_digest"), str) or not core.HEX64.fullmatch(check["plan_digest"])):
+        raise _invalid()
+    body["plan_digest"] = check["plan_digest"]
+
+
 def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, tester=None, uploader=None,
                  backup=None, expected=None, owner=None):
     """Freeze only the exact version shown to the person, including model, catalog and identity."""
@@ -1286,6 +1306,13 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
     if station_id:
         body["station_id"] = station_id
     _, n = core.parse_cycle(current["cycle_id"])
+    _check_submission_plan(client, current, n, body)
+    if "plan_digest" in body:
+        with store.lock, store.db:
+            store.db.execute("BEGIN")
+            if backup.get("tables_digest") != ledger_evidence.digest(
+                    ledger_evidence.encode(ledger_evidence.read_rows(store, sn))):
+                raise LedgerSyncError("ledger_basis_stale", "预检期间本机原件已变化，请重新同步。")
     key = hashlib.sha256(json.dumps([owner, sn, current["cycle_id"], body], ensure_ascii=False,
                                     sort_keys=True, allow_nan=False).encode()).hexdigest()
     receipt = client.call("POST", f"{BASE}{quote(sn, safe='')}/cycles/{n}/unified-submissions",

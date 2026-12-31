@@ -490,10 +490,15 @@ def publish_file(path, target):
         os.link(path, target)
 
 
-def _saved_results(store, sn, candidates=None, restored=None, verified=None):
+def _saved_results(store, sn, candidates=None, restored=None, verified=None, swap=None):
     from .factory_result_summary import report_rows
 
     rows = report_rows(store, sn, include_robot_inputs=True)
+    if swap is not None:
+        for row in rows:
+            if row["row_key"] == "SYS-008":
+                swap.update(inputs=row.get("_robot_inputs"), candidate=row.get("_robot_candidate"),
+                            mirror=bool(row.get("robot_summary")))
     if candidates is not None:
         candidates.update({r["row_key"]: r["_robot_candidate"] for r in rows if r.get("_robot_candidate")})
     if verified is not None:
@@ -505,6 +510,62 @@ def _saved_results(store, sn, candidates=None, restored=None, verified=None):
     return {r["row_key"]: (r["source_token"], r["verdict"], r["edited"], r.get("_tested_at"))
             for r in rows
             if r["edited"] or r["verdict"] not in {"未测试", "不适用"}}
+
+
+def _same_swap(store, sn, prior, current, old, new):
+    """Accept only a byte-equivalent robot result plus strictly older, unrelated SOC history."""
+    from .factory_ledger import utc_time
+    from .robot_result_sync import _record_id
+
+    entry = prior.get("candidate")
+    if (not old or not new or old[2] or not old[-1] or old[1:] != new[1:]
+            or not entry or prior.get("mirror") or not current.get("mirror")
+            or current.get("candidate") or entry.get("row_key") != "SYS-008"):
+        return False
+    cached = store.db.execute("SELECT payload FROM robot_result_cache WHERE sn=? AND row_key='SYS-008'",
+                              (sn,)).fetchone()
+    if not cached:
+        return False
+    remote = json.loads(cached[0])
+    if (remote != entry or entry["record_id"] != _record_id(entry["observed_at"], entry["row"])
+            or digest(("robot:" + entry["record_id"]).encode()) != new[0]
+            or utc_time(entry["observed_at"]) != old[-1]):
+        return False
+    return _older_soc_only(sn, entry["row"], prior["inputs"], current["inputs"], old[-1])
+
+
+def _older_soc_only(sn, row, before, after, stamp):
+    from .factory_ledger import utc_time
+
+    if any(not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], dict)
+           or not isinstance(pair[1], list) for pair in (before, after)):
+        return False
+    head, old = before
+    links = head.get("soc_observation_ids")
+    if (not old or not links or not isinstance(links, list) or head != after[0]
+            or row.get("sample_id") != sn or not row.get("robot_id") or row.get("source_kind") != "human"
+            or head.get("kind") != "battery_hot_swap" or head.get("sn") != sn
+            or head.get("conclusion_source") != "human" or not head.get("check_id")
+            or not stamp or utc_time(head.get("observed_at")) != stamp):
+        return False
+    for item in old + after[1]:
+        if (not isinstance(item, dict) or item.get("sn") != sn
+                or item.get("robot_id") != row["robot_id"] or item.get("source_kind") != "ros2"
+                or not item.get("session_id") or not isinstance(item.get("observation_id"), str)
+                or not item["observation_id"] or not utc_time(item.get("created_at"))):
+            return False
+    first = {r["observation_id"]: r for r in old}
+    latest = {r["observation_id"]: r for r in after[1]}
+    if (len(first) != len(old) or len(latest) != len(after[1]) or not first.keys() < latest.keys()
+            or any(not isinstance(key, str) for key in links) or len(links) != len(set(links))
+            or set(links) != first.keys() or any(latest[k] != v for k, v in first.items())):
+        return False
+    times = [utc_time(v["created_at"]) for v in old]
+    sessions = {v["session_id"] for v in old}
+    return max(times) <= stamp and all(
+        utc_time(latest[k]["created_at"]) < min(times) and latest[k]["session_id"] not in sessions
+        for k in latest.keys() - first.keys()
+    )
 
 
 def _later_result(before, after, key):
@@ -652,7 +713,8 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
             # when the verified test time advances, never by insertion order.
             prior_entries, current_entries = {}, {}
             verified = {}
-            before = _saved_results(store, sn, prior_entries, verified=verified)
+            prior_swap, current_swap = {}, {}
+            before = _saved_results(store, sn, prior_entries, verified=verified, swap=prior_swap)
             local = read_rows(store, sn)
             # Source tokens are only meaningful once measurements, cache and binding are loaded.
             for t in sorted(rows, key=lambda name: name == "report_edits"):
@@ -717,7 +779,7 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                                       if r["source_token"] not in old_tokens])
             if cid or before:
                 restored = {}
-                after = _saved_results(store, sn, current_entries, restored)
+                after = _saved_results(store, sn, current_entries, restored, swap=current_swap)
                 if cid:
                     from .motion_merge import remember_observations
                     remember_observations(store, sn, cid, current_entries, after, rows["report_source_history"])
@@ -743,6 +805,8 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                 new_board = _later_result(before, after, "SYS-001")
                 changed = [key for key, value in before.items() if after.get(key) != value
                            and key not in expanded
+                           and not (cid and key == "SYS-008" and _same_swap(
+                               store, sn, prior_swap, current_swap, value, after.get(key)))
                            and not (cid and not value[2] and value[-1] and restored.get(key) == value[0]
                                     and after.get(key) and after[key][1] == value[1]
                                     and after[key][-1] == value[-1])
