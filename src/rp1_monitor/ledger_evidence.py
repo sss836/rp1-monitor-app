@@ -45,6 +45,29 @@ KEYS = dict(
 class HistoryPending(ValueError):
     """A historical comparison is pending. Current evidence may be backed up as incomplete."""
 
+    def __init__(self, message, *, differences=None):
+        super().__init__(message)
+        self.differences = differences or {}
+
+
+def _comparison(previous, proposed):
+    """Local UI only. Show bounded provenance, never transport raw records in messages."""
+    def describe(result):
+        if not result:
+            return "无同项结果"
+        token, verdict, edited, stamp = result
+        when = stamp.astimezone().strftime("%Y-%m-%d %H:%M:%S %z") if stamp else "时间未确认"
+        kind = "有人工修改" if edited else "无人工修改"
+        return f"{verdict} · {when} · {kind} · 来源 {token[:12]}"
+
+    changes = ["未找到对应的有效结果"] if not previous or not proposed else [
+        label for label, old, new in zip(
+            ("实测来源", "结论", "人工修改", "实测时间"), previous, proposed, strict=True
+        ) if old != new
+    ]
+    return {"local": describe(previous), "incoming": describe(proposed), "changes": changes}
+
+
 
 def encode(data):
     return json.dumps(
@@ -327,6 +350,10 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
         manifest, blocks = prepare(store, sn, cid, Path(d))
         manifest["missing"].extend(review)
         manifest["missing"].extend(observer_issues)
+        # Both a rejected transaction and unresolved edit warnings mean an incomplete
+        # comparison. Do not pin a complete backup in the gap before the UI adds problems.
+        if state.get("recovery_notes"):
+            manifest["missing"].append("历史原件待核对，尚未完成本轮合并")
         # Match the API's reason length/count bounds even when all board children
         # need review. Never lose the incomplete flag or discard any original file.
         reasons = list(dict.fromkeys(manifest["missing"]))
@@ -490,10 +517,12 @@ def publish_file(path, target):
         os.link(path, target)
 
 
-def _saved_results(store, sn, candidates=None, restored=None, verified=None, swap=None):
+def _saved_results(store, sn, candidates=None, restored=None, verified=None, swap=None, unverified=None):
     from .factory_result_summary import report_rows
 
     rows = report_rows(store, sn, include_robot_inputs=True)
+    if unverified is not None:
+        unverified.update({r["row_key"]: r["_unverified_result"] for r in rows if r.get("_unverified_result")})
     if swap is not None:
         for row in rows:
             if row["row_key"] == "SYS-008":
@@ -515,7 +544,7 @@ def _saved_results(store, sn, candidates=None, restored=None, verified=None, swa
 def _same_swap(store, sn, prior, current, old, new):
     """Accept only a byte-equivalent robot result plus strictly older, unrelated SOC history."""
     from .factory_ledger import utc_time
-    from .robot_result_sync import _record_id
+    from .robot_result_sync import _matches_original
 
     entry = prior.get("candidate")
     if (not old or not new or old[2] or not old[-1] or old[1:] != new[1:]
@@ -527,8 +556,8 @@ def _same_swap(store, sn, prior, current, old, new):
     if not cached:
         return False
     remote = json.loads(cached[0])
-    if (remote != entry or entry["record_id"] != _record_id(entry["observed_at"], entry["row"])
-            or digest(("robot:" + entry["record_id"]).encode()) != new[0]
+    if (not _matches_original(entry, remote)
+            or digest(("robot:" + remote["record_id"]).encode()) != new[0]
             or utc_time(entry["observed_at"]) != old[-1]):
         return False
     return _older_soc_only(sn, entry["row"], prior["inputs"], current["inputs"], old[-1])
@@ -784,8 +813,19 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                                      [(sn, cid, r["source_token"]) for r in rows["report_source_history"]
                                       if r["source_token"] not in old_tokens])
             if cid or before:
-                restored = {}
-                after = _saved_results(store, sn, current_entries, restored, swap=current_swap)
+                restored, unverified = {}, {}
+                after = _saved_results(store, sn, current_entries, restored, swap=current_swap, unverified=unverified)
+                if unverified:
+                    differences = {}
+                    for key, (candidate, reason) in unverified.items():
+                        detail = _comparison(before.get(key), candidate)
+                        detail["changes"].append(reason)
+                        differences[key] = detail
+                    raise HistoryPending(
+                        "、".join(differences) + " 同一时刻的原件与摘要无法核对，已保留本机记录，未合并。"
+                        "请选择待核对项查看差异，在原工位核对后重新同步。",
+                        differences=differences,
+                    )
                 if cid:
                     from .motion_merge import remember_observations
                     remember_observations(store, sn, cid, current_entries, after, rows["report_source_history"])
@@ -819,7 +859,12 @@ def merge(store, sn, groups, files, *, cid=None, documents=()):
                            and not _later_result(before, after, key)
                            and not (new_board and key in ledger.core.BOARD_ROWS and key not in after)]
                 if changed:
-                    raise HistoryPending("取回记录会改变本机已有结果，已保留本机数据，未合并。请核对 " + "、".join(changed))
+                    differences = {key: _comparison(before[key], after.get(key)) for key in changed}
+                    raise HistoryPending(
+                        "取回记录会改变本机已有结果，已保留本机数据，未合并。请核对 " + "、".join(changed)
+                        + "。在台账选择标有“待核对”的项目，查看两边的结论、时间和来源。",
+                        differences=differences,
+                    )
     return warnings
 
 

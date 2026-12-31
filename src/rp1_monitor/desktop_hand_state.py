@@ -61,13 +61,18 @@ def eligible(store, sn, item, policy):
     return ""
 
 
+def _cycle(store, sn):
+    with store.lock:
+        if not store.db.execute("SELECT 1 FROM sqlite_master WHERE name='ledger_cycles'").fetchone():
+            return sn + "#1"
+        from .ledger_sync import current_cycle
+
+        return current_cycle(store, sn)[0]
+
+
 def latest(store, sn):
     with store.lock:
-        cid = sn + "#1"
-        if store.db.execute("SELECT 1 FROM sqlite_master WHERE name='ledger_cycles'").fetchone():
-            from .ledger_sync import current_cycle
-
-            cid = current_cycle(store, sn)[0]
+        cid = _cycle(store, sn)
         rows = {}
         for item in store.dexhand_history(sn):
             original = item.get("cycle_id", sn + "#1")
@@ -97,3 +102,41 @@ def read_raw(store, sn, item):
     if any(raw[k] != item[k] for k in ("side", "bus", "started_at", "ended_at")):
         raise ValueError("灵巧手原件与当前采集时间不符")
     return raw
+
+
+def verified_pair(store, sn, robot_id, items):
+    """Both unedited originals must independently reproduce the mirrored hand results."""
+    from .dexhand_test import evaluate
+    from .factory_store import _json
+
+    if len(items) != 2 or {item["side"] for item in items} != set(SIDES):
+        return False
+    policy = policy_for(store, sn)
+    cid = _cycle(store, sn)
+    for item in items:
+        if (item["robot_id"] != robot_id or item["source_kind"] != "ros2"
+                or item.get("cycle_id", sn + "#1") != cid or eligible(store, sn, item, policy)):
+            return False
+        with store.lock:
+            original = store.db.execute(
+                "SELECT robot_id, source_kind, side FROM dexhand_checks WHERE id=? AND sn=?",
+                (item["id"], sn),
+            ).fetchone()
+        if not original or tuple(original) != (robot_id, "ros2", item["side"]):
+            return False
+        raw = read_raw(store, sn, item)
+        verdict, reason = evaluate(raw)
+        if raw.get("schema", 1) == 2:
+            digest = hashlib.sha256(_json(raw).encode()).hexdigest()
+            if (raw.get("test_id") != item["id"] or raw.get("cycle_id") != cid
+                    or raw.get("device") != item.get("device") or raw.get("installation") != item.get("installation")
+                    or digest != item.get("capture_sha256") or not proof.identity_ok(raw.get("device"), item["side"])):
+                return False
+            counts = proof.health_view(raw.get("health", {}))
+            reason = (proof.description(raw, digest)
+                      + f" 通信 {counts['successful']}/{counts['attempted']} · " + reason)
+        elif raw.get("schema", 1) != 1 or item.get("schema", 1) != 1:
+            return False
+        if (verdict, reason) != (item["verdict"], item["reason"]):
+            return False
+    return True

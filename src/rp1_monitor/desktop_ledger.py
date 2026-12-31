@@ -776,7 +776,8 @@ class LedgerPanel(QWidget):
     def _filter(self):
         attention = self.needs_attention.isChecked()
         for index, row in enumerate(self._rows):
-            hidden = attention and row["display"] in ("通过", "通过（不适用）") and not row.get("conflict")
+            hidden = (attention and row["display"] in ("通过", "通过（不适用）")
+                      and not row.get("conflict") and not row.get("history_difference"))
             self.table.setRowHidden(index, hidden)
         visible = next((index for index in range(len(self._rows)) if not self.table.isRowHidden(index)), -1)
         if visible >= 0:
@@ -791,6 +792,13 @@ class LedgerPanel(QWidget):
             return
         line = self._rows[index]
         detail = [f"{line['row_key']}  ·  {line['name']}"]
+        if difference := line.get("history_difference"):
+            detail.extend((
+                "待核对 · " + "、".join(difference["changes"]),
+                "本机保留    " + difference["local"],
+                "取回后预计  " + difference["incoming"],
+                "请对照原工位记录。确有更正时，点击“返回修改所选项”核对后再同步。",
+            ))
         if line.get("conflict"):
             detail.append(conflict_details(line["conflict"], can_restore=not self.restore.isHidden()))
         elif line.get("head"):
@@ -843,7 +851,8 @@ class LedgerPanel(QWidget):
             parts.append(ROBOT_STATES.get(robot.get("state"), robot.get("state", "")))
         problems = list(ledger.get("problems") or ())
         if ledger.get("recovered"):
-            parts.append(f"历史恢复完成，已校验 {ledger['recovered']} 份文件")
+            restored = "历史待核对" if ledger.get("recovery_notes") else "历史恢复完成"
+            parts.append(f"{restored}，已校验 {ledger['recovered']} 份文件")
         if move := ledger.get("transfer"):
             parts.append(f"本次拉取台账 {move['pulled']} 条，上传 {move['uploaded']} 条，本机新增运动片段 {move['segments']} 段")
         if ledger.get("reimage_notice"):
@@ -876,16 +885,22 @@ class LedgerPanel(QWidget):
         self.evidence.setVisible(bool(ledger.get("archives")))
         warnings = {item["row_key"]: item["warning"] for item in ledger.get("warnings", ())}
         conflicts = {item["row_key"]: item for item in ledger.get("conflicts", [])}
+        differences = ledger.get("history_differences") or {}
         self._rows = [dict(r) for r in ledger["rows"]]
         self.edit_result.setVisible(bool(self._rows and ledger["cycle_state"] != "CLOSED" and "history_path" not in ledger))
         listed = {r["row_key"] for r in self._rows}
         self._rows.extend({"row_key": key, "name": "子项核对", "original": "冲突", "display": "待裁决", "applicable": True}
                           for key in conflicts if key not in listed)
+        self._rows.extend({"row_key": key, "name": "原件核对", "original": "待核对", "display": "待核对",
+                           "applicable": True} for key in differences if key not in listed and key not in conflicts)
         self.table.setRowCount(len(self._rows))
         for index, line in enumerate(self._rows):
             conflict = conflicts.get(line["row_key"])
             line["conflict"] = conflict
+            line["history_difference"] = difference = differences.get(line["row_key"])
             note = conflict["reason"] if conflict else warnings.get(line["row_key"], "")
+            if difference:
+                note = "待核对 · " + "、".join(difference["changes"]) + (f" · {note}" if note else "")
             if not line["applicable"]:
                 note = note or "该机型不适用"
             if line.get("summary_hash") and not line.get("has_summary"):
@@ -899,3 +914,7 @@ class LedgerPanel(QWidget):
                 cell.setToolTip(content)
                 self.table.setItem(index, column, cell)
         self._filter()
+        if differences and not conflicts:
+            index = next(i for i, row in enumerate(self._rows) if row.get("history_difference"))
+            self.table.setCurrentCell(index, 0)
+            self._detail(index)

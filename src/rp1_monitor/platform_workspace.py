@@ -562,6 +562,8 @@ class NativePlatformService:
                             checked = None
                             observer_issues = [*observer_issues, "历史原件待核对，尚未完成本轮合并"]
                             state["recovery_notes"] = [str(exc)]
+                            if exc.differences:
+                                state["history_differences"] = exc.differences
                         except (ValueError, OSError, BridgeError, ledger_sync.LedgerSyncError) as exc:
                             # The event POST succeeded. A failed historical download cannot
                             # attest completeness, but is not an upload or identity failure.

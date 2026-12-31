@@ -13,7 +13,7 @@ from . import factory_traceability as trace
 from .collector_runtime import MOTOR_RESULT_KEYS, board_rank, legacy_summary_fields, prefer_latest
 from .deploy_policy import station_headers
 from .factory_client import FactoryClient, FactoryClientError, _local_url
-from .factory_ledger import entry_time, result_time
+from .factory_ledger import BOARD_GROUP, entry_time, result_time
 from .factory_result_summary import VERDICTS, report_rows
 from .factory_store import is_free_session
 
@@ -170,21 +170,186 @@ def select_board(board, cached, keys):
     return None if newer_legacy or (remote and remote != local) else board
 
 
-def _same_station_copy(local, remote):
-    """A restored form inherits this desk's station label, not a new observation."""
+def _matches_original(local, remote):
+    """Match the complete schema-1 projection, including the two independently derived IDs."""
     if not local or not remote:
         return False
     original = remote["row"]
-    key = local["row_key"]
     return (
-        ((key in MOTOR_RESULT_KEYS and original.get("source_kind") == "ros2")
-         or (key in ("SYS-013/left", "SYS-013/right") and original.get("source_kind") == "socketcan"))
-        and key == remote["row_key"]
+        local["row_key"] == remote["row_key"] == original.get("row_key")
         and local["observed_at"] == remote["observed_at"]
-        and "station_id" in original
+        and isinstance(original.get("station_id"), str)
         and dict(local["row"], station_id=original["station_id"]) == original
+        and local["record_id"] == _record_id(local["observed_at"], local["row"])
         and remote["record_id"] == _record_id(remote["observed_at"], original)
     )
+
+
+def _same_station_copy(local, remote):
+    """Existing motor/hand-side copies already have an independent source identifier."""
+    if not local or not remote:
+        return False
+    key, kind = local["row_key"], remote["row"].get("source_kind")
+    return (
+        (key in MOTOR_RESULT_KEYS and kind == "ros2")
+        or (key in ("SYS-013/left", "SYS-013/right") and kind == "socketcan")
+    ) and _matches_original(local, remote)
+
+
+def _hand_child(sn, robot_id, dof, row, hand):
+    side = hand["side"]
+    child = dict(row, row_key="SYS-013/" + side, level="子项", source_id=side,
+                 test_name=("左手" if side == "left" else "右手") + "动作测试",
+                 started_at=hand["started_at"], ended_at=hand["ended_at"], notes="", operator="",
+                 actual_result=hand["reason"], verdict=hand["verdict"])
+    return _entry(sn, robot_id, dof, child, _utc(hand["ended_at"]))
+
+
+def _cached_entry(store, sn, key):
+    with store.lock:
+        cached = store.db.execute(
+            "SELECT payload FROM robot_result_cache WHERE sn=? AND row_key=?", (sn, key)
+        ).fetchone()
+    return json.loads(cached[0]) if cached else None
+
+
+def _operator_original(sn, key, inputs, entry):
+    """Only intact operator receipts. Linked SOC/segment evidence has independent merge rules."""
+    if not inputs or entry["row"].get("sample_id") != sn:
+        return False
+    stamp = entry_time(entry)
+    if not stamp or stamp != max(_input_times(inputs, {}), default=None):
+        return False
+    if any(v.get("sn") != sn for v in inputs if isinstance(v, dict)):
+        return False
+    first = inputs[0]
+    if key == "SYS-002":
+        return (len(inputs) == 1 and isinstance(first, dict) and first.get("source") == "operator"
+                and type(first.get("lit")) is bool and _utc(first.get("observed_at")) == stamp)
+    if key == "SYS-006":
+        return any(isinstance(v, dict) and v.get("item") == 3 and v.get("result_id")
+                   and v.get("conclusion_source") == "human" for v in inputs)
+    if key == "SYS-005" and len(inputs) == 2:
+        confirmation, result = inputs
+        if confirmation is not None and not (
+            isinstance(confirmation, dict) and confirmation.get("source") == "operator"
+            and type(confirmation.get("completed")) is bool and _utc(confirmation.get("observed_at"))
+        ):
+            return False
+        if result is None:
+            return confirmation is not None
+        return bool(isinstance(result, dict) and result.get("item") == 2 and result.get("result_id")
+                    and result.get("conclusion_source") == "human" and _utc(result.get("created_at"))
+                    and not result.get("attachment_ids") and not result.get("segment_ids"))
+    kinds = {"SYS-007": "remote_estop", "SYS-008": "battery_hot_swap", "SYS-012": "remote_estop_pairing"}
+    if key not in kinds or not isinstance(first, dict) or inputs[1:] != ([] if key == "SYS-012" else [[]]):
+        return False
+    return bool(first.get("kind") == kinds[key] and first.get("check_id")
+                and first.get("conclusion_source") == "human" and _utc(first.get("observed_at")) == stamp
+                and not first.get("soc_observation_ids") and not first.get("segment_ids"))
+
+
+def _restored_form(store, sn, row, inputs, local, remote):
+    """An original replacing its mirror must be proven before any ID-based tie-break."""
+    if not inputs or not _matches_original(local, remote):
+        return False
+    key, kind = row["row_key"], row["source_kind"]
+    if any(isinstance(v, str) and "…（摘要已截短）" in v for v in remote["row"].values()):
+        return False
+    if key in BOARD_GROUP and kind == "ros2":
+        # The assessment digest is part of the original, including on reviewed rows.
+        return bool(board_rank(local["row"]))
+    if row["edited"]:
+        return False
+    if kind == "human":
+        return _operator_original(sn, key, inputs, local)
+    if key == "SYS-013" and kind == "socketcan":
+        from .desktop_hand_state import verified_pair
+
+        robot_id = local["row"]["robot_id"]
+        if local["row"]["model_dof"] != 28 or not verified_pair(store, sn, robot_id, inputs):
+            return False
+        for hand in inputs:
+            child = _hand_child(sn, robot_id, 28, row, hand)
+            if not child or not _same_station_copy(child, _cached_entry(store, sn, child["row_key"])):
+                return False
+        return True
+    return False
+
+
+def _swap_copy(sn, row, inputs, local, remote):
+    """Return the verified form of this exact linked check before ranking by station-dependent ID."""
+    from .factory_result_summary import functional_result
+    from .factory_store import hot_swap_soc_summary
+    from .ledger_evidence import _older_soc_only
+
+    if (not local or not remote or row["edited"] or row["source_kind"] != "human"
+            or local["observed_at"] != remote["observed_at"] or len(inputs) != 2
+            or not isinstance(inputs[0], dict) or not isinstance(inputs[1], list)):
+        return None
+    head, observed = inputs
+    stamp = entry_time(local)
+    links = head.get("soc_observation_ids")
+    robot = local["row"]["robot_id"]
+    if (head.get("sn") != sn or head.get("kind") != "battery_hot_swap" or not head.get("check_id")
+            or head.get("conclusion_source") != "human" or not stamp or _utc(head.get("observed_at")) != stamp
+            or not isinstance(links, list) or not links or not all(isinstance(k, str) and k for k in links)
+            or len(set(links)) != len(links)
+            or any(isinstance(v, str) and "…（摘要已截短）" in v for v in remote["row"].values())):
+        return None
+    ids = set(links)
+    if any(not isinstance(v, dict) or not isinstance(v.get("observation_id"), str) for v in observed):
+        return None
+    selected = [v for v in observed if v["observation_id"] in ids]
+    if (len(selected) != len(ids) or {v["observation_id"] for v in selected} != ids
+            or any(v.get("sn") != sn or v.get("robot_id") != robot or v.get("source_kind") != "ros2"
+                   or not v.get("session_id") or not _utc(v.get("created_at"))
+                   or _utc(v["created_at"]) > stamp for v in selected)):
+        return None
+    if len(selected) == len(observed):
+        return "original" if _matches_original(local, remote) else None
+    if not _older_soc_only(sn, local["row"], [head, selected], inputs, stamp):
+        return None
+    # Only the number of unrelated historical SOC captures can differ. Recompute
+    # the full original form, including the associated SOC sessions and both IDs.
+    projected = dict(row, actual_result=functional_result(head, selected),
+                     soc_summary=hot_swap_soc_summary(selected, links))
+    linked = _entry(sn, robot, local["row"]["model_dof"], projected, stamp)
+    return "history" if _matches_original(linked, remote) else None
+
+
+def _same_manual_form(store, sn, row, inputs, edit, last_edit, local, remote):
+    """No sample, one matching unmodified manual decision, even on a different PC."""
+    if (inputs or not row["edited"] or not edit or not last_edit or not _matches_original(local, remote)
+            or local["row"]["source_kind"] != "human" or edit["source_token"] != row["source_token"]
+            or _utc(last_edit["changed_at"]) != _utc(local["observed_at"])):
+        return False
+    with store.lock:
+        records = store.db.execute(
+            "SELECT after_json FROM report_edit_history WHERE sn=? AND row_key=? AND source_token=? "
+            "AND changed_at=? AND origin='local_edit'",
+            (sn, row["row_key"], edit["source_token"], last_edit["changed_at"]),
+        ).fetchall()
+    return bool(records and all(json.loads(item[0]) == json.loads(edit["fields"]) for item in records))
+
+
+def _unverified_result(row, inputs, local, remote):
+    """Inspect the originals before any same-time ordering by hash can hide a conflict."""
+    if (not local or not remote or row["edited"] or entry_time(local) != entry_time(remote)):
+        return None
+    key = row["row_key"]
+    candidate = (row["source_token"], row["verdict"], False, entry_time(local))
+    if key == "SYS-013" and row["source_kind"] == "socketcan" and len(inputs) == 2:
+        return candidate, "左右手原件与摘要未能相互验证，请核对设备、固件和采集时间"
+    if (key in {"SYS-002", "SYS-005", "SYS-006", "SYS-007", "SYS-008", "SYS-012"}
+            and inputs and row["source_kind"] == remote["row"].get("source_kind") == "human"
+            and local["observed_at"] == remote["observed_at"]):
+        if row["verdict"] != remote["row"]["verdict"]:
+            return candidate, f"人工原件为{row['verdict']}，同一时刻的摘要为{remote['row']['verdict']}"
+        if (key == "SYS-008" and isinstance(inputs[0], dict) and inputs[0].get("soc_observation_ids")
+                and remote["row"].get("soc_summary") and row.get("soc_summary") != remote["row"]["soc_summary"]):
+            return candidate, "本次热换电关联的 SOC 读数与同一时刻的摘要不一致"
+    return None
 
 
 def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, syncing):
@@ -217,7 +382,10 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
     motion = _motion_matches(row, inputs, remote) if remote else []
     same_observation = (motion and local and not row["edited"]
                         and max(times) == _utc(remote["row"].get("ended_at")))
-    if remote and (not local or _newer(remote, local) or same_observation):
+    swap = _swap_copy(sn, row, inputs, local, remote) if syncing and row["row_key"] == "SYS-008" else None
+    restored = syncing and (swap == "original" or _restored_form(store, sn, row, inputs, local, remote))
+    unverified = _unverified_result(row, inputs, local, remote) if syncing and not restored else None
+    if remote and not restored and (not local or swap == "history" or _newer(remote, local) or same_observation):
         prior_token = _remote_source(store, sn, row, remote, motion)
         local = None
         if edit and edit["source_token"] in {row["source_token"], prior_token} and last_edit:
@@ -226,12 +394,18 @@ def project_row(store, sn, dof, robot_id, row, inputs, clocks, edit, remote, *, 
                 row, tested_at=remote["row"].get("tested_at", remote["observed_at"]))
             local = _entry(sn, robot_id, dof, content, _utc(last_edit["changed_at"]))
     if syncing:
-        if _same_station_copy(local, remote):
+        if unverified:
+            row["_unverified_result"] = unverified
+        if restored or _same_station_copy(local, remote):
             # Keep the actual source station and its verified ID on later syncs too.
             local = remote
             row["_restored_summary_token"] = hashlib.sha256(
                 ("robot:" + remote["record_id"]).encode()
             ).hexdigest()
+        elif _same_manual_form(store, sn, row, inputs, edit, last_edit, local, remote):
+            # Reuse the original ID only. Never mark a manual decision as an
+            # automatic recovery or waive the before/after edit comparison.
+            local = remote
         elif (motion and row.get("robot_summary") and not row["edited"]
               and remote["record_id"] == _record_id(remote["observed_at"], remote["row"])):
             # _remote_source linked verified segments to this same unedited summary.
@@ -307,19 +481,9 @@ def _entries(store, sn, robot_id, *, pending_uploads=None):
             entries.append(row["_robot_candidate"])
         if row["row_key"] == "SYS-013":
             for hand in inputs:
-                side = hand["side"]
-                child = dict(row, row_key="SYS-013/" + side, level="子项", source_id=side,
-                             test_name=("左手" if side == "left" else "右手") + "动作测试",
-                             started_at=hand["started_at"], ended_at=hand["ended_at"], notes="", operator="",
-                             actual_result=hand["reason"], verdict=hand["verdict"])
-                entry = _entry(sn, robot_id, dof, child, _utc(hand["ended_at"]))
+                entry = _hand_child(sn, robot_id, dof, row, hand)
                 if entry:
-                    with store.lock:
-                        cached = store.db.execute(
-                            "SELECT payload FROM robot_result_cache WHERE sn=? AND row_key=?",
-                            (sn, entry["row_key"]),
-                        ).fetchone()
-                    original = json.loads(cached[0]) if cached else None
+                    original = _cached_entry(store, sn, entry["row_key"])
                     entries.append(original if _same_station_copy(entry, original) else entry)
         if row.get("zero_reference_summary"):
             zero = store.zero_reference_check(sn)

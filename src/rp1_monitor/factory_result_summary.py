@@ -119,6 +119,13 @@ def _manual_summary(head, *, label="人工结论", time_key="observed_at"):
     return "\n".join(lines)
 
 
+def functional_result(head, related_soc):
+    """Project a human decision without inferring an outcome from the amount of evidence."""
+    linked_segments = len((head or {}).get("segment_ids", []))
+    linked_soc = len((head or {}).get("soc_observation_ids", []))
+    return _manual_summary(head) + f"\n关联采集片段 {linked_segments}段；本SN已保存SOC证据 {len(related_soc)}条，本次结论关联 {linked_soc}条。"
+
+
 def _range(value):
     if not isinstance(value, (list, tuple)) or len(value) != 2:
         return "未知"
@@ -931,11 +938,9 @@ def report_rows(store, sn, *, include_robot_inputs=False):
             if not head and not related_soc:
                 continue
             row = by_key["SYS-007" if kind == "remote_estop" else "SYS-008"]
-            linked_segments = len((head or {}).get("segment_ids", []))
-            linked_soc = len((head or {}).get("soc_observation_ids", []))
             row.update(source_kind=_human_source(binding) if head else (binding or {}).get("source_kind", ""),
                        verdict=_STATUS.get((head or {}).get("status"), "待复核"),
-                       actual_result=_manual_summary(head) + f"\n关联采集片段 {linked_segments}段；本SN已保存SOC证据 {len(related_soc)}条，本次结论关联 {linked_soc}条。",
+                       actual_result=functional_result(head, related_soc),
                        evidence=_reference(store, "functional_checks", (head or {}).get("check_id", "")),
                        _inputs=[head, related_soc])
             if related_soc:

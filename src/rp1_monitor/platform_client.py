@@ -48,6 +48,7 @@ class NativePlatformError(BridgeError):
             "ledger_board_versions": "SYS-001 基础自检的版本记录冲突，请核对 RP005 软件包及 RP022 电池固件原件。",
             "ledger_backup_invalid": "备份原件与本次批次或身份不一致，请核对原工位记录。",
             "ledger_original_invalid": "原件校验失败。请核对自检批次、电机只读回执和无线原件。",
+            "local_operation_failed": "本机处理未完成。请在“日志与报错”按诊断编号查看异常，并核对平台回执。",
             "ledger_backup_stale": "本次判定的台账和备份不一致，请同步后重新核对。",
             "ledger_backup_identity": "原件的机器人、机型或轮次与当前样品不符，请核对原工位备份。",
             "ledger_originals_missing": "所选结论缺少对应原件，请在产生这条实测的工位完成同步。",
