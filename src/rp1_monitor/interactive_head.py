@@ -7,14 +7,22 @@ from uuid import UUID, uuid4
 from . import factory_ledger, head_gamepad, head_network, head_versions, ledger_sync
 from .factory_store import _json, _now, _robot_id, _sn
 from .factory_test_catalog import HEAD_CASE_CODE
+from .head_archive import validate_changes, validate_payload
 from .logging_setup import scrub
 
 CHECKS = {
     "network": ("三板互通", "主控、NX、交互头两两互测。6 个方向各收发 4 包，丢包率为 0%。"),
-    "gamepad": ("手柄映射", "NX 和 RK3588 /joy 的按键、摇杆方向和扳机读数一致，松开后两端复位。"),
+    "gamepad": ("手柄穿透快检", "NX 与 RK3588 /joy 同时收到 A 键和一次同向左摇杆动作，两次松开后均复位。"),
     "quick": ("头部快检", "7 种画面、相机、播放和录音回放正常。双轴平顺回中并失能，各项通过且退出码为 0。"),
 }
 RESULTS = {**head_network.LABELS, "av_only": "音视频通过，双轴待测"}
+FULL_MAPPING = ("手柄映射", "NX 和 RK3588 /joy 的适用按键、摇杆方向和扳机读数一致，松开后两端复位。")
+
+
+def check_label(key, row):
+    if key == "gamepad" and row and not head_gamepad.is_quick(row.get("gamepad", {})):
+        return FULL_MAPPING
+    return CHECKS[key]
 
 
 def cycle(store, sn):
@@ -24,30 +32,9 @@ def cycle(store, sn):
         return ledger_sync.current_cycle(store, sn)[:2]
 
 
-def _validate_changes(changes, note):
-    if (not isinstance(changes, dict) or not changes or set(changes) - set(CHECKS)
-            or any(v not in ("pass", "fail") and (k, v) != ("quick", "av_only") for k, v in changes.items())):
-        raise ValueError("请至少登记一个实际测试结果")
-    if not isinstance(note, str) or len(note) > 500 or "\0" in note:
-        raise ValueError("备注最多 500 个字，请检查输入")
-
-
 def _parse(item):
     raw = json.loads(item["payload"])
-    if not isinstance(raw, dict) or not isinstance(raw.get("station"), str) or not raw["station"]:
-        raise ValueError("交互头记录缺少工位来源")
-    if set(raw) in ({"boards", "station"}, {"boards", "station", "pings"}, {"boards", "station", "gamepad"}):
-        head_versions.validate(raw["boards"])
-        if "pings" in raw:
-            head_network.validate(raw["pings"], raw["boards"])
-        if "gamepad" in raw:
-            head_gamepad.validate(raw["gamepad"], raw["boards"])
-    elif set(raw) == {"capture_id", "changes", "note", "station"}:
-        if not isinstance(raw["capture_id"], str):
-            raise ValueError("三板版本记录编号无效")
-        _validate_changes(raw["changes"], raw["note"])
-    else:
-        raise ValueError("交互头记录类型无效")
+    validate_payload(raw)
     if not factory_ledger.utc_time(item["observed_at"]) or str(UUID(item["id"])) != item["id"]:
         raise ValueError("联调记录时间或编号无效")
     _robot_id.validate_python(item["robot_id"])
@@ -162,14 +149,14 @@ def save_gamepad(store, sn, robot, expected_cycle, boards, gamepad):
 
 
 def save_results(store, sn, robot, expected_cycle, capture_id, changes, note=""):
-    _validate_changes(changes, note)
+    validate_changes(changes, note)
     if "network" in changes:
         raise ValueError("三板互通请点击「一键测试三板互通」，不支持手动填写")
     if "gamepad" in changes:
-        raise ValueError("手柄映射请点击「一键测试手柄映射」，不支持手动填写")
+        raise ValueError("请点击「一键测试手柄穿透」，不支持手动填写")
     # Redaction can lengthen short values. Never persist a note our own history reader would reject.
     clean = scrub(note.strip())
-    _validate_changes(changes, clean)
+    validate_changes(changes, clean)
     return _append(store, sn, robot, expected_cycle, dict(capture_id=capture_id, changes=changes, note=clean))
 
 
@@ -195,13 +182,13 @@ def details(snapshot):
             if "gamepad" in row:
                 pad = row["gamepad"]
                 source = f"{head_gamepad.summary(pad)} · {head_gamepad.ENDINGS[pad['end']]} · {row['station']}"
-                yield row["observed_at"], row["id"], "手柄映射", RESULTS[head_gamepad.verdict(pad)], source
+                yield row["observed_at"], row["id"], check_label("gamepad", row)[0], RESULTS[head_gamepad.verdict(pad)], source
                 for name, field, nx, rk, text in head_gamepad.lines(pad):
                     source = f"NX {nx} · RK3588 /joy {field} {rk} · {row['station']}"
                     yield row["observed_at"], row["id"], name, text, source
         else:
             for key, value in row["changes"].items():
-                yield (row["observed_at"], row["capture_id"], CHECKS[key][0], RESULTS[value],
+                yield (row["observed_at"], row["capture_id"], check_label(key, row)[0], RESULTS[value],
                        " · ".join(filter(None, [row["note"], "人工登记", row["station"]])))
 
 

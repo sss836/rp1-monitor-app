@@ -521,8 +521,10 @@ class ResultSummaryPanel(QWidget):
                         for key, name in head_versions.NAMES.items())
         else:
             text.append("未读取版本")
-        text.extend(f"{name} {interactive_head.RESULTS.get(snapshot['checks'].get(key, {}).get('result'), '未测试')}"
-                    for key, (name, _) in interactive_head.CHECKS.items())
+        for key in interactive_head.CHECKS:
+            row = snapshot["checks"].get(key, {})
+            name, _ = interactive_head.check_label(key, row)
+            text.append(f"{name} {interactive_head.RESULTS.get(row.get('result'), '未测试')}")
         for key in ("network", "gamepad"):
             if row := snapshot["checks"].get(key):
                 text.append(row["note"])

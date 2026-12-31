@@ -13,13 +13,14 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLineEdit,
+    QMenu,
     QPushButton,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from . import head_gamepad_io, head_network, head_versions
+from . import head_gamepad, head_gamepad_io, head_network, head_sync, head_versions
 from . import interactive_head as records
 from .desktop_factory import _table
 from .desktop_factory_workbench import _label
@@ -89,14 +90,21 @@ class HeadChecksPage(QWidget):
         self._show_network()
         body.addSpacing(4)
         pad_bar = QHBoxLayout()
-        pad_bar.addWidget(_label("手柄映射", "workbenchSection"))
+        pad_bar.addWidget(_label("手柄穿透", "workbenchSection"))
         self.last["gamepad"] = _label("", "workbenchSection")
         pad_bar.addWidget(self.last["gamepad"])
         self.pad_progress = _label()
         pad_bar.addWidget(self.pad_progress, 1)
-        self.pad_details = _button("查看映射明细", self.show_gamepad)
-        self.gamepad_button = _button("一键测试手柄映射", lambda: self.run_check("gamepad"), primary=True)
+        self.pad_details = _button("查看明细", self.show_gamepad)
+        self.pad_advanced = QPushButton("高级选项")
+        self.pad_advanced.setObjectName("workbenchQuiet")
+        menu = QMenu(self.pad_advanced)
+        self.full_gamepad_action = menu.addAction("完整手柄映射测试（27 项）")
+        self.full_gamepad_action.triggered.connect(lambda: self.run_check("gamepad", quick=False))
+        self.pad_advanced.setMenu(menu)
+        self.gamepad_button = _button("一键测试手柄穿透", lambda: self.run_check("gamepad"), primary=True)
         pad_bar.addWidget(self.pad_details)
+        pad_bar.addWidget(self.pad_advanced)
         pad_bar.addWidget(self.gamepad_button)
         body.addLayout(pad_bar)
         body.addWidget(_label("接收器插在 NX。退出推理和运控，固定机身并断开电机动力后，再操作手柄。", "workbenchHelp"))
@@ -142,6 +150,9 @@ class HeadChecksPage(QWidget):
         self.note.setMaxLength(500)
         bottom.addWidget(self.note, 1)
         self.history_button = _button("本轮历史", self.history)
+        self.archive_label = _label("", "workbenchHelp")
+        self.archive_label.setToolTip("当前 SN 的全部交互头联调记录，核对主控回执后显示已确认。")
+        bottom.addWidget(self.archive_label)
         bottom.addWidget(self.history_button)
         self.save_button = _button("保存快检结果", self.save, primary=True)
         bottom.addWidget(self.save_button)
@@ -152,6 +163,7 @@ class HeadChecksPage(QWidget):
         self.snapshot = None
         self.address.setText(head_versions.HEAD_IP)
         self.feedback.clear()
+        self.archive_label.clear()
         self.pad_progress.clear()
         self.pad_details.setEnabled(False)
         self.capture_label.clear()
@@ -202,6 +214,7 @@ class HeadChecksPage(QWidget):
         sn = self.host.sn
         try:
             snap = records.current(self.host.store, sn)
+            archive = head_sync.archive_status(self.host.store, sn)
         except (ValueError, TypeError, sqlite3.Error) as error:
             self.clear()
             self.setEnabled(False)
@@ -216,6 +229,7 @@ class HeadChecksPage(QWidget):
             if capture:
                 self.address.setText(capture["boards"]["head"]["address"])
         self.snapshot = snap
+        self.archive_label.setText(archive)
         self.host.result_summary.show_head_summary(snap)
         self._show_status(records.summary(snap))
         writable = not snap["closed"]
@@ -223,10 +237,17 @@ class HeadChecksPage(QWidget):
         self.network_button.setEnabled(writable)
         self._show_network(snap["checks"].get("network"))
         self.gamepad_button.setEnabled(writable)
+        self.pad_advanced.setEnabled(writable)
+        self.full_gamepad_action.setEnabled(writable)
         current = snap["checks"].get("gamepad", {})
         self.pad_details.setEnabled("gamepad" in current)
         self.last["gamepad"].setText(records.RESULTS.get(current.get("result"), "未测试"))
-        self.pad_progress.setText(current.get("note", "同时监听 NX 输入与 RK3588 /joy"))
+        if pad := current.get("gamepad"):
+            passed, _, total = head_gamepad.counts(pad)
+            scope = "快检" if head_gamepad.is_quick(pad) else "完整映射"
+            self.pad_progress.setText(f"{scope} {passed}/{total} · {_time(current['at'])}")
+        else:
+            self.pad_progress.setText(current.get("note", "按 A 松开，再推左摇杆并回中"))
         self.pad_progress.setToolTip(_time(current["at"]) if current else "")
         self.address.setEnabled(writable)
         self.history_button.setEnabled(bool(capture))
@@ -279,7 +300,7 @@ class HeadChecksPage(QWidget):
             dialog.exec()
             dialog.deleteLater()
 
-    def run_check(self, kind):
+    def run_check(self, kind, *, quick=True):
         host = self.host
         if host.busy or host.result_summary.busy or host.closing:
             return
@@ -300,7 +321,7 @@ class HeadChecksPage(QWidget):
         sn, cid = host.sn, self.snapshot["cycle_id"]
         dialog = None
         if kind == "gamepad":
-            dialog = GamepadDialog(self.window(), sn, robot)
+            dialog = GamepadDialog(self.window(), sn, robot, quick=quick)
             self.gamepad_dialog = dialog
             dialog.finished.connect(dialog.deleteLater)
             dialog.show()
@@ -308,7 +329,7 @@ class HeadChecksPage(QWidget):
 
         def run():
             if kind == "gamepad":
-                return head_gamepad_io.run(context, ip, cancel, stop, progress)
+                return head_gamepad_io.run(context, ip, cancel, stop, progress, quick=quick)
             if kind == "network":
                 return head_network.run(context, ip)
             return head_versions.read(context, ip), None
@@ -330,6 +351,8 @@ class HeadChecksPage(QWidget):
                     self.feedback.setText("本次手柄监听已取消，未保存。")
                     return
                 boards, gamepad, warning = result
+                if head_gamepad.is_quick(gamepad) != quick:
+                    raise ValueError("手柄回执与本次测试模式不符，请重新测试")
             else:
                 boards, pings = result
             now = host.motor_maintenance_context() or {}
@@ -349,14 +372,15 @@ class HeadChecksPage(QWidget):
                 return
             self.refresh()
             if dialog:
-                self.feedback.setText("本次手柄映射明细已保存。" + warning)
+                self.feedback.setText(("手柄穿透快检" if quick else "完整映射") + "已保存到电脑。" + warning)
                 dialog.complete(gamepad, self.feedback.text())
             else:
                 self.feedback.setText("三板版本及六个方向的结果已保存。" if kind == "network" else "已保存本次版本读取结果。")
 
         if kind == "network":
             self._show_network(running=True)
-        self.feedback.setText({"network": "正在读取版本并测试六个方向…", "gamepad": "正在进行手柄映射测试…",
+        self.feedback.setText({"network": "正在读取版本并测试六个方向…",
+                               "gamepad": "正在进行手柄穿透快检…" if quick else "正在进行完整映射测试…",
                                "versions": "正在读取三板已安装的软件包…"}[kind])
         host._job(run, saved, on_error=failure)
 

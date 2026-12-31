@@ -215,7 +215,7 @@ def _watch(session, events, jobs, cancel, stop, progress):
     return session.data, error
 
 
-def run(context, ip, cancel, stop, progress):
+def run(context, ip, cancel, stop, progress, *, quick=True):
     boards = reader.read(context, ip)
     if cancel.is_set():
         return
@@ -229,7 +229,7 @@ def run(context, ip, cancel, stop, progress):
         jobs = [pool.submit(_pump, side, samples, events, halt) for side, samples in
                 (("nx", nx_samples(boards["nx"])), ("rk", main_samples(context)))]
         try:
-            result = _watch(pad.Session(), events, jobs, cancel, stop, progress)
+            result = _watch(pad.Session(quick=quick), events, jobs, cancel, stop, progress)
         finally:
             halt.set()
     if result is None or cancel.is_set():

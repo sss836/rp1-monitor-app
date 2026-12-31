@@ -177,7 +177,10 @@ class CollectorManager:
         try:
             capture = request["action"] == "capture-deployment"
             channel.settimeout(15)
-            channel.exec_command(_runtime_command(helpers=RUNTIME_HELPERS.get(request["action"], ())))
+            helpers = RUNTIME_HELPERS.get(request["action"], ())
+            if request["action"] == "factory-ledger" and request.get("op") == "interactive_head":
+                helpers = ("head_gamepad", "head_archive")
+            channel.exec_command(_runtime_command(helpers=helpers))
             channel.sendall(body)
             channel.shutdown_write()
             timeout = 340 if request["action"] == "maintenance-apply" else 240 if request["action"] in {"install", "update"} else 45

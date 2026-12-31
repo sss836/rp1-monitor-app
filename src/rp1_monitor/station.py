@@ -142,7 +142,7 @@ class FactoryLatestRequest(NativeRobotRequest):
 
 
 class FactoryLedgerRequest(NativeRobotRequest):
-    op: Literal["read", "bind", "append", "note_submission", "wireless", "review_sn", "correct_sn"] = "read"
+    op: Literal["read", "bind", "append", "note_submission", "wireless", "interactive_head", "review_sn", "correct_sn"] = "read"
     source_sn: str | None = Field(default=None, min_length=1, max_length=64)
     proof: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     review_archive_change: bool = False
@@ -656,7 +656,7 @@ class StationManager:
                 request[key] = getattr(query, key)
         if query.op != "read":
             request["expected_archive_id"] = query.expected_archive_id
-        if query.op in ("append", "wireless"):
+        if query.op in ("append", "wireless", "interactive_head"):
             request["events"] = query.events
         if query.op in ("review_sn", "correct_sn") and query.review_archive_change:
             request["review_archive_change"] = True

@@ -213,8 +213,11 @@ class RobotResultsPanel(QWidget):
                     model_info = self._apply_model(sn, key)
                 if host.sn != sn or model_info:
                     host.activate_sn(sn)
-                elif self.entries != entries:
+                elif self.entries != entries or ledger.get("head_imported"):
                     host.refresh_local()
+                elif ledger.get("head_count") or ledger.get("head_issue"):
+                    if host.store.has_interactive_head(sn):
+                        host.workbench.head_page.refresh()
             else:
                 self.next_read = 0
             self._render(entries)
@@ -233,6 +236,10 @@ class RobotResultsPanel(QWidget):
                 info += f" · 无线历史 {ledger['wireless_count']} 条"
             elif ledger and "wireless_count" not in ledger:
                 info += " · 无线档案待同步"
+            if ledger.get("head_issue"):
+                info += " · " + ledger["head_issue"]
+            elif ledger.get("head_count"):
+                info += f" · RK3588 已确认交互头记录 {ledger['head_count']} 条"
             self.status.setText(info)
             host.refresh_case_status()
             check = getattr(host, "on_backup_check", None)

@@ -376,8 +376,9 @@ def _head_section(snapshot):
                 yield name, source, package, info["error"] or info["versions"].get(package, "未读到")
 
     def test_rows():
-        for key, (name, rule) in interactive_head.CHECKS.items():
+        for key in interactive_head.CHECKS:
             row = snapshot["checks"].get(key, {})
+            name, rule = interactive_head.check_label(key, row)
             detail = "\n".join(filter(None, (row.get("at"), row.get("capture_id", "")[:8], row.get("note"))))
             yield name, rule, interactive_head.RESULTS.get(row.get("result"), "未测试"), detail
 
@@ -396,12 +397,17 @@ def _head_section(snapshot):
     yield _table(("项目", "判据", "本组最新结果", "测试时间、版本记录及备注"), test_rows(), "", "head-results")
     item = snapshot["checks"].get("gamepad", {})
     if data := item.get("gamepad"):
-        yield '<section class="head-pad"><h2>SYS-016 手柄映射明细</h2>'
+        title, _ = interactive_head.check_label("gamepad", item)
+        yield f'<section class="head-pad"><h2>SYS-016 {title}明细</h2>'
         yield (f"<p>{_text(item['at'])} · {_text(item['note'])} · {head_gamepad.ENDINGS[data['end']]}<br>"
                f"NX 输入 {data['frames']['nx']} 帧 · RK3588 /joy {data['frames']['rk']} 帧 · "
                f"版本记录 {_text(item['capture_id'][:8])}</p>")
         yield _table(("操作", "主控字段", "NX 输入", "RK3588 /joy", "穿透结果"), head_gamepad.lines(data), "", "head-pad-rows")
-        yield "<p>摇杆显示有符号峰值和回中状态。扳机核对半扣、全扣及松开。未提供的可选键不计入总数。</p></section>"
+        if head_gamepad.is_quick(data):
+            yield "<p>快检仅验证 A 键、左摇杆一个方向及两端复位，其他控件未逐项测试。</p>"
+        else:
+            yield "<p>摇杆显示有符号峰值和回中状态。扳机核对半扣、全扣及松开。未提供的可选键不计入总数。</p>"
+        yield "</section>"
 
 
 def _local_report_only(url):

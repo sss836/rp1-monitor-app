@@ -36,9 +36,9 @@ def gestures(optional):
 
 
 class Simulated:
-    def __init__(self, optional=(8, 9, 10)):
+    def __init__(self, optional=(8, 9, 10), *, quick=False):
         self.optional = list(optional)
-        self.session = pad.Session()
+        self.session = pad.Session(quick=quick)
         self.now = 3.
         self.frames(steps=31)
 
@@ -67,6 +67,13 @@ class Simulated:
 
 def passing_pad():
     return Simulated().all()
+
+
+def quick_pad(*, wrong=False):
+    sim = Simulated(quick=True)
+    sim.gesture(("a",), ("b",) if wrong else ("a",))
+    sim.gesture(("ly+",))
+    return sim.session.finish("stop")
 
 
 def failing_pad():

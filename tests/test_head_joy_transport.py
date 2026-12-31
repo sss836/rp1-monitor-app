@@ -195,7 +195,8 @@ def test_client_disconnecting_between_two_frames_closes_the_remote_read():
     assert closed == [True]
 
 
-def test_concurrent_listener_stops_and_retains_current_gesture_only(monkeypatch):
+@pytest.mark.parametrize("quick", [True, False])
+def test_concurrent_listener_stops_and_retains_current_gesture_only(monkeypatch, quick):
     stop, cancel = threading.Event(), threading.Event()
     paired = threading.Barrier(2, timeout=4)
     updates, closed = [], []
@@ -210,8 +211,8 @@ def test_concurrent_listener_stops_and_retains_current_gesture_only(monkeypatch)
                 elapsed = time.monotonic() - start
                 if elapsed > 4:
                     raise TimeoutError()
-                yield sample(elapsed + (1e5 if side == "nx" else 10),
-                             *(("a",) if .66 < elapsed < .90 else ()),
+                actions = ("a",) if .75 < elapsed < 1.1 else ("lx-",) if 1.4 < elapsed < 1.75 else ()
+                yield sample(elapsed + (1e5 if side == "nx" else 10), *actions,
                              optional=[8, 9, 10] if side == "nx" else None)
                 time.sleep(.012)
         finally:
@@ -219,14 +220,17 @@ def test_concurrent_listener_stops_and_retains_current_gesture_only(monkeypatch)
 
     def progress(view):
         updates.append(view)
-        if pad.counts(view["data"])[0] == 1:
+        if not quick and pad.counts(view["data"])[0] == 1:
             stop.set()
 
     monkeypatch.setattr(io, "nx_samples", lambda info: source("nx"))
     monkeypatch.setattr(io, "main_samples", lambda ctx: source("rk"))
-    _, result, error = io.run({}, reader.HEAD_IP, cancel, stop, progress)
+    _, result, error = io.run({}, reader.HEAD_IP, cancel, stop, progress, **({} if quick else {"quick": False}))
     assert sorted(closed) == ["nx", "rk"] and not error
-    assert pad.counts(result) == (1, 0, 25) and result["end"] == "stop"
+    if quick:
+        assert pad.counts(result) == (2, 0, 2) and result["end"] == "complete"
+    else:
+        assert pad.counts(result) == (1, 0, 25) and result["end"] == "stop"
     assert any(v["focus"] == ["a"] for v in updates)
     assert not updates[0]["data"]["rows"]  # live updates are not shared mutable state
 

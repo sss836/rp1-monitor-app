@@ -384,7 +384,7 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
         if any(e["event_id"] not in confirmed for e in batch):
             raise ValueError("机器人尚未确认全部测试事件，等待重试")
         mark(store, [e["event_id"] for e in batch], "on_robot")
-    from . import wifi_sync
+    from . import head_sync, wifi_sync
 
     state = {"state": "created" if created else "synced", "cycle_id": cycle_id, "archive_id": header["archive_id"],
              "imported": len(imported), "pushed": len(missing), "last_submission": header.get("last_submission")}
@@ -396,6 +396,15 @@ def sync_robot(store, context, sn, entries=(), *, origin, operator="", exchange=
 
         reason = "无线档案待同步，请更新并重启工位后台" if "has_wireless" not in result else "无线档案待同步，已保留本机记录"
         state["wireless_issue"] = incident(reason)
+    try:
+        state.update(head_sync.sync(store, context, sn, header["archive_id"],
+                                    result.get("has_interactive_head"), exchange))
+    except Exception:
+        from .ledger_evidence import incident
+
+        reason = ("请更新并重启工位后台，交互头记录待同步" if "has_interactive_head" not in result
+                  else "交互头记录待同步，请核对 RK3588、SN 和机型，两端原件保留")
+        state["head_issue"] = incident(reason)
     return state
 
 

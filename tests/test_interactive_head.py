@@ -8,7 +8,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
-from gamepad_fixtures import failing_pad, passing_pad
+from gamepad_fixtures import failing_pad, passing_pad, quick_pad
 from test_merge_controller import lab as lab
 
 from rp1_monitor import head_gamepad_io as pad_io
@@ -377,17 +377,36 @@ def test_operator_round_trip_and_different_sn_never_share_drafts(tmp_path, monke
         assert not jobs
         page.save_button.click()
         assert "通过 2/3" in panel.head_button.text()
-        monkeypatch.setattr(pad_io, "run", lambda *args: (deepcopy(VERSIONS), passing_pad(), ""))
+        modes = []
+
+        def simulated_listener(*args, quick):
+            modes.append(quick)
+            return deepcopy(VERSIONS), quick_pad() if quick else passing_pad(), ""
+
+        monkeypatch.setattr(pad_io, "run", simulated_listener)
+        assert page.gamepad_button.text() == "一键测试手柄穿透"
+        assert page.pad_advanced.menu().actions() == [page.full_gamepad_action]
+        assert "27" in page.full_gamepad_action.text()
         page.gamepad_button.click()
         dialog = page.gamepad_dialog
         data, done = jobs.pop()
         done(data)
+        assert modes == [True] and dialog.quick and not dialog.running
+        assert set(dialog.cells) == {"a", "stick", "release"}
+        assert "快检通过" in dialog.hint.text() and "手柄穿透快检 通过" in panel.result_summary.head_summary.text()
+        assert "已复位" == dialog.cells["release"][-1].text()
+        dialog.accept()
+        page.full_gamepad_action.trigger()
+        dialog = page.gamepad_dialog
+        data, done = jobs.pop()
+        done(data)
+        assert modes == [True, False] and not dialog.quick and len(dialog.cells) == 27
         assert not dialog.running and dialog.cells["lt"][-1].text() == "已穿透"
         dialog.accept()
         assert "通过 3/3" in panel.head_button.text()
         assert all(c.currentIndex() == 0 for c in page.choices.values())
-        monkeypatch.setattr(pad_io, "run", lambda *args: (deepcopy(VERSIONS), failing_pad(), ""))
-        page.gamepad_button.click()
+        monkeypatch.setattr(pad_io, "run", lambda *args, **kw: (deepcopy(VERSIONS), failing_pad(), ""))
+        page.full_gamepad_action.trigger()
         dialog = page.gamepad_dialog
         data, done = jobs.pop()
         done(data)
@@ -401,7 +420,7 @@ def test_operator_round_trip_and_different_sn_never_share_drafts(tmp_path, monke
         tables = []
         monkeypatch.setattr(QDialog, "exec", lambda dialog: tables.append(dialog.findChild(QTableWidget).rowCount()))
         page.history_button.click()
-        assert tables == [9 + 1 + 2 * (3 + 1 + 27)]
+        assert tables == [9 + 1 + (3 + 1 + 3) + 2 * (3 + 1 + 27)]
         page.note.setText("未保存")
         page.choices["quick"].setCurrentIndex(1)
         panel.store.set_model_dof("WITHOUTH", 28)

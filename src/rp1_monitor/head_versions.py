@@ -1,42 +1,22 @@
 """Fixed, read-only package inventory for the three boards in a head-equipped RP1."""
 import logging
 import os
-import re
 import shlex
 import subprocess
-from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 
 import httpx
 
 from .deploy_policy import station_headers
 from .factory_client import FactoryClient, _local_url
+from .head_archive import HEAD_IP as HEAD_IP
+from .head_archive import MODELS, NX_IP, PACKAGES, VERSION, _matches, head_ip
+from .head_archive import NAMES as NAMES
+from .head_archive import validate_boards as validate
 from .logging_setup import new_incident
 
-NX_IP = "192.168.137.4"
-HEAD_IP = "192.168.137.3"
-NAMES = {"main": "主控", "nx": "NX", "head": "交互头"}
-# Primary package first. These are installed versions, never inferred from an image or a reference.
-PACKAGES = {
-    "main": ("robopi-addon", "roboparty-rp-server", "roboparty-bms"),
-    "nx": ("roboparty-nvi", "nvidia-l4t-core"),
-    "head": ("roboparty-headapp", "roboparty-rp-head"),
-}
-MODELS = {"nx": "Jetson Orin NX", "head": "Orange Pi Zero 3W"}
-VERSION = re.compile(r"[0-9][a-zA-Z0-9.:+~-]{0,127}")
 MAX_BYTES = 2048
 PRIVATE_ADB = Path("/opt/rp1-monitor-app/head-tools/adb")
-
-
-def head_ip(value):
-    try:
-        address = IPv4Address(value.strip())
-    except (AttributeError, ValueError):
-        raise ValueError("请输入头板的 IPv4 地址，无需端口") from None
-    if (not any(address in IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
-            or str(address) in {NX_IP, "192.168.137.1", "192.168.137.2", "192.168.137.250"}):
-        raise ValueError("请填本台交互头的内网 IP，不能使用主控、NX 或工位地址")
-    return str(address)
 
 
 def _command(board):
@@ -138,11 +118,6 @@ def _adb(*args):
     return result.stdout
 
 
-def _matches(board, model):
-    return (isinstance(model, str) and re.fullmatch(r"[a-zA-Z0-9 .,()/+_:-]{1,160}", model)
-            and MODELS[board].lower().replace(" ", "") in model.lower().replace(" ", ""))
-
-
 def _connect_adb(ip):
     device = f"{ip}:5555"
     connected = _adb("connect", device).strip().rpartition(b"\n")[-1]
@@ -172,27 +147,6 @@ def _read_adb(board, ip):
         else:
             reason = "无法读取 ADB 设备，请检查连接"
         return {"address": ip, "model": "", "versions": {}, "error": f"{reason}（诊断编号 {incident}）"}
-
-
-def validate(boards):
-    if not isinstance(boards, dict) or boards.keys() != PACKAGES.keys():
-        raise ValueError("三板版本回执不完整")
-    for board, row in boards.items():
-        if not isinstance(row, dict) or row.keys() != {"model", "address", "versions", "error"}:
-            raise ValueError("板卡版本字段不完整")
-        versions, error = row["versions"], row["error"]
-        if (not isinstance(versions, dict) or set(versions) - set(PACKAGES[board])
-                or any(not isinstance(v, str) or not VERSION.fullmatch(v) for v in versions.values())
-                or not isinstance(error, str) or len(error) > 200):
-            raise ValueError("板卡版本数据无效")
-        if board == "main":
-            if row["address"] != "SSH" or row["model"] or error:
-                raise ValueError("主控版本来源不符")
-        elif ((board == "nx" and row["address"] != NX_IP)
-              or (board == "head" and head_ip(row["address"]) != row["address"])
-              or (error and (row["model"] or versions)) or (not error and not _matches(board, row["model"]))):
-            raise ValueError("板卡来源、型号和版本数据不符")
-    return boards
 
 
 def read(context, address):

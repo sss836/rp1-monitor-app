@@ -1,36 +1,23 @@
 """Six fixed wired routes for SYS-016. Only the source board executes ping."""
 import logging
-import math
 import re
 import shlex
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 from . import head_versions as reader
+from .head_archive import MAIN_IP as MAIN_IP
+from .head_archive import NX_HEAD_IP as NX_HEAD_IP
+from .head_archive import ROUTES, unavailable
+from .head_archive import validate_pings as validate
 from .logging_setup import new_incident
 
-MAIN_IP = "192.168.137.250"
-NX_HEAD_IP = "192.168.137.2"
-# A wireless ADB address is only for reaching the head's shell. It is never a ping target.
-ROUTES = {
-    "main_nx": ("main", "nx", MAIN_IP, reader.NX_IP),
-    "nx_main": ("nx", "main", reader.NX_IP, MAIN_IP),
-    "main_head": ("main", "head", MAIN_IP, reader.HEAD_IP),
-    "head_main": ("head", "main", reader.HEAD_IP, MAIN_IP),
-    "nx_head": ("nx", "head", NX_HEAD_IP, reader.HEAD_IP),
-    "head_nx": ("head", "nx", reader.HEAD_IP, NX_HEAD_IP),
-}
 LABELS = {"pass": "通过", "fail": "不通过", "incomplete": "未完成"}
 
 
 def direction(key):
     a, b, *_ = ROUTES[key]
     return f"{reader.NAMES[a]} → {reader.NAMES[b]}"
-
-
-def unavailable(key, reason):
-    _, _, source, target = ROUTES[key]
-    return dict(source=source, target=target, sent=None, received=None, avg_ms=None, error=reason)
 
 
 def parse(key, raw):
@@ -44,29 +31,6 @@ def parse(key, raw):
     rtt = re.search(r"(?:rtt|round-trip) min/avg/max(?:/[\w]+)?\s*=\s*[\d.]+/([\d.]+)/", text)
     avg = float(rtt[1]) if received and rtt else None
     return {**unavailable(key, ""), "sent": sent, "received": received, "avg_ms": avg}
-
-
-def validate(rows, boards=None):
-    if not isinstance(rows, dict) or rows.keys() != ROUTES.keys():
-        raise ValueError("三板互通缺少方向或重复")
-    for key, row in rows.items():
-        template = unavailable(key, "")
-        if (not isinstance(row, dict) or row.keys() != template.keys()
-                or row["source"] != template["source"] or row["target"] != template["target"]
-                or not isinstance(row["error"], str) or len(row["error"]) > 200):
-            raise ValueError("互通方向或回执字段不符")
-        if boards and boards[ROUTES[key][0]]["error"] and not row["error"]:
-            raise ValueError("来源板卡未核实，不能采用该方向的测试结果")
-        if row["error"]:
-            if row != unavailable(key, row["error"]):
-                raise ValueError("未完成的互通检查不得填写实测值")
-            continue
-        sent, received, avg = row["sent"], row["received"], row["avg_ms"]
-        if (type(sent) is not int or sent != 4 or type(received) is not int or not 0 <= received <= 4
-                or (avg is not None and (not received or type(avg) not in (float, int)
-                                         or not 0 <= avg <= 1e9 or not math.isfinite(avg)))):
-            raise ValueError("互通收发数量或平均延时无效")
-    return rows
 
 
 def status(row):

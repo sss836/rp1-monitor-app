@@ -917,6 +917,29 @@ def _capture_deployment(home, root, request):
             "capture_id": capture_id, "sn": sn, "robot_id": robot}
 
 
+def _head_archive(directory, path, request, header, installed_sn):
+    """Append SYS-016 records beside the ledger, never to the body verdicts."""
+    from .head_archive import merge
+
+    sn, robot = request.get("sn"), request["robot_id"]
+    if not header or not sn or sn != header["sn"] or sn != installed_sn:
+        raise ValueError("交互头档案与当前机器人登记的 SN 不一致")
+    incoming = request.get("events", [])
+    if not isinstance(incoming, list) or len(incoming) > 256:
+        raise ValueError("每次最多追加 256 条交互头记录")
+    raw = _private_bytes(path, _LEDGER_BYTES)
+    saved = json.loads(raw) if raw is not None else []
+    records = merge(sn, robot, saved, incoming)
+    if len(records) > len({row["id"] for row in saved}):
+        data = _ledger_canonical(list(records.values()))
+        if len(data) > _LEDGER_BYTES:
+            raise ValueError("交互头档案已达到容量上限，保留本机原件")
+        _publish_private(directory, path, data)
+        if _private_bytes(path, _LEDGER_BYTES) != data:
+            raise ValueError("交互头记录落盘回读不一致")
+    return {"sn": sn, "robot_id": robot, "archive_id": header["archive_id"], "events": list(records.values())}
+
+
 def _wireless_archive(directory, path, request, header, installed_sn):
     """Keep per-SN retests outside the required verdicts and their submission digest."""
     from .wifi_archive import merge
@@ -980,7 +1003,7 @@ def _factory_ledger(home, root, request):
     """Read, bind, append or note a submission in the schema 2 archive under the management lock."""
     robot_id = request["robot_id"]
     op = request.get("op", "read")
-    if op not in {"read", "bind", "append", "note_submission", "wireless", "review_sn", "correct_sn"}:
+    if op not in {"read", "bind", "append", "note_submission", "wireless", "interactive_head", "review_sn", "correct_sn"}:
         raise ValueError("不支持的机器人测试档案操作")
     directory = _results_directory(home)
     header = _ledger_header(directory, robot_id)
@@ -1020,6 +1043,11 @@ def _factory_ledger(home, root, request):
         _publish_private(directory, directory / "identity.json", _latest_bytes(header))
     sn = header["sn"] if header else installed_sn
     wifi_path = _ledger_path(directory, robot_id, sn).with_suffix(".wireless.json")
+    head_path = _ledger_path(directory, robot_id, sn).with_suffix(".head.json")
+    if op == "interactive_head":
+        if header and header.get("hw_fingerprint") and header["hw_fingerprint"] != hardware:
+            raise ValueError("交互头档案与当前主控硬件身份不一致")
+        return _head_archive(directory, head_path, request, header, installed_sn)
     if op == "wireless":
         return _wireless_archive(directory, wifi_path, request, header, installed_sn)
     events = _ledger_events(directory, robot_id, sn) if sn else {}
@@ -1097,7 +1125,7 @@ def _factory_ledger(home, root, request):
                            and header["os_instance_id"] != os_instance),
         "event_ids": sorted(events), "events": sorted(selected, key=lambda e: e["event_id"]),
         "cycles": sorted({e["cycle_id"] for e in events.values()}),
-        "legacy_entries": legacy, "has_wireless": wifi_path.exists(),
+        "legacy_entries": legacy, "has_wireless": wifi_path.exists(), "has_interactive_head": head_path.exists(),
     }
 
 

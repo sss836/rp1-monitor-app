@@ -790,31 +790,35 @@ class FactoryStore:
             raise ValueError("交互头仅适用于有样品 SN 的 28 轴整机")
         with self.lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
-            if connected_robot is not None:
-                # Read the binding and the saved model in the same transaction as the preset.
-                binding = self.db.execute("SELECT robot_id FROM robot_sample_binding WHERE sample_id=?", (sn,)).fetchone()
-                if not binding or binding[0] != connected_robot or self.canonical_sn(sn) != sn:
-                    raise ValueError("连接与样品 SN 未核对，未应用预选机型")
-                self._check_identity(sn, connected_robot, "ros2")
-                saved = self.db.execute("SELECT dof FROM sn_models WHERE sn=?", (sn,)).fetchone()
-                if (saved and saved[0] != dof) or (not interactive_head and self.has_interactive_head(sn)):
-                    raise ValueError("预选机型与 SN 已存机型不一致，保留原机型，请在整机测试中核对")
-            # A DOF-only refresh from the ledger does not know the local hardware option.
-            if dof != 28 or interactive_head is False:
-                if self.db.execute("SELECT 1 FROM interactive_head_records WHERE sn=? LIMIT 1", (sn,)).fetchone():
-                    raise ValueError("本 SN 已有交互头联调记录，请保留 28 轴＋交互头机型")
-                self.db.execute("DELETE FROM sn_interactive_heads WHERE sn=?", (sn,))
-            elif interactive_head:
-                self.db.execute("INSERT OR IGNORE INTO sn_interactive_heads VALUES(?)", (sn,))
-            if dof != 28 and self.db.execute("SELECT 1 FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone():
-                raise ValueError("本SN已有28轴灵巧手测试记录，不能更改机型")
-            checks = (self.calibration_check(sn), self.angle_calibration_check(sn), self.zero_reference_check(sn))
-            if any(check and check["report"]["dof"] != dof for check in checks):
-                raise ValueError("机型与本SN已保存的标定检查不一致")
-            zero = self._latest_software_zero(sn)
-            if zero and zero["angles_deg"] is not None and zero["dof"] != dof:
-                raise ValueError("机型与本SN已完成的软件归零记录不一致")
-            self.db.execute("INSERT INTO sn_models VALUES(?,?) ON CONFLICT(sn) DO UPDATE SET dof=excluded.dof", (sn, dof))
+            self._set_model_dof_locked(sn, dof, interactive_head, connected_robot)
+
+    def _set_model_dof_locked(self, sn, dof, interactive_head, connected_robot):
+        """Caller holds the write transaction, including any linked SYS-016 import."""
+        if connected_robot is not None:
+            # Read the binding and the saved model in the same transaction as the preset.
+            binding = self.db.execute("SELECT robot_id FROM robot_sample_binding WHERE sample_id=?", (sn,)).fetchone()
+            if not binding or binding[0] != connected_robot or self.canonical_sn(sn) != sn:
+                raise ValueError("连接与样品 SN 未核对，未应用预选机型")
+            self._check_identity(sn, connected_robot, "ros2")
+            saved = self.db.execute("SELECT dof FROM sn_models WHERE sn=?", (sn,)).fetchone()
+            if (saved and saved[0] != dof) or (not interactive_head and self.has_interactive_head(sn)):
+                raise ValueError("预选机型与 SN 已存机型不一致，保留原机型，请在整机测试中核对")
+        # A DOF-only refresh from the ledger does not know the local hardware option.
+        if dof != 28 or interactive_head is False:
+            if self.db.execute("SELECT 1 FROM interactive_head_records WHERE sn=? LIMIT 1", (sn,)).fetchone():
+                raise ValueError("本 SN 已有交互头联调记录，请保留 28 轴＋交互头机型")
+            self.db.execute("DELETE FROM sn_interactive_heads WHERE sn=?", (sn,))
+        elif interactive_head:
+            self.db.execute("INSERT OR IGNORE INTO sn_interactive_heads VALUES(?)", (sn,))
+        if dof != 28 and self.db.execute("SELECT 1 FROM dexhand_checks WHERE sn=? LIMIT 1", (sn,)).fetchone():
+            raise ValueError("本SN已有28轴灵巧手测试记录，不能更改机型")
+        checks = (self.calibration_check(sn), self.angle_calibration_check(sn), self.zero_reference_check(sn))
+        if any(check and check["report"]["dof"] != dof for check in checks):
+            raise ValueError("机型与本SN已保存的标定检查不一致")
+        zero = self._latest_software_zero(sn)
+        if zero and zero["angles_deg"] is not None and zero["dof"] != dof:
+            raise ValueError("机型与本SN已完成的软件归零记录不一致")
+        self.db.execute("INSERT INTO sn_models VALUES(?,?) ON CONFLICT(sn) DO UPDATE SET dof=excluded.dof", (sn, dof))
 
     def close(self):
         with self.lock:

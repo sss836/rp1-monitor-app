@@ -519,7 +519,11 @@ def synchronize(store, context, *, exchange=station_exchange, ledger_exchange=No
         _remember(store, sn, remote)
         if unchanged:
             version = generation(store, sn)
-        if "wireless_count" in ledger or not store.db.execute("SELECT 1 FROM wifi_tests WHERE sn=?", (sn,)).fetchone():
+        wifi_ok = "wireless_count" in ledger or not store.db.execute(
+            "SELECT 1 FROM wifi_tests WHERE sn=?", (sn,)).fetchone()
+        head_ok = "head_count" in ledger or not store.db.execute(
+            "SELECT 1 FROM interactive_head_records WHERE sn=?", (sn,)).fetchone()
+        if wifi_ok and head_ok:
             store.db.execute("UPDATE robot_sample_binding SET synced_generation=max(coalesce(synced_generation,0),?) "
                              "WHERE sample_id=? AND robot_id=?", (version, sn, robot_id))
     return dict(result, ledger=ledger), version
