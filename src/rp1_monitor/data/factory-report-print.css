@@ -24,8 +24,10 @@ th { font-weight: bold; } thead { display: table-header-group; }
 .self-check th:nth-child(4) { width: 29%; } .project-details th:first-child { width: 20%; }
 .project-details th:nth-child(2) { width: 42%; }
 .interactive-head th:first-child { width: 15%; }
-.head-versions th:nth-child(2) { width: 27%; }
-.head-versions th:nth-child(3) { width: 30%; }
+.interactive-head .head-versions th:first-child { width: 10%; }
+.head-versions th:nth-child(2),.head-versions th:nth-child(3) { width: 24%; }
+.head-versions th:nth-child(4) { width: 17%; }
+.head-versions th:nth-child(5) { width: 14%; }
 .head-links th:nth-child(1) { width: 18%; }
 .head-links th:nth-child(2) { width: 32%; }
 .head-links th:nth-child(6) { width: 17%; }

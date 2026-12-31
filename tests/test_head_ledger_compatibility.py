@@ -187,6 +187,101 @@ def test_formal_scope_requires_both_explicit_contracts(lab, station, monkeypatch
         assert review["mode"] == "full"
 
 
+@pytest.mark.parametrize("contract", [None, True, "1", 1.0, 2, 1])
+def test_extended_checks_not_sent_to_legacy_parser_and_frozen_in_new_receipt(lab, station, monkeypatch, contract):
+    from test_head_function_wifi import WIFI_BAD, append, complete
+
+    from rp1_monitor.desktop_ledger import head_backup_notice
+
+    api, _ = lab
+    original = api.call
+
+    def supported(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if "cycle" in reply:
+            reply.update(interactive_head_report_contract=1, interactive_head_checks_contract=contract,
+                         submission_preflight_contract=1)
+        return reply
+
+    monkeypatch.setattr(api, "call", supported)
+    api.interactive_head_backup_contract = 1
+    complete(station)
+    state = ledger.sync_backend(station, api, SN)
+    local = evidence.items(station, SN)
+    backup = evidence.sync(station, api, SN, state, "tester")
+    assert backup["complete"] and backup["tables_digest"] == evidence.digest(evidence.encode(local))
+    expected = type(contract) is int and contract == 1
+    assert ledger.supports_head_checks(state) == expected
+    assert ("interactive_head_checks_contract" in ledger.review_basis(state)) == expected
+    assert not api.submissions
+    if not expected:
+        assert backup["head_scope"] == "workstation" and "head_review" not in backup
+        assert set(facts(api)["tables"]) == V1
+        assert "未上传平台" in head_backup_notice(backup)
+        assert len(evidence.items(station, SN)["interactive_head_records"]) == 7
+        return
+    assert backup["head_scope"] == "platform" and facts(api)["tables"] == local
+    assert "SYS-014 头板 Wi-Fi 通过" in head_backup_notice(backup)
+    review = backup["head_review"]
+    assert review == dict(schema=2, cycle_id=CYCLE, count=7, mode="quick", status="通过",
+                          checks=dict.fromkeys(("versions", "network", "gamepad", "quick", "yaw", "pitch", "head_wifi"), "通过"))
+    item = dict(review, fingerprint=backup["fingerprint"], sha256="a" * 64)
+    assert ledger._check_head_summary(dict(head_summary=item), review, backup["fingerprint"]) == item
+    append(station, "head_wifi", WIFI_BAD)
+    updated = ledger.sync_backend(station, api, SN)
+    again = evidence.sync(station, api, SN, updated, "tester")
+    assert backup["fingerprint"] != again["fingerprint"]
+    assert ledger.review_basis(updated) != ledger.review_basis(state)
+    assert again["head_review"]["checks"]["head_wifi"] == "需复测"
+    assert again["head_review"]["status"] == "通过"  # SYS-016 excludes the separate SYS-014
+    assert updated["head_gate"]["status"] == "不通过"
+    with pytest.raises(ledger.LedgerSyncError):
+        forged = dict(item, count=8, fingerprint=again["fingerprint"])
+        ledger._check_head_summary(dict(head_summary=forged), again["head_review"], again["fingerprint"])
+
+
+def test_extended_preflight_rejects_stale_axes_and_wifi_before_submission(station):
+    from types import SimpleNamespace
+
+    from test_head_function_wifi import complete
+
+    complete(station)
+    review = head.report_review(head.current(station, SN), extended=True)
+    current = dict(sn=SN, cycle_id=CYCLE, submission_preflight_contract=1, model="28轴",
+                   overall_if_submitted="通过", selection_digest="d" * 64)
+    body = dict(basis_digest="e" * 64, event_count=42, backup_fingerprint="a" * 64)
+    links = {key: dict(measurement_id=char * 64, saved="2026-12-31T07:04:00Z", verdict="通过", origin="local")
+             for key, char in (("SYS-014", "b"), ("SYS-015", "c"))}
+    body.update(wireless_digest="d" * 64,
+                wireless_records=[dict(record=dict(link, code=code, image="current"), origin="local")
+                                  for code, link in links.items()])
+    item = dict(review, fingerprint=body["backup_fingerprint"], sha256="b" * 64)
+    plan = dict(body, wireless_links=links, state="READY", model="28轴", cycle_id=CYCLE, overall="通过",
+                selection_digest=current["selection_digest"], plan_digest="c" * 64, head_summary=item)
+
+    def request(method, path, payload):
+        assert method == "POST" and path.endswith("/cycles/1/submission-preflight") and payload == body
+        return plan
+
+    client = SimpleNamespace(call=request)
+    post = dict(body)
+    assert ledger._check_submission_plan(client, current, 1, post, review) == item
+    assert post["plan_digest"] == plan["plan_digest"]
+    for code in links:
+        for invalid in ({"reason": "未关联"}, dict(links[code], verdict="不通过"),
+                        dict(links[code], origin="archive", measurement_id="a" * 64)):
+            plan["wireless_links"] = {**links, code: invalid}
+            failed = dict(body)
+            with pytest.raises(ledger.LedgerSyncError, match=code):
+                ledger._check_submission_plan(client, current, 1, failed, review)
+            assert "plan_digest" not in failed
+    plan["wireless_links"] = links
+    for key in ("versions", "network", "gamepad", "quick", "yaw", "pitch", "head_wifi"):
+        plan["head_summary"] = dict(item, checks={**review["checks"], key: "未测试"})
+        with pytest.raises(ledger.LedgerSyncError):
+            ledger._check_submission_plan(client, current, 1, dict(body), review)
+
+
 def test_explicit_review_required_for_summary_and_receipt(station):
     review = head.report_review(head.current(station, SN))
     item = dict(review, fingerprint="a" * 64, sha256="b" * 64)

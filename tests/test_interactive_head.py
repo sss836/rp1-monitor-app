@@ -28,8 +28,18 @@ VERSIONS = {
     "nx": {"address": reader.NX_IP, "model": "NVIDIA Jetson Orin NX", "error": "",
            "versions": {"roboparty-nvi": "39.2.1-4", "nvidia-l4t-core": "39.2.1-20260806224157"}},
     "head": {"address": "10.11.12.13", "model": "Orange Pi Zero 3W", "error": "",
-             "versions": {"roboparty-headapp": "0.4.44", "roboparty-rp-head": "0.2.9-1"}},
+             "versions": {"roboparty-headapp": "0.4.47", "roboparty-rp-head": "0.2.9-1"}},
 }
+
+
+def passing_av():
+    return {"exit_code": 0, "issue": "", "incident": "", "lines": [
+        "[quick] ✅ 屏幕: 7 种图案播放完成（请目视确认）",
+        "[quick] ✅ 摄像头: 预览完成 640x480（请目视确认）",
+        "[quick] ✅ 扬声器: 测试语音播放完成（请听声确认）",
+        "[quick] ✅ 麦克风: 录音+回放完成 3.0s rms=579.4（请听声确认）",
+        "[quick] 完成: 4 项 / 4 通过 / 0 失败 / 0 跳过",
+    ]}
 
 
 def _passing_links():
@@ -103,10 +113,10 @@ def test_cycle_and_binding_guards(store):
 def test_saved_notes_are_readable_after_redaction(store):
     uid = head.save_versions(store, SN, ROBOT, CYCLE, VERSIONS)
     with pytest.raises(ValueError, match="500"):
-        head.save_results(store, SN, ROBOT, CYCLE, uid, {"quick": "pass"}, "X" * 492 + " token=x")
+        head.save_results(store, SN, ROBOT, CYCLE, uid, {"yaw": "pass"}, "X" * 492 + " token=x")
     assert len(head.current(store, SN)["history"]) == 1
-    head.save_results(store, SN, ROBOT, CYCLE, uid, {"quick": "pass"}, "token=x")
-    assert head.current(store, SN)["checks"]["quick"]["note"] == "token=***"
+    head.save_results(store, SN, ROBOT, CYCLE, uid, {"yaw": "pass"}, "token=x")
+    assert head.current(store, SN)["checks"]["yaw"]["note"] == "token=***"
 
 
 def test_latest_actual_test_wins_without_copying_a_prior_capture(store, tmp_path):
@@ -117,7 +127,7 @@ def test_latest_actual_test_wins_without_copying_a_prior_capture(store, tmp_path
             head.save_results(store, SN, ROBOT, CYCLE, uid, invalid)
     pass_id = head.save_gamepad(store, SN, ROBOT, CYCLE, VERSIONS, passing_pad())
     head.save_results(store, SN, ROBOT, CYCLE, pass_id, {"quick": "av_only"}, "=bad <b>key</b>")
-    assert head.summary(head.current(store, SN)) == "通过 2/3"
+    assert head.summary(head.current(store, SN)) == "通过 2/5"
     fail_id = head.save_gamepad(store, SN, ROBOT, CYCLE, VERSIONS, failing_pad())
     snap = head.current(store, SN)
     assert snap["checks"]["gamepad"]["result"] == "fail"
@@ -125,7 +135,7 @@ def test_latest_actual_test_wins_without_copying_a_prior_capture(store, tmp_path
     assert head.summary(snap) == "有不通过项"
     page = store.export_test_report(SN, tmp_path).read_text()
     for text in ("28轴＋交互头", "SYS-016", "有不通过项", "音视频通过，双轴待测", "1.8.28-2", "39.2.1-4",
-                 "0.4.44", "roboparty-bms</td><td>1.6.9-1", "&lt;b&gt;key&lt;/b&gt;"):
+                 "0.4.47", "roboparty-bms</td><td>1.6.9-1", "&lt;b&gt;key&lt;/b&gt;"):
         assert text in page
     assert "<b>key</b>" not in page
     assert all(net.direction(key) in page for key in net.ROUTES) and "实测通过 6/6" in page
@@ -355,7 +365,7 @@ def test_operator_round_trip_and_different_sn_never_share_drafts(tmp_path, monke
         with pytest.raises(ValueError, match="连接"):
             done(data)
         assert not head.current(panel.store, SN)["history"]
-        assert set(page.choices) == {"quick"}
+        assert set(page.choices) == {"yaw", "pitch"}
         assert all(x[-1].text() == "未测试" for x in page.network_cells.values())
         page.network_button.click()
         assert all(x[-1].text() == "测试中" for x in page.network_cells.values())
@@ -366,7 +376,7 @@ def test_operator_round_trip_and_different_sn_never_share_drafts(tmp_path, monke
             assert [x.text() for x in cells] == ["4/4", "0%", "—", "通过"]
         assert page.version_labels["main"][0].text() == "1.8.28-2"
         assert page.version_labels["nx"][0].text() == "39.2.1-4"
-        assert page.version_labels["head"][0].text() == "0.4.44"
+        assert page.version_labels["head"][0].text() == "0.4.47"
         for choice in page.choices.values():
             choice.setCurrentIndex(choice.findData("pass"))
         page.address.setText("10.11.12.99")
@@ -376,7 +386,18 @@ def test_operator_round_trip_and_different_sn_never_share_drafts(tmp_path, monke
         page.read_button.click()
         assert not jobs
         page.save_button.click()
-        assert "通过 2/3" in panel.head_button.text()
+        assert "通过 3/5" in panel.head_button.text()
+        from rp1_monitor import head_check_io
+        monkeypatch.setattr(head_check_io, "quick", lambda context, ip: (deepcopy(VERSIONS), passing_av()))
+        page.quick_button.click()
+        data, done = jobs.pop()
+        done(data)
+        assert not page.confirm_panel.isHidden() and page.last["quick"].text() == "待现场确认"
+        assert all("通过" in label.text() for label in page.av_labels.values())
+        assert "通过 3/5" in panel.head_button.text()
+        page.confirm_good.click()
+        assert page.confirm_panel.isHidden() and page.last["quick"].text() == "通过"
+        assert "通过 4/5" in panel.head_button.text()
         modes = []
 
         def simulated_listener(*args, quick):
@@ -403,7 +424,7 @@ def test_operator_round_trip_and_different_sn_never_share_drafts(tmp_path, monke
         assert modes == [True, False] and not dialog.quick and len(dialog.cells) == 27
         assert not dialog.running and dialog.cells["lt"][-1].text() == "已穿透"
         dialog.accept()
-        assert "通过 3/3" in panel.head_button.text()
+        assert "通过 5/5" in panel.head_button.text()
         assert all(c.currentIndex() == 0 for c in page.choices.values())
         monkeypatch.setattr(pad_io, "run", lambda *args, **kw: (deepcopy(VERSIONS), failing_pad(), ""))
         page.full_gamepad_action.trigger()
@@ -420,9 +441,9 @@ def test_operator_round_trip_and_different_sn_never_share_drafts(tmp_path, monke
         tables = []
         monkeypatch.setattr(QDialog, "exec", lambda dialog: tables.append(dialog.findChild(QTableWidget).rowCount()))
         page.history_button.click()
-        assert tables == [9 + 1 + (3 + 1 + 3) + 2 * (3 + 1 + 27)]
+        assert tables == [9 + 2 + (3 + 5 + 1) + (3 + 1 + 3) + 2 * (3 + 1 + 27)]
         page.note.setText("未保存")
-        page.choices["quick"].setCurrentIndex(1)
+        page.choices["pitch"].setCurrentIndex(1)
         panel.store.set_model_dof("WITHOUTH", 28)
         panel.activate_sn("WITHOUTH")
         assert panel.model.currentIndex() == panel.model.findData(28)
@@ -432,7 +453,7 @@ def test_operator_round_trip_and_different_sn_never_share_drafts(tmp_path, monke
         assert panel.workbench.current_code == "SYS-001"
         panel.activate_sn(SN)
         assert panel.model.currentIndex() == panel.head_model_index
-        assert page.choices["quick"].currentIndex() == 0 and not page.note.text()
+        assert page.choices["pitch"].currentIndex() == 0 and not page.note.text()
         assert page.last["gamepad"].text() == "不通过"
         panel.head_button.click()
         page.read_button.click()

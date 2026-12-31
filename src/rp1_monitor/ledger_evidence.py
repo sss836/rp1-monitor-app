@@ -184,7 +184,16 @@ def prepare(store, sn, cid, tmp):
     return manifest, blocks
 
 
-def _prepare(store, sn, cid, tmp, *, include_head):
+def _requires_head_checks(snapshot):
+    for row in snapshot.get("interactive_head_records", []):
+        payload = json.loads(row["payload"])
+        if ("head_wifi" in payload or "av" in payload
+                or {"av_observation", "yaw", "pitch"}.intersection(payload.get("changes", {}))):
+            return True
+    return False
+
+
+def _prepare(store, sn, cid, tmp, *, include_head, include_checks=True):
     identity = store.report_identity(sn) or {}
     for info in MotionSync(store).pending().values():
         if info["sn"] == sn:
@@ -227,9 +236,12 @@ def _prepare(store, sn, cid, tmp, *, include_head):
 
     def wire_tables(snapshot, *, direct=False):
         if any(name in snapshot for name in HEAD_TABLES):
+            # A v1-only server rejects new payload types. Never split a capture from its
+            # confirmation, or let a partial projection turn an old success into the latest.
+            supported = include_head and (include_checks or not _requires_head_checks(snapshot))
             if direct:
-                scope["head_scope"] = "platform" if include_head else "workstation"
-            if not include_head:
+                scope["head_scope"] = "platform" if supported else "workstation"
+            if not supported:
                 return {name: rows for name, rows in snapshot.items() if name not in HEAD_TABLES}
         return snapshot
 
@@ -377,9 +389,11 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
     guard_cycle(store, sn, cid)
     with tempfile.TemporaryDirectory(dir=store.directory) as d:
         manifest, blocks, local, scope = _prepare(
-            store, sn, cid, Path(d), include_head=ledger.supports_head_backup(state)
+            store, sn, cid, Path(d), include_head=ledger.supports_head_backup(state),
+            include_checks=ledger.supports_head_checks(state),
         )
-        if local.get("sn_interactive_heads") and ledger.supports_head_report(state):
+        if (scope.get("head_scope") == "platform" and local.get("sn_interactive_heads")
+                and ledger.supports_head_report(state)):
             from . import interactive_head
 
             # Only the direct SN can select the model, never a corrected SN in sn_history.
@@ -389,7 +403,7 @@ def sync(store, client, sn, state, owner, observer_issues=(), *, checked=None):
             if (manifest["model"] != "28轴" or snapshot["cycle_id"] != cid
                     or local["sn_interactive_heads"] != [{"sn": sn}]):
                 raise ValueError("SYS-016 机型或轮次已变化，请重新同步。")
-            scope["head_review"] = interactive_head.report_review(snapshot)
+            scope["head_review"] = interactive_head.report_review(snapshot, extended=ledger.supports_head_checks(state))
         manifest["missing"].extend(review)
         manifest["missing"].extend(observer_issues)
         # Both a rejected transaction and unresolved edit warnings mean an incomplete

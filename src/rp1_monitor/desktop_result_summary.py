@@ -420,6 +420,8 @@ class ResultSummaryPanel(QWidget):
                  f"台账通过 {passed}/{len(applicable)}", f"未上传 {ledger['unsent']} 条"]
         if ledger.get("recovered"):
             parts.append(f"本机已刷新，核验 {ledger['recovered']} 份历史文件，补回 {ledger.get('recovered_originals', 0)} 份日志或附件")
+        if review := ledger.get("head_gate"):
+            parts.append("带交互头整机 " + review["status"])
         if move := ledger.get("transfer"):
             parts.append(f"本次拉取台账 {move['pulled']} 条，上传 {move['uploaded']} 条，本机新增运动片段 {move['segments']} 段")
         if ledger.get("reimage_notice") and ledger["reimage_notice"] not in ledger.get("problems", ()):
@@ -460,6 +462,8 @@ class ResultSummaryPanel(QWidget):
             self.notice.setText("点「定位冲突」核对各工位的实测记录，确认后再同步。")
         elif different:
             self.notice.setText("本机修改与台账有差异，请先核对两列结论。")
+        elif ledger.get("head_gate", {}).get("issues"):
+            self.notice.setText("带交互头机型还需处理 " + "、".join(ledger["head_gate"]["issues"]))
         elif (not ledger["unsent"] and ledger.get("upload_allowed") and not ledger.get("problems")
               and ledger["cycle_state"] != "CLOSED" and backup.get("complete") is not False):
             self.notice.setText("本轮记录已同步。点击「提交整机报告」核对人员并送审。")
@@ -520,10 +524,19 @@ class ResultSummaryPanel(QWidget):
             self.head_summary.hide()
             return
         capture = snapshot["capture"]
-        text = ["SYS-016 交互头联调（本机记录）"]
+        rows = [r for r in self._rows if r.get("sample_id") == self.sn]
+        batch = next((r.get("board_batch") for r in rows if r["row_key"] == "SYS-001/RP002"), None)
+        wireless = interactive_head.main_wireless(self.store, snapshot, batch)
+        review = interactive_head.acceptance(snapshot, wireless)
+        overall = interactive_head.combine(interactive_head.body_status(rows), review["status"])
+        text = [f"整机结论 {overall}", "SYS-014 主控 Wi-Fi " + wireless.get("SYS-014", "未测试"),
+                "交互头 Wi-Fi " + interactive_head.head_wifi_status(snapshot),
+                "SYS-015 主控 AP " + wireless.get("SYS-015", "未测试"),
+                "SYS-016 交互头联调（本机记录）", "版本核对 " + review["items"]["三板版本"]]
         if capture:
-            text.extend(f"{name} {capture['boards'][key]['versions'].get(head_versions.PACKAGES[key][0], '未读到')}"
-                        for key, name in head_versions.NAMES.items())
+            for board, package, target, actual, state in interactive_head.comparison(snapshot):
+                name = "BMS 软件包" if package == "roboparty-bms" else head_versions.NAMES[board]
+                text.append(f"{name} {actual or '未读到'}" + ("" if state == "通过" else f"（要求 {target}）"))
         else:
             text.append("未读取版本")
         for key in interactive_head.CHECKS:
@@ -543,10 +556,10 @@ class ResultSummaryPanel(QWidget):
                     for r in self._rows if r.get("sample_id") == self.sn}
         try:
             self.show_head_summary(None)
+            self._rows = self.store.report_rows(self.sn) if self.sn else []
             if self.sn and self.store.has_interactive_head(self.sn):
                 from . import interactive_head
                 self.show_head_summary(interactive_head.current(self.store, self.sn))
-            self._rows = self.store.report_rows(self.sn) if self.sn else []
         except Exception as exc:
             # Never show another SN's rows after a failed switch/read.
             self._rows = []

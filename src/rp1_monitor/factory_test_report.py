@@ -359,7 +359,15 @@ def _chapters(rows, board, verdicts):
 def _head_section(snapshot):
     from . import head_gamepad, head_network, head_versions, interactive_head
     from .factory_test_catalog import HEAD_CASE_CODE
+    from .head_checks import AV_NAMES, assess_av
 
+    yield "<h2>SYS-014 主控与交互头 Wi-Fi · SYS-015 主控 AP</h2>"
+    head_wifi = snapshot["checks"].get("head_wifi", {})
+    yield _table(("设备 / 项目", "本轮结果", "说明"),
+                 [("SYS-014 主控", snapshot["wireless"].get("SYS-014", "未测试"), "按本轮主控镜像核对"),
+                  ("SYS-014 交互头", interactive_head.head_wifi_status(snapshot),
+                   " ".join(filter(None, [head_wifi.get("at"), head_wifi.get("note")]))),
+                  ("SYS-015 主控 AP", snapshot["wireless"].get("SYS-015", "未测试"), "按本轮主控镜像核对")], "")
     yield f"<h2>{HEAD_CASE_CODE} 交互头联调</h2>"
     capture = snapshot["capture"]
     if not capture:
@@ -373,7 +381,11 @@ def _head_section(snapshot):
             info = capture["boards"][board]
             source = " · ".join(filter(None, (info["address"], info["model"])))
             for package in head_versions.PACKAGES[board]:
-                yield name, source, package, info["error"] or info["versions"].get(package, "未读到")
+                target = interactive_head.REQUIRED[board].get(package)
+                actual = info["versions"].get(package)
+                result = ("仅记录" if not target else "未读到" if not actual else
+                          "通过" if actual == target else "不通过")
+                yield name, source, package, info["error"] or actual or "未读到", target or "—", result
 
     def test_rows():
         for key in interactive_head.CHECKS:
@@ -382,7 +394,7 @@ def _head_section(snapshot):
             detail = "\n".join(filter(None, (row.get("at"), row.get("capture_id", "")[:8], row.get("note"))))
             yield name, rule, interactive_head.RESULTS.get(row.get("result"), "未测试"), detail
 
-    yield _table(("板卡", "读取来源", "软件包", "已安装版本"), package_rows(), "", "head-versions")
+    yield _table(("板卡", "读取来源", "软件包", "已安装版本", "要求版本", "核对"), package_rows(), "", "head-versions")
     links = snapshot["checks"].get("network", {}).get("pings")
     if links:
         def link_rows():
@@ -395,6 +407,13 @@ def _head_section(snapshot):
         yield _table(("方向", "源 IP → 目标 IP", "收/发", "丢包率", "平均延时 (ms)", "结果"),
                      link_rows(), "", "head-links")
     yield _table(("项目", "判据", "本组最新结果", "测试时间、版本记录及备注"), test_rows(), "", "head-results")
+    av = snapshot["checks"].get("quick", {})
+    if av.get("av"):
+        _, items, note = assess_av(av["av"])
+        yield "<h3>音视频程序明细</h3><p>" + _text(note) + "</p>"
+        yield _table(("项目", "程序结果", "程序输出"),
+                     [(name, interactive_head.RESULTS[state], msg) for name in AV_NAMES
+                      for state, msg in [items.get(name, ("incomplete", "缺少结果"))]], "")
     item = snapshot["checks"].get("gamepad", {})
     if data := item.get("gamepad"):
         title, _ = interactive_head.check_label("gamepad", item)
@@ -429,6 +448,9 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         has_head = store.has_interactive_head(sn)
         head = interactive_head.current(store, sn) if has_head and selected_cases is None else None
         rows = store.report_rows(sn)
+        if head:
+            batch = next((r.get("board_batch") for r in rows if r["row_key"] == "SYS-001/RP002"), None)
+            head["wireless"] = interactive_head.main_wireless(store, head, batch)
         for row in rows:
             if row.get("completion_note"):
                 row["notes"] = "\n".join(filter(None, (row["notes"], row["completion_note"])))
@@ -440,7 +462,7 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         history = _result_history(store.db, sn)
         from .inspection import collect, wireless_records
         preview = selected_cases is None and report_uploader is None and motion_files is None
-        inspection = (collect(store.db, sn, rows, legacy=not preview)
+        inspection = (collect(store.db, sn, rows, legacy=not preview and not has_head)
                       if selected_cases is None or "SYS-001" in selected_cases else None)
         wireless = inspection["measurements"] if inspection else []
         # Historical measurements without a verified RP002 are explicitly local preview only.
@@ -496,7 +518,13 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         parts.append("<p>本次上传项目　" + _text("、".join(sorted(selected_cases))) + "</p>")
     scope = "所选项目结论" if selected_cases is not None else ("机身测试结论" if head else "测试结论")
     if head:
+        review = interactive_head.acceptance(head, head["wireless"])
+        overall = interactive_head.combine(interactive_head.body_status(rows), review["status"],
+                                           "未完成" if simulated else "通过")
+        parts.append(f"<p class='conclusion'><strong>整机最终结论　{overall}</strong></p>")
         parts.append(f"<p><strong>交互头联调　{_text(interactive_head.summary(head))}</strong></p>")
+        if review["issues"]:
+            parts.append("<p>需处理　" + _text("、".join(review["issues"])) + "</p>")
     parts.append(f'<p class="conclusion"><strong>{scope}　{status}</strong>　'
                  + "　".join(f"{_text(k)} {v} 项" for k, v in totals.items()) + "</p><h2>逐项测试结果</h2>")
     overview = []
@@ -523,14 +551,14 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
         from .wifi_results import outcome
 
         def provenance(row):
-            if not preview:
+            if not preview and not has_head:
                 return "本机原件 · 本次 RP002"
             source = "本机原件" if row["origin"] == "local" else "机器人摘要"
             if not inspection:
                 return source + " · 历史，镜像待核验"
             return source + (" · 本次 RP002" if row["report_id"] == inspection["report_id"] else " · 同镜像历史")
 
-        if preview and inspection:
+        if preview and inspection and not head:
             latest = {}
             for record in wireless:
                 latest.setdefault(record["code"], record)
@@ -539,7 +567,8 @@ def export_test_report(store, sn, output_dir, *, file_format="html", generated=N
                                 ((code, name, latest[code]["saved"] if code in latest else "—",
                                   outcome(latest[code]) if code in latest else "未关联")
                                  for code, name in WIFI_CASES.items()), ""))
-        parts.append("<h2>2.0.5 无线专项 · 实测记录</h2>"
+        title = "2.0.5 主控无线 · 历次实测记录" if head else "2.0.5 无线专项 · 实测记录"
+        parts.append(f"<h2>{title}</h2>"
                      "<p>网关回包率或热点四段各自回包率 ≥95% 且网络已恢复即通过。时延和吞吐量仅供参考。</p>")
         parts.append(_table(("项目 / 测量编号", "原始时间 / 来源", "收发结论", "实测结果"),
                      ((f"{r['code']} / {r['measurement_id'][:12]}", r["saved"] + "\n" + provenance(r), outcome(r), describe(r))

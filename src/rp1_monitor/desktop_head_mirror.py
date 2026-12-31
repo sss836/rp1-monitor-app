@@ -129,6 +129,6 @@ class MirrorControls(QWidget):
         self.close_button.setVisible(session.process is not None)
         self.close_button.setText("取消连接" if session.opening else "关闭投屏")
         self.open_button.setText("重新投屏" if session.process is not None and not session.opening else "投屏并打开工具箱")
-        hint = ("使用上方头板 IP。三板互通只测有线，自动保存版本和结果。" if self.address is not None
+        hint = ("使用所填头板 IP。三板互通只测有线，自动保存版本和结果。" if self.address is not None
                 else f"有线头板 {head_versions.HEAD_IP} · 无需先连接主控")
         self.status.setText(session.message or hint)

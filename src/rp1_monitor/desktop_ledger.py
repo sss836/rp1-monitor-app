@@ -48,6 +48,11 @@ def head_backup_notice(backup):
         if (review := backup.get("head_review")) and backup.get("complete"):
             checks = review["checks"]
             kind = {"quick": "（快检）", "full": "（完整检测）"}.get(review["mode"], "")
+            if review.get("schema") == 2:
+                return (f"交互头原件已上传平台。SYS-014 头板 Wi-Fi {checks['head_wifi']}。"
+                        f"SYS-016 {review['status']} · 版本 {checks['versions']} · 三板互通 {checks['network']} · "
+                        f"手柄穿透{kind} {checks['gamepad']} · 头部快检 {checks['quick']} · "
+                        f"Yaw {checks['yaw']} · Pitch {checks['pitch']}。")
             return (f"SYS-016 交互头原件已上传平台，正式 PDF 单列专项结论「{review['status']}」。"
                     f"三板互通 {checks['network']} · 头部快检 {checks['quick']} · 手柄映射{kind} {checks['gamepad']}。")
         return "SYS-016 交互头原件已上传平台，联调结果请查看本机报告。"
@@ -128,7 +133,7 @@ def delivery_text(receipt, basis=None, wireless=None, backup=None):
         else:
             text += "  ·  未关联质检归档"
     head = receipt.get("head_summary")
-    if isinstance(head, dict) and head.get("schema") == 1:
+    if isinstance(head, dict) and head.get("schema") in (1, 2):
         text += f"  ·  SYS-016 交互头 {head.get('status', '待核对')}"
     if backup and backup.get("head_review") and backup.get("complete"):
         if not isinstance(head, dict) or receipt.get("backup_fingerprint") != backup.get("fingerprint"):
@@ -359,6 +364,9 @@ class LedgerReminderDialog(QDialog):
             layout.addWidget(_label(head_notice + scope, "cardTitle"))
         if message := wireless_review_text(ledger.get("wireless_review")):
             layout.addWidget(_label(message))
+        if head := ledger.get("head_gate"):
+            layout.addWidget(_label("28轴＋交互头 · 整机 " + head["status"] + "\n"
+                                    + " · ".join(f"{k} {v}" for k, v in head["items"].items())))
         self.tester = QLineEdit()
         self.uploader = QLineEdit()
         for field, title in ((self.tester, "实际测试人"), (self.uploader, "报告提交人")):
@@ -618,7 +626,7 @@ class LedgerPanel(QWidget):
         if state.get("problems") or state.get("summary_issue") or state.get("upload_allowed") is False:
             self.show_issue(state.get("summary_issue") or "，".join(state["problems"]) or "请先升级后重新同步。")
             return
-        if issue := submission_issue(state, state.get("backup")):
+        if issue := submission_issue(state, state.get("backup"), final=False):
             self.show_issue(issue + "\n" + "\n".join((state.get("backup") or {}).get("missing", [])[:4]))
             return
         heads = {c["row_key"]: sorted(h["event_id"] for h in c["heads"] if not h["needs_summary"])
@@ -875,6 +883,8 @@ class LedgerPanel(QWidget):
             parts.append(f"{ledger['missing_summaries']} 条已有结论，实测摘要未取回")
         if robot:
             parts.append(ROBOT_STATES.get(robot.get("state"), robot.get("state", "")))
+        if review := ledger.get("head_gate"):
+            parts.append("带交互头整机 " + review["status"])
         problems = list(ledger.get("problems") or ())
         if ledger.get("recovered"):
             restored = "历史待核对" if ledger.get("recovery_notes") else "历史恢复完成"

@@ -20,13 +20,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import head_gamepad, head_gamepad_io, head_network, head_sync, head_versions
+from . import head_check_io, head_gamepad, head_gamepad_io, head_network, head_sync, head_versions
 from . import interactive_head as records
 from .desktop_factory import _table
 from .desktop_factory_workbench import _label
 from .desktop_head_gamepad import GamepadDialog
 from .desktop_head_mirror import MirrorControls
 from .factory_test_catalog import HEAD_CASE_CODE
+from .head_checks import AV_NAMES, assess_av
 from .logging_setup import new_incident
 
 LINK_KEYS = ("robot_id", "relay_url", "generation", "station_url", "station_token_file", "tunnel")
@@ -52,24 +53,61 @@ class HeadChecksPage(QWidget):
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(10)
-        bar = QHBoxLayout()
         self.last = {"network": _label("", "workbenchSection")}
-        self.network_progress = _label()
-        bar.addWidget(_label("三板互通", "workbenchSection"))
-        bar.addWidget(self.last["network"])
-        bar.addWidget(self.network_progress, 1)
-        bar.addWidget(_label("头板 IP"))
         self.address = QLineEdit(head_versions.HEAD_IP)
         self.address.setAccessibleName("交互头有线或无线 IPv4 地址")
         self.address.setMaximumWidth(180)
         self.address.setMaxLength(64)
-        bar.addWidget(self.address)
+        self.mirror_controls = MirrorControls(self.host.head_mirror, self.address)
+        self.address.textEdited.connect(self.host.head_mirror.stop)
+        connection = QHBoxLayout()
+        connection.addWidget(_label("头板 IP"))
+        connection.addWidget(self.address)
+        connection.addWidget(self.mirror_controls, 1)
+        body.addLayout(connection)
+        bar = QHBoxLayout()
+        bar.addWidget(_label("头部音视频", "workbenchSection"))
+        self.last["quick"] = _label()
+        bar.addWidget(self.last["quick"])
+        self.av_status = _label("", "workbenchHelp")
+        bar.addWidget(self.av_status, 1)
+        self.quick_button = _button("一键运行头部功能快检", lambda: self.run_check("av"), primary=True)
+        self.quick_button.setToolTip("仅测试屏幕、摄像头、扬声器及麦克风。退出头板工具箱后再点，测试期间部分头板服务会暂停。")
+        bar.addWidget(self.quick_button)
+        body.addLayout(bar)
+        self.av_help = _label("先退出头板工具箱。看实体屏幕 7 种图案和相机预览，听语音，看到「请讲话」时说话并听回放。全程不动电机。", "workbenchHelp")
+        body.addWidget(self.av_help)
+        results = QGridLayout()
+        self.av_labels = {}
+        for col, name in enumerate(AV_NAMES):
+            self.av_labels[name] = _label()
+            results.addWidget(self.av_labels[name], 0, col)
+            results.setColumnStretch(col, 1)
+        body.addLayout(results)
+        self.confirm_panel = QWidget()
+        confirm = QHBoxLayout(self.confirm_panel)
+        confirm.setContentsMargins(0, 0, 0, 0)
+        confirm.addWidget(_label("画面和声音正常吗？", "workbenchSection"))
+        self.av_note = QLineEdit()
+        self.av_note.setMaxLength(500)
+        self.av_note.setPlaceholderText("可选填异常项或备注")
+        confirm.addWidget(self.av_note, 1)
+        self.confirm_good = _button("全部正常", lambda: self.confirm_av("pass"), primary=True)
+        self.confirm_bad = _button("存在异常", lambda: self.confirm_av("fail"))
+        confirm.addWidget(self.confirm_good)
+        confirm.addWidget(self.confirm_bad)
+        self.confirm_panel.hide()
+        body.addWidget(self.confirm_panel)
+        self.feedback = _label("", "workbenchHelp")
+        body.addWidget(self.feedback)
+        bar = QHBoxLayout()
+        self.network_progress = _label()
+        bar.addWidget(_label("三板互通", "workbenchSection"))
+        bar.addWidget(self.last["network"])
+        bar.addWidget(self.network_progress, 1)
         self.network_button = _button("一键测试三板互通", lambda: self.run_check("network"), primary=True)
         bar.addWidget(self.network_button)
         body.addLayout(bar)
-        self.mirror_controls = MirrorControls(self.host.head_mirror, self.address)
-        self.address.textEdited.connect(self.host.head_mirror.stop)
-        body.addWidget(self.mirror_controls)
         links = QGridLayout()
         links.setHorizontalSpacing(12)
         links.setVerticalSpacing(4)
@@ -87,8 +125,6 @@ class HeadChecksPage(QWidget):
         body.addLayout(links)
         self.network_note = _label("", "workbenchHelp")
         body.addWidget(self.network_note)
-        self.feedback = _label("", "workbenchHelp")
-        body.addWidget(self.feedback)
         self._show_network()
         body.addSpacing(4)
         pad_bar = QHBoxLayout()
@@ -132,23 +168,30 @@ class HeadChecksPage(QWidget):
         versions.setColumnStretch(3, 1)
         body.addLayout(versions)
         body.addSpacing(4)
-        tests = QHBoxLayout()
-        tests.addWidget(_label("头部快检", "workbenchSection"))
-        self.last["quick"] = _label()
-        tests.addWidget(self.last["quick"])
-        tests.addWidget(_label(records.CHECKS["quick"][1], "workbenchHelp"), 1)
-        choice = QComboBox()
-        choice.setAccessibleName("头部快检本次结果")
-        choice.addItem("不修改", None)
-        for code in ("pass", "fail", "av_only"):
-            choice.addItem("通过（含双轴）" if code == "pass" else records.RESULTS[code], code)
-        self.choices = {"quick": choice}
-        tests.addWidget(choice)
-        body.addLayout(tests)
+        self.version_note = _label("", "workbenchHelp")
+        body.addWidget(self.version_note)
+        axes = QHBoxLayout()
+        axes.addWidget(_label("双轴单独登记", "workbenchSection"))
+        self.choices = {}
+        for key in ("yaw", "pitch"):
+            name = records.CHECKS[key][0]
+            axes.addWidget(_label(name))
+            self.last[key] = _label()
+            axes.addWidget(self.last[key])
+            choice = QComboBox()
+            choice.setAccessibleName(name + "现场测试结果")
+            choice.addItem("不修改", None)
+            for code in ("pass", "fail"):
+                choice.addItem(records.RESULTS[code], code)
+            axes.addWidget(choice)
+            self.choices[key] = choice
+        axes.addStretch()
+        body.addLayout(axes)
+        body.addWidget(_label("仅登记现场已完成的双轴测试。逐轴核对运动平顺、回中、失能，未测的轴保留「不修改」。", "workbenchHelp"))
         bottom = QHBoxLayout()
         self.note = QLineEdit()
         self.note.setAccessibleName("现场测试备注")
-        self.note.setPlaceholderText("头部快检备注（可选）")
+        self.note.setPlaceholderText("双轴测试备注（可选）")
         self.note.setMaxLength(500)
         bottom.addWidget(self.note, 1)
         self.history_button = _button("本轮历史", self.history)
@@ -156,7 +199,7 @@ class HeadChecksPage(QWidget):
         self.archive_label.setToolTip("当前 SN 的全部交互头联调记录，核对主控回执后显示已确认。")
         bottom.addWidget(self.archive_label)
         bottom.addWidget(self.history_button)
-        self.save_button = _button("保存快检结果", self.save, primary=True)
+        self.save_button = _button("保存双轴结果", self.save, primary=True)
         bottom.addWidget(self.save_button)
         body.addLayout(bottom)
         body.addStretch(1)
@@ -169,6 +212,13 @@ class HeadChecksPage(QWidget):
         self.pad_progress.clear()
         self.pad_details.setEnabled(False)
         self.capture_label.clear()
+        self.version_note.clear()
+        self.av_note.clear()
+        self.confirm_panel.hide()
+        self.av_status.clear()
+        for label in self.av_labels.values():
+            label.clear()
+            label.setToolTip("")
         for major, extra in self.version_labels.values():
             major.clear()
             extra.clear()
@@ -232,9 +282,15 @@ class HeadChecksPage(QWidget):
                 self.address.setText(capture["boards"]["head"]["address"])
         self.snapshot = snap
         self.archive_label.setText(archive)
-        self.host.result_summary.show_head_summary(snap)
+        try:
+            self.host.result_summary.show_head_summary(snap)
+        except (ValueError, TypeError, sqlite3.Error) as error:
+            self.host.result_summary.show_head_summary(None)
+            self._failure(error)
         self._show_status(records.summary(snap))
         writable = not snap["closed"]
+        self.quick_button.setEnabled(writable)
+        self._show_av(snap["checks"].get("quick"), writable)
         self.read_button.setEnabled(writable)
         self.network_button.setEnabled(writable)
         self._show_network(snap["checks"].get("network"))
@@ -263,6 +319,12 @@ class HeadChecksPage(QWidget):
             major.setText(versions.get(primary, "未读到" if row else "未读取"))
             extra.setText(row["error"] if row and row["error"] else "　".join(
                 name + " " + versions.get(name, "—") for name in others))
+        requirements = []
+        for _, package, expected, actual, state in records.comparison(snap):
+            requirements.append(f"{package} {expected} " + ("✓" if state == "通过" else f"（实测 {actual or '未读到'}）"))
+        self.version_note.setText("标准版本　" + "　".join(requirements))
+        self.version_note.setStyleSheet("color:#b33b46" if capture and any(
+            state != "通过" for *_, state in records.comparison(snap)) else "")
         self.capture_label.setText(
             (f"{capture['robot_id']} · {snap['cycle_id']} · 已保存 {_time(capture['observed_at'])}"
              if capture else "请先核对样品 SN 和三块板，再读取版本。") + (" · 本轮已关闭" if not writable else ""))
@@ -276,9 +338,45 @@ class HeadChecksPage(QWidget):
             label.setStyleSheet(f"color:{color};font-weight:600;")
             label.setToolTip(f"{_time(current['at'])} · {current['capture_id'][:8]}\n{current['note']}" if current else "")
 
+    def _show_av(self, row=None, writable=False, *, running=False):
+        row = row or {}
+        if not self.snapshot or row.get("capture_id") != getattr(self, "av_id", None):
+            self.av_note.clear()
+        self.av_id = row.get("capture_id")
+        self.last["quick"].setText("进行中" if running else records.RESULTS.get(row.get("result"), "未测试"))
+        self.av_status.setText("请观察头板并按提示讲话…" if running else row.get("note", ""))
+        self.av_status.setToolTip(row.get("at", "") + "\n" + row.get("note", ""))
+        items = assess_av(row["av"])[1] if "av" in row else {}
+        for name, label in self.av_labels.items():
+            state, message = items.get(name, ("", ""))
+            label.setText(name + " · " + records.RESULTS.get(state, "检测中" if running else "未取得"))
+            label.setToolTip(message)
+        self.confirm_panel.setVisible(writable and row.get("result") == "pending" and "av" in row)
+
+    def confirm_av(self, decision):
+        if self.host.busy or self.host.closing or not self.snapshot:
+            return
+        try:
+            capture = self.snapshot["capture"]
+            robot = capture["robot_id"]
+            self._guard(robot)
+            if head_versions.head_ip(self.address.text()) != capture["boards"]["head"]["address"]:
+                raise ValueError("头板 IP 已切换，请核对本次快检")
+            context = self.host.motor_maintenance_context() or {}
+            if context.get("connected") and context.get("robot_id") != robot:
+                raise ValueError("当前实机与快检时不一致，未保存现场确认")
+            records.save_results(self.host.store, self.host.sn, robot, self.snapshot["cycle_id"],
+                                 self.av_id, {"av_observation": decision}, self.av_note.text())
+        except (ValueError, sqlite3.Error) as error:
+            self._failure(error)
+            return
+        self.av_note.clear()
+        self.refresh()
+        self.feedback.setText("已保存音视频现场确认 · " + records.RESULTS[decision])
+
     def _show_status(self, text):
         item = self.workbench.case_items[HEAD_CASE_CODE]
-        item.setText(1, "版本缺失" if "版本未读全" in text and "不通过" not in text else text.split(" · ")[-1])
+        item.setText(1, text.split(" · ")[0] if text.startswith("版本") else text)
         item.setToolTip(1, text)
         self.workbench.status_labels[HEAD_CASE_CODE].setText(text)
         self.host.head_button.setText("交互头联调 · " + item.text(1))
@@ -306,7 +404,7 @@ class HeadChecksPage(QWidget):
         host = self.host
         if host.busy or host.result_summary.busy or host.closing:
             return
-        if any(c.currentData() for c in self.choices.values()) or self.note.text().strip():
+        if any(c.currentData() for c in self.choices.values()) or self.note.text().strip() or self.av_note.text().strip():
             self.feedback.setText("本次测试还没有保存，请先保存或清空已填内容。")
             return
         context = dict(host.motor_maintenance_context() or {})
@@ -332,6 +430,8 @@ class HeadChecksPage(QWidget):
         def run():
             if kind == "gamepad":
                 return head_gamepad_io.run(context, ip, cancel, stop, progress, quick=quick)
+            if kind == "av":
+                return head_check_io.quick(context, ip)
             if kind == "network":
                 return head_network.run(context, ip)
             return head_versions.read(context, ip), None
@@ -339,6 +439,8 @@ class HeadChecksPage(QWidget):
         def failure(error):
             if self.snapshot and self.snapshot["sn"] == sn:
                 self._show_network(self.snapshot["checks"].get("network"))
+                if kind == "av":
+                    self._show_av(self.snapshot["checks"].get("quick"), not self.snapshot["closed"])
             self._failure(error)
             self.feedback.setText("本次未保存，仍显示已有记录。" + self.feedback.text())
             if dialog:
@@ -356,7 +458,7 @@ class HeadChecksPage(QWidget):
                 if head_gamepad.is_quick(gamepad) != quick:
                     raise ValueError("手柄回执与本次测试模式不符，请重新测试")
             else:
-                boards, pings = result
+                boards, data = result
             now = host.motor_maintenance_context() or {}
             if (host.sn != sn or not now.get("connected") or
                     any(context.get(k) != now.get(k) for k in LINK_KEYS)):
@@ -367,21 +469,30 @@ class HeadChecksPage(QWidget):
                     raise ValueError("读取期间头板 IP 发生变化，请重新测试")
                 if dialog:
                     records.save_gamepad(host.store, sn, robot, cid, boards, gamepad)
+                elif kind == "av":
+                    records.save_measurement(host.store, sn, robot, cid, boards, "av", data)
                 else:
-                    records.save_versions(host.store, sn, robot, cid, boards, pings=pings)
+                    records.save_versions(host.store, sn, robot, cid, boards, pings=data)
             except sqlite3.Error as error:
                 failure(error)
                 return
             self.refresh()
+            self.workbench.show_environment()
             if dialog:
                 self.feedback.setText(("手柄穿透快检" if quick else "完整映射") + "已保存到电脑。" + warning)
                 dialog.complete(gamepad, self.feedback.text())
+            elif kind == "av":
+                self.feedback.setText("已保存四项程序结果，请确认所见画面和听到的声音。" if assess_av(data)[0] == "pass" else
+                                      "快检未通过或未完成，已保存本次实测。请查看音视频明细。")
             else:
                 self.feedback.setText("三板版本及六个方向的结果已保存。" if kind == "network" else "已保存本次版本读取结果。")
 
+        if kind == "av":
+            self._show_av(running=True)
         if kind == "network":
             self._show_network(running=True)
         self.feedback.setText({"network": "正在读取版本并测试六个方向…",
+                               "av": "正在运行四项头板音视频快检，请观察实机，看到提示时讲话…",
                                "gamepad": "正在进行手柄穿透快检…" if quick else "正在进行完整映射测试…",
                                "versions": "正在读取三板已安装的软件包…"}[kind])
         host._job(run, saved, on_error=failure)

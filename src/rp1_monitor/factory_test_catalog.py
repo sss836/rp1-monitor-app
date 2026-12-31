@@ -83,5 +83,5 @@ def test_catalog(dof=24, *, wifi=False, interactive_head=False):
                          item=1, applicable=True) for code, name in WIFI_CASES.items())
     if dof == 28 and interactive_head:
         rows.append(dict(code=HEAD_CASE_CODE, category="FUNC", name="交互头联调",
-                         source_id="三板版本与人工测试记录", item=4, applicable=True))
+                         source_id="三板版本、互通、手柄穿透、音视频及双轴", item=4, applicable=True))
     return rows

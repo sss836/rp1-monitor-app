@@ -46,6 +46,8 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(rt, "_port_open", lambda: False)
     monkeypatch.setattr(rt, "_owns_listener", lambda pid: pid == LIVE["pid"])
     monkeypatch.setattr(cm, "environment", lambda *args: None)
+    monkeypatch.setattr(rt, "_check_launch", lambda: None)
+    monkeypatch.setattr(rt.os, "sched_getaffinity", lambda pid: {1, 2, 3, 7} if pid == LIVE["pid"] else {1, 2, 3})
     return tmp_path
 
 
@@ -145,6 +147,80 @@ def test_trusted_bundle_and_dependencies_cannot_be_replaced(tmp_path):
     with pytest.raises(ValueError, match="发行摘要"):
         verify(path)
     assert len(bundled()["site"]) >= 600
+
+
+def test_running_collector_is_checked_on_its_own_pid_not_ssh(machine, monkeypatch):
+    root, _, _ = managed(machine)
+    running(monkeypatch)
+    monkeypatch.setattr(rt, "_check_launch", lambda: pytest.fail("unexpected launch probe"))
+    assert rt.os.sched_getaffinity(0) == {1, 2, 3}
+    status = report(machine)
+    assert status["plan"] == "healthy"
+    assert "采集进程允许 CPU 1,2,3,7" in update.projection(status)["reason"]
+    assert rt._status(root)["cpu_affinity"] == [1, 2, 3, 7]
+    monkeypatch.setattr(rt.os, "sched_getaffinity", lambda pid: {1, 2, 3})
+    status = report(machine)
+    assert status["plan"] == "defer" and status["healthy"]
+    assert "实测 1,2,3，要求 1,2,3,7" in status["reason"]
+    assert rt._status(root)["cpu_affinity"] == [1, 2, 3]
+    monkeypatch.setattr(rt.os, "sched_getaffinity", Mock(side_effect=ProcessLookupError()))
+    assert rt._status(root)["cpu_affinity"] is None
+    assert "未取得" in report(machine)["reason"]
+
+
+def test_launch_check_before_maintenance_does_not_stop_live_collector(machine, monkeypatch):
+    managed(machine)
+    running(monkeypatch)["/api/v1/doctor"] = {}
+    monkeypatch.setattr(rt, "_check_launch", Mock(side_effect=ValueError("缺少启动工具 taskset")))
+    monkeypatch.setattr(rt, "_stop", lambda *a, **kw: pytest.fail("unexpected stop"))
+    status = report(machine)
+    assert status["plan"] == "defer" and "缺少启动工具 taskset" in status["reason"]
+
+
+def test_new_ssh_mask_probe_shows_real_collector_status_and_release(machine, monkeypatch):
+    from PySide6.QtWidgets import QApplication
+
+    from rp1_monitor.desktop_collector import CollectorDialog
+
+    app = QApplication.instance() or QApplication([])
+    root, _, _ = managed(machine)
+    running(monkeypatch)
+    dialog = CollectorDialog({"target": "test@synthetic", "known_hosts": machine / "known_hosts"})
+    try:
+        result = rt._status(root)
+        dialog.completed(result)
+        status = dialog.status.text()
+        assert update.TARGET in status and "版本和摘要一致" in status and "允许 CPU 1,2,3,7" in status
+        dialog.completed(dict(result, cpu_affinity=[2, 3], bundle_sha256="0" * 64))
+        status = dialog.status.text()
+        assert "请核对版本及摘要" in status and "允许 CPU 2,3" in status and "1,2,3,7" not in status
+        dialog.completed(dict(result, cpu_affinity=None))
+        assert "CPU 未读到" in dialog.status.text()
+    finally:
+        dialog.close()
+        app.processEvents()
+
+
+def test_launch_probe_checks_tools_then_child_affinity(monkeypatch):
+    monkeypatch.setattr(rt.shutil, "which", lambda c: None if c == "flock" else "/usr/bin/" + c)
+    run = Mock()
+    monkeypatch.setattr(rt.subprocess, "run", run)
+    with pytest.raises(ValueError, match="缺少采集端启动工具 flock"):
+        rt._check_launch()
+    run.assert_not_called()
+    monkeypatch.setattr(rt.shutil, "which", lambda c: "/usr/bin/" + c)
+    run.return_value = SimpleNamespace(returncode=0, stdout=b"1,2,3,7\n")
+    rt._check_launch()
+    assert run.call_args.args[0][:4] == ["/usr/bin/taskset", "--cpu-list", "1,2,3,7", sys.executable]
+    run.return_value = SimpleNamespace(returncode=0, stdout=b"1,2,3\n")
+    with pytest.raises(ValueError, match="实测 1,2,3"):
+        rt._check_launch()
+    run.return_value = SimpleNamespace(returncode=1, stdout=b"")
+    with pytest.raises(ValueError, match="实测 未取得"):
+        rt._check_launch()
+    run.side_effect = PermissionError()
+    with pytest.raises(ValueError, match="无法完成采集端 CPU 启动预检"):
+        rt._check_launch()
 
 
 def test_health_integrity_and_rollback_floor(machine, monkeypatch):
@@ -431,6 +507,10 @@ def test_retries_are_bounded_and_ignore_switched_relay(monkeypatch):
     url = "http://127.0.0.1:2001"
     row = dict(maintenance=dict(plan="start", version=update.TARGET), relay_url=url)
     window.station_connections = {ROBOT: row}
+    window.station_robots = SimpleNamespace(currentData=lambda: ROBOT)
+    window.connection_generation = 1
+    window.pending_collector_preview = (url, 1)
+    window.attach_station_connection = Mock()
     driver = desktop.MaintenanceDriver(window)
     driver.current = (ROBOT, url, None)
     monkeypatch.setattr(desktop.time, "monotonic", lambda: 10)
@@ -438,6 +518,10 @@ def test_retries_are_bounded_and_ignore_switched_relay(monkeypatch):
         driver.done(dict(plan="retry", reason="offline"))
         assert driver.due[url] == delay + 10
         driver.done(dict(plan="start", version=update.TARGET))
+    driver.done(dict(plan="defer", healthy=True, reason="实测 1,2,3，要求 1,2,3,7"))
+    window.attach_station_connection.assert_called_once_with(row)
+    assert "采集通信正常" in window.maintenance_status.text()
+    assert "实测 1,2,3" in window.maintenance_status.text()
     driver.done(dict(plan="healthy"))
     assert not driver.failures and driver.due[url] == 70
     row["relay_url"] = "http://127.0.0.1:3002"

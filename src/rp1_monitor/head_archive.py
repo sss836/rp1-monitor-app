@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv4Network
 from uuid import UUID
 
+from .head_checks import assess_av, wifi_verdict
 from .head_gamepad import is_quick
 from .head_gamepad import validate as validate_gamepad
 from .head_gamepad import verdict as gamepad_verdict
@@ -101,7 +102,8 @@ def validate_pings(rows, boards=None):
 
 
 def validate_changes(changes, note):
-    if (not isinstance(changes, dict) or not changes or set(changes) - {"network", "gamepad", "quick"}
+    if (not isinstance(changes, dict) or not changes or set(changes) - {"network", "gamepad", "quick", "yaw", "pitch", "av_observation"}
+            or ("av_observation" in changes and len(changes) != 1)
             or any(v not in ("pass", "fail") and (k, v) != ("quick", "av_only") for k, v in changes.items())):
         raise ValueError("请至少登记一个实际测试结果")
     if not isinstance(note, str) or len(note) > 500 or "\0" in note:
@@ -111,8 +113,17 @@ def validate_changes(changes, note):
 def validate_payload(raw):
     if not isinstance(raw, dict) or not isinstance(raw.get("station"), str) or not raw["station"] or len(raw["station"]) > 128:
         raise ValueError("交互头记录缺少工位来源")
-    if set(raw) in ({"boards", "station"}, {"boards", "station", "pings"}, {"boards", "station", "gamepad"}):
+    if set(raw) in ({"boards", "station"}, {"boards", "station", "pings"}, {"boards", "station", "gamepad"},
+                    {"boards", "station", "head_wifi"}, {"boards", "station", "av"}):
         validate_boards(raw["boards"])
+        if "av" in raw or "head_wifi" in raw:
+            board = raw["boards"]["head"]
+            if "av" in raw:
+                if assess_av(raw["av"])[0] == "pass" and board["error"]:
+                    raise ValueError("未识别头板，不能采用音视频通过记录")
+            else:
+                if board["address"] != HEAD_IP or (wifi_verdict(raw["head_wifi"]) == "pass" and board["error"]):
+                    raise ValueError("头板无线测试需要通过有线地址识别头板")
         if "pings" in raw:
             validate_pings(raw["pings"], raw["boards"])
         if "gamepad" in raw:
@@ -124,6 +135,12 @@ def validate_payload(raw):
     else:
         raise ValueError("交互头记录类型无效")
     return raw
+
+
+def check_observation(changes, capture):
+    if "av_observation" in changes:
+        if not capture.get("av") or assess_av(capture["av"])[0] != "pass":
+            raise ValueError("请先完成四项音视频自动快检，不能人工放行程序异常")
 
 
 def _digest(data):
@@ -183,4 +200,5 @@ def merge(sn, robot, *groups):
             if (not capture or "boards" not in capture["payload"] or row["cycle_id"] != capture["cycle_id"]
                     or _timestamp(row["observed_at"]) < _timestamp(capture["observed_at"])):
                 raise ValueError("头部快检缺少同轮次的原始三板版本")
+            check_observation(row["payload"]["changes"], capture["payload"])
     return records

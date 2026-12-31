@@ -20,7 +20,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .collector_release import DIGEST
 from .logging_setup import new_incident, registry, scrub
+from .observer_update import TARGET
 from .ssh_transport import HostKeyChanged, HostKeyRequired
 
 _WORKERS = set()
@@ -325,6 +327,13 @@ class CollectorDialog(QDialog):
             sample = " · 样品 SN " + (result.get("sample_sn") or "未登记") if "sample_sn" in result else ""
             self.status.setText(f"{installed} · {running} · 版本 {version}{sample} · "
                                 + str(result.get("message", "操作回执已收到，请按状态继续。")))
+            if result["installed"]:
+                matched = result.get("version") == TARGET and result.get("bundle_sha256") == DIGEST
+                note = "与上位机内置采集包版本和摘要一致" if matched else f"上位机内置采集包 {TARGET}，请核对版本及摘要"
+                if result.get("running"):
+                    actual = result.get("cpu_affinity")
+                    note += " · 采集进程允许 CPU " + (",".join(map(str, actual)) if actual else "未读到")
+                self.status.setText(self.status.text() + "\n" + note)
         else:
             self.status.setText(str(result.get("message", "操作回执已收到，请刷新状态核对。")))
         installed_id = result.get("robot_id")

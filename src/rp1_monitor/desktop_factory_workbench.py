@@ -434,7 +434,7 @@ class FactoryWorkbench(QWidget):
             self.motion_slots[code] = slot_layout
         else:
             heading = "自动判定结果" if code == "SYS-013" else "测试返回后的确认"
-            body.addWidget(_label("无线测量记录 · 独立于必测项" if code in WIFI_CASES else heading, "workbenchSection"))
+            body.addWidget(_label("无线测量记录" if code in WIFI_CASES else heading, "workbenchSection"))
             evidence = _label("尚未记录结果。", "workbenchEvidence")
             body.addWidget(evidence)
             self.evidence_labels[code] = evidence
@@ -763,6 +763,19 @@ class FactoryWorkbench(QWidget):
                 status = "镜像已变" if changed else "有历史"
                 message = "镜像已变更，当前镜像未测。" if changed else "当前镜像尚未核验。"
                 details = message + "以下为历史记录。\n" + history_text(records[0], wifi)
+            if code == "SYS-014" and HEAD_CASE_CODE in self.case_items:
+                from . import interactive_head
+                snap = self.head_page.snapshot
+                head = snap["checks"].get("head_wifi", {}) if snap and snap["sn"] == self.host.sn else {}
+                head_state = interactive_head.RESULTS.get(head.get("result"), "未测")
+                details = (f"主控 Wi-Fi　{status}\n{details}\n\n交互头 Wi-Fi　{head_state}\n"
+                           + head.get("note", "通过有线 ADB 测试 RoboParty_5G，需确认无线 IPv4。"))
+                status = interactive_head.combine(status.split(" · ")[0], head_state)
+                if not recent and not head and not issue:
+                    status = "未测" if available else "不可用"
+                self.wifi_buttons[code].setText("测试主控与交互头 Wi-Fi")
+            elif code == "SYS-014":
+                self.wifi_buttons[code].setText("Wi-Fi 连接测试")
             item = self.case_items[code]
             item.setDisabled(not available and not records)
             item.setText(1, status)

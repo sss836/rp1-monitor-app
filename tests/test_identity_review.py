@@ -246,13 +246,22 @@ def test_ssh_context_standalone(tmp_path):
     assert json.loads(result.stdout)["header"] is None
 
 
-@pytest.mark.parametrize("choice", ["approve", "cancel", "changed"])
+@pytest.mark.parametrize("choice", ["approve", "cancel", "changed", "peer"])
 def test_window_review_worker_lifecycle(case, tmp_path, monkeypatch, choice):
     from test_desktop_platform import MockPlatform, session, wait_for
 
     from rp1_monitor.desktop_identity import show_conflict
     from rp1_monitor.desktop_platform import PlatformMonitorWindow
 
+    # Simulate both a single station and a second desktop without depending on
+    # any real workbench running on the computer executing this test.
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    monkeypatch.setattr("rp1_monitor.workbench_activity.PROCFS", proc)
+    if choice == "peer":
+        peer = proc / "1999999999"
+        peer.mkdir()
+        (peer / "cmdline").write_bytes(b"python3\0-m\0rp1_monitor.pc_cli\0desktop\0")
     app = QApplication.instance() or QApplication([])
     service = MockPlatform()
     service.current_session = dict(session(), system="MFG", generation=2)
@@ -286,6 +295,10 @@ def test_window_review_worker_lifecycle(case, tmp_path, monkeypatch, choice):
     monkeypatch.setattr(SerialReviewDialog, "exec", confirm)
     try:
         show_conflict(w, dict(conflict=case.report, host_pin="pinned"), lambda: True)
+        if choice == "peer":
+            assert "其他整机工作台" in w.connection_label.text()
+            assert not confirmed and not any(action == ACTION for action, _ in service.calls)
+            return
         wait_for(app, lambda: confirmed and w.platform_worker is None and
                  ("已更正为" in w.connection_label.text() if choice == "approve" else True))
         calls = [p for action, p in service.calls if action == ACTION]

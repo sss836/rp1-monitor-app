@@ -316,10 +316,45 @@ def _sample_identity(home, root, robot_id):
     return _stored_sample_sn(_json(path)) if path else None
 
 
+# The reviewed start-observer.sh selects these cores in its own taskset child.
+# Neither SSH's inherited mask nor the machine's CPU count tells us its result.
+COLLECTOR_CPUS = (1, 2, 3, 7)
+
+
+def _collector_affinity(process):
+    if process:
+        try:
+            return sorted(os.sched_getaffinity(process["pid"]))
+        except OSError:
+            return None
+    return None
+
+
+def _check_launch():
+    """Probe only a disposable child. Never repin the SSH session or a running collector."""
+    tools = {name: shutil.which(name) for name in ("taskset", "flock", "nice", "bash", "env")}
+    missing = [name for name, path in tools.items() if not path]
+    if missing:
+        raise ValueError("主控缺少采集端启动工具 " + "、".join(missing) + "，请核对系统工具和 PATH")
+    wanted = ",".join(map(str, COLLECTOR_CPUS))
+    try:
+        check = subprocess.run(
+            [tools["taskset"], "--cpu-list", wanted, sys.executable, "-I", "-B", "-c",
+             "import os; print(','.join(map(str, sorted(os.sched_getaffinity(0)))))"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("主控无法完成采集端 CPU 启动预检，请核对 taskset 与 Python") from exc
+    actual = check.stdout.strip().decode("ascii", "replace")
+    if check.returncode or actual != wanted:
+        current = actual if not check.returncode and re.fullmatch(r"[0-9,]{1,50}", actual) else "未取得"
+        raise ValueError(f"主控启动子进程无法使用约定 CPU {wanted}，实测 {current}，请核对在线核和分核限制")
+
+
 def _status(root):
     if not root.exists():
         return {"installed": False, "running": False, "root": str(root), "delete_paths": []}
-    _owned(root)
     marker = _owned(root)
     if not (root / "installation.json").exists():
         return {"installed": False, "incomplete": True, "running": False,
@@ -333,7 +368,7 @@ def _status(root):
             "root": str(root), "release_path": str(release),
             "log_path": str(root / "observer.log"),
             "delete_paths": [str(root)], "pid": process["pid"] if process else None,
-            "cpu_affinity": [1, 2, 3, 7], "port": 8891}
+            "cpu_affinity": _collector_affinity(process), "cpu_required": list(COLLECTOR_CPUS), "port": 8891}
 
 
 def _bundle(home, request):
@@ -518,9 +553,7 @@ def _start(root, *, automatic=False):
         return _status(root)
     if _port_open():
         raise ValueError("8891 已有其他进程监听，请先核对旧采集端；未停止或覆盖原进程")
-    cpus = set(range(os.cpu_count() or 1))
-    if not {1, 2, 3, 7} <= cpus:
-        raise ValueError("机器人缺少约定的 CPU 1,2,3,7，未启动采集")
+    _check_launch()
     env = {key: value for key, value in os.environ.items()
            if key not in {"PYTHONPATH", "PYTHONHOME"}}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -540,7 +573,7 @@ def _start(root, *, automatic=False):
                 token = _process(root)
                 if token and _owns_listener(token["pid"]):
                     actual = os.sched_getaffinity(token["pid"])
-                    if actual != {1, 2, 3, 7}:
+                    if actual != set(COLLECTOR_CPUS):
                         raise RuntimeError("采集进程 CPU 亲和不符合约定，已回收新进程")
                     return _status(root)
             except (OSError, ValueError):

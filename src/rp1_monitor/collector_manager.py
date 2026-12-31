@@ -180,7 +180,7 @@ class CollectorManager:
             helpers = RUNTIME_HELPERS.get(request["action"], ())
             if request["action"] == "factory-ledger":
                 if request.get("op") == "interactive_head":
-                    helpers = ("head_gamepad", "head_archive")
+                    helpers = ("head_gamepad", "head_checks", "head_archive")
                 if "identity_proof" in request:
                     helpers += ("collector_maintenance",)
             channel.exec_command(_runtime_command(helpers=helpers))

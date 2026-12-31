@@ -131,7 +131,13 @@ def test_latest_links_win_on_restore_and_legacy_manual_network_is_identifiable(t
         uid = head.save_gamepad(store, SN, ROBOT, CYCLE, VERSIONS, passing_pad())
         head.save_results(store, SN, ROBOT, CYCLE, uid, {"quick": "pass"})
         first = ledger_evidence.items(store, SN)
-        assert head.summary(head.current(store, SN)) == "通过 3/3"
+        assert head.summary(head.current(store, SN)) == "通过 2/5"
+        assert head.current(store, SN)["checks"]["quick"]["result"] == "incomplete"
+        from test_interactive_head import passing_av
+        av_id = head.save_measurement(store, SN, ROBOT, CYCLE, VERSIONS, "av", passing_av())
+        head.save_results(store, SN, ROBOT, CYCLE, av_id, {"yaw": "pass", "pitch": "pass"})
+        head.save_results(store, SN, ROBOT, CYCLE, av_id, {"av_observation": "pass"})
+        assert head.summary(head.current(store, SN)) == "通过 5/5"
         latest = passing()
         latest["nx_main"] = net.parse("nx_main", NONE)
         newer = head.save_versions(store, SN, ROBOT, CYCLE, VERSIONS, pings=latest)

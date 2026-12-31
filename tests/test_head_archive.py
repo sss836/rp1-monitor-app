@@ -9,7 +9,8 @@ from uuid import uuid4
 
 import pytest
 from gamepad_fixtures import failing_pad, passing_pad, quick_pad
-from test_interactive_head import VERSIONS, _passing_links
+from test_head_function_wifi import BOARDS, WIFI_BAD, WIFI_OK
+from test_interactive_head import VERSIONS, _passing_links, passing_av
 from test_ledger_sync import CONTEXT, SN, Robot, install, sync_desk
 from test_ledger_sync import desks as desks
 from test_robot_factory_latest import RobotChannel
@@ -65,6 +66,34 @@ def test_records_survive_reconnect_reimage_and_out_of_order_retests(tmp_path, mo
         assert sync_desk(third, robot)["ledger"]["head_imported"] == 5
         assert interactive_head.current(third, SN) == snapshot
         assert "已确认 5 条" in head_sync.archive_status(third, SN)
+
+
+def test_av_confirmation_axes_and_wifi_roundtrip_independently(tmp_path, monkeypatch, desks):
+    first, second = desks
+    robot = Robot(tmp_path / "robot", monkeypatch)
+    first.set_model_dof(SN, 28, interactive_head=True)
+    interactive_head.save_measurement(first, SN, ROBOT, CYCLE, BOARDS, "head_wifi", WIFI_OK)
+    uid = interactive_head.save_measurement(first, SN, ROBOT, CYCLE, BOARDS, "av", passing_av())
+    interactive_head.save_results(first, SN, ROBOT, CYCLE, uid, {"av_observation": "pass"})
+    interactive_head.save_results(first, SN, ROBOT, CYCLE, uid, {"yaw": "pass", "pitch": "fail"})
+    assert sync_desk(first, robot)["ledger"]["head_count"] == 4
+    assert sync_desk(second, robot)["ledger"]["head_imported"] == 4
+    snapshot = interactive_head.current(second, SN)
+    assert snapshot == interactive_head.current(first, SN)
+    assert snapshot["checks"]["quick"]["result"] == "pass"
+    assert snapshot["checks"]["pitch"]["result"] == "fail"
+    # A newer failure and a new, not yet confirmed run must survive a stale desk upload.
+    interactive_head.save_measurement(second, SN, ROBOT, CYCLE, BOARDS, "head_wifi", WIFI_BAD)
+    latest = interactive_head.save_measurement(second, SN, ROBOT, CYCLE, BOARDS, "av", passing_av())
+    sync_desk(second, robot)
+    assert sync_desk(first, robot)["ledger"]["head_imported"] == 2
+    assert sync_desk(first, robot)["ledger"]["head_imported"] == 0
+    assert sync_desk(second, robot)["ledger"]["head_count"] == 6
+    for desk in desks:
+        current = interactive_head.current(desk, SN)["checks"]
+        assert current["head_wifi"]["result"] == "fail"
+        assert current["quick"]["result"] == "pending" and current["quick"]["capture_id"] == latest
+        assert current["yaw"]["result"] == "pass" and current["pitch"]["result"] == "fail"
 
 
 @pytest.mark.parametrize("fault", ["old", "wrong_sn", "wrong_robot", "wrong_archive", "missing", "lost", "altered"])

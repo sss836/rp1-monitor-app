@@ -160,10 +160,6 @@ def environment(release, robot, expected):
         or not Path(setup).is_file()
     ):
         raise ValueError("缺少受支持的 ROS 环境，未修改系统依赖")
-    if not {1, 2, 3, 7} <= os.sched_getaffinity(0) or any(
-        not shutil.which(c) for c in ("taskset", "flock", "nice", "bash")
-    ):
-        raise ValueError("缺少约定 CPU 或采集端启动工具")
 
 
 def disk_idle(root, robot):
@@ -343,7 +339,17 @@ def inspect(home, root, request):
             elif not report["healthy"]:
                 plan, reason = "restart", "采集接口不兼容或通信异常"
             else:
-                return dict(report, plan="healthy", reason="采集端及通信正常")
+                actual = rt._collector_affinity(token)
+                if rt._process(root) != token:
+                    raise ValueError("读取 CPU 期间采集进程已变化，等待重新核对")
+                current = ",".join(map(str, actual)) if actual else "未取得"
+                if actual != list(rt.COLLECTOR_CPUS):
+                    required = ",".join(map(str, rt.COLLECTOR_CPUS))
+                    raise ValueError(f"采集进程允许 CPU 实测 {current}，要求 {required}，保留现有进程")
+                return dict(report, plan="healthy",
+                            reason=f"已匹配内置采集包 · 采集进程允许 CPU {current} · 通信正常")
+        # A maintenance action must prove it can launch BEFORE stopping an existing process.
+        rt._check_launch()
         if any(item["running"] for item in rt._legacy(home)):
             raise ValueError("检测到运行中的旧安装")
         if not token:
@@ -352,7 +358,8 @@ def inspect(home, root, request):
             raise ValueError("机器人磁盘空间不足，保留采集所需空间")
         report.update(plan=plan, reason=reason)
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
-        report.update(plan="defer", reason=f"暂缓维护，{type(exc).__name__} {exc}"[:300])
+        reason = str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__} {exc}"
+        report.update(plan="defer", reason=f"暂缓维护，{reason}"[:300])
     return report
 
 

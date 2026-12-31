@@ -115,7 +115,13 @@ class MaintenanceDriver(QObject):
             if row.get("maintenance") and (not w.test_robot or robot == w.test_robot):
                 report = row["maintenance"]
                 reason = row.get("maintenance_note") or report.get("reason", "")
-                lines.append(f"{robot} · {report.get('version') or '未安装'} · {reason}")
+                version = report.get("version") or ("未安装" if report["plan"] == "install" else "版本待核对")
+                target = report.get("target")
+                if target and target != version:
+                    version += " · 内置 " + target
+                if report.get("healthy") and report["plan"] != "healthy":
+                    version += " · 采集通信正常"
+                lines.append(f"{robot} · 采集端 {version} · {reason}")
         w.maintenance_status.setText("\n".join(lines))
 
     def tick(self):

@@ -974,6 +974,31 @@ def _wireless_review(store, state, robot, contract):
     if not state.get("comparison_ids"):
         from . import reimage
         reimage.describe(store, state, records)
+    if store.has_interactive_head(state["sn"]):
+        from . import interactive_head
+
+        snap = interactive_head.current(store, state["sn"])
+        main = dict(latest)
+        if scope == "pending":
+            main.update({code: "有记录，待本轮 RP002 核验" for code, count in counts.items() if count})
+        review = interactive_head.acceptance(snap, main)
+        issues = review["issues"]
+        if (snap["cycle_id"] != state["cycle_id"] or state.get("model") != "28轴"
+                or (robot and snap["capture"] and snap["capture"]["robot_id"] != robot)):
+            issues.append("本机机型、轮次或机器人与平台不符")
+        if not enabled:
+            issues.append("平台无线关联未启用")
+        if state.get("reimage_blocker"):
+            issues.append(state["reimage_blocker"])
+        # An operator's "not applicable" must not waive an applicable 28-axis item.
+        body_rows = {r["row_key"]: r for r in state["rows"] if r["applicable"]}
+        body = interactive_head.combine(*(body_rows.get(key, {}).get("original") for key in interactive_head.BODY_CODES))
+        if state.get("overall_if_submitted") != "通过" or body != "通过":
+            issues.append("机身必测项未全部通过")
+        review["status"] = interactive_head.combine(body, review["status"], "未完成" if issues else "通过")
+        review["digest"] = ledger_evidence.digest(ledger_evidence.encode(
+            [snap["cycle_id"], [r["id"] for r in snap["history"]], review["items"]]))
+        state["head_gate"] = review
     return records
 
 
@@ -988,14 +1013,24 @@ def supports_head_report(state):
     return supports_head_backup(state) and type(contract) is int and contract == 1
 
 
+def supports_head_checks(state):
+    """An old head backup parser does not accept Wi-Fi, program output or separate axes."""
+    contract = state.get("interactive_head_checks_contract")
+    return supports_head_backup(state) and type(contract) is int and contract == 1
+
+
 def review_basis(state):
     basis = {k: state[k] for k in ("sn", "cycle_id", "event_count", "basis_digest", "model",
                                     "catalog_digest", "identity_digest", "review_contract")}
     basis["selection_digest"] = state.get("selection_digest")
+    if "head_gate" in state:
+        basis["head_gate"] = state["head_gate"].copy()
     if supports_head_backup(state):
         basis["interactive_head_backup_contract"] = 1
     if supports_head_report(state):
         basis["interactive_head_report_contract"] = 1
+    if "head_gate" in state and supports_head_checks(state):
+        basis["interactive_head_checks_contract"] = 1
     if state.get("image_upgrade"):
         basis["image_upgrade"] = state["image_upgrade"]
     if (state.get("hand_policy") or {}).get("digest"):
@@ -1125,6 +1160,8 @@ def sync_backend(store, client, sn, *, station_id=None, owner=None, upload=True,
     result["measurement_contract"] = remote.get("measurement_contract")
     if supports_head_backup(remote):
         result["interactive_head_backup_contract"] = 1
+    if supports_head_checks(remote):
+        result["interactive_head_checks_contract"] = 1
     if supports_head_report(remote) and store.has_interactive_head(sn):
         result["interactive_head_report_contract"] = 1
     result["submission_preflight_contract"] = remote.get("submission_preflight_contract")
@@ -1201,7 +1238,17 @@ def local_review_issue(store, state):
         return f"{'、'.join(keys)} 本机改判与本轮台账不同，请核对最新记录后再提交。"
 
 
-def submission_issue(state, backup):
+def submission_issue(state, backup, *, final=True):
+    if final and (review := state.get("head_gate")):
+        if review["status"] != "通过":
+            return "带交互头整机尚未满足通过条件。可同步台账和原件，请核对 " + "、".join(review["issues"])
+        preflight = state.get("submission_preflight_contract")
+        if (not supports_head_checks(state) or not supports_head_report(state)
+                or type(preflight) is not int or preflight != 1):
+            return "平台尚未支持新版交互头报告。可继续同步机身台账，交互头原件请核对本机和 RK3588 存档。"
+        if backup and backup.get("complete") and (
+                backup.get("head_scope") != "platform" or (backup.get("head_review") or {}).get("schema") != 2):
+            return "当前备份缺少交互头新版实测原件，请重新同步台账。"
     if not all(type(state.get(k)) is int and state[k] == 1 for k in (
             "unified_submission_contract", "review_contract", "backup_contract")):
         return "量产平台尚未支持统一提交，请联系管理员升级。可继续同步台账，未生成报告。"
@@ -1211,9 +1258,11 @@ def submission_issue(state, backup):
     return ""
 
 
-def _check_wireless_receipt(receipt, submission, *, matched=False):
+def _check_wireless_receipt(receipt, submission, *, matched=False, required=False):
     from .inspection import wireless_order
 
+    if required and (not submission.get("wireless_records") or not submission.get("wireless_digest")):
+        raise LedgerSyncError("ledger_basis_stale", "交互头机型缺少本轮主控无线实测，请同步后重新核对。")
     links = receipt.get("wireless_links")
     if (receipt.get("wireless_digest") != submission["wireless_digest"]
             or not isinstance(links, dict) or set(links) != {"SYS-014", "SYS-015"}):
@@ -1223,6 +1272,9 @@ def _check_wireless_receipt(receipt, submission, *, matched=False):
     for code, link in links.items():
         if not isinstance(link, dict):
             raise _invalid()
+        if required and (link.get("verdict") != "通过" or not isinstance(link.get("measurement_id"), str)
+                         or link["measurement_id"] not in sent):
+            raise LedgerSyncError("ledger_reply_invalid", code + " 未关联到本次核对的主控无线通过记录，请取回最新原件重新同步。")
         if set(link) == {"reason"} and isinstance(link["reason"], str) and 0 < len(link["reason"].strip()) <= 120:
             continue
         key = link.get("measurement_id")
@@ -1286,8 +1338,13 @@ def _check_submission_plan(client, current, n, body, head_review=None):
             or any(check.get(key) != body[key] for key in ("basis_digest", "backup_fingerprint", "event_count"))
             or not isinstance(check.get("plan_digest"), str) or not core.HEX64.fullmatch(check["plan_digest"])):
         raise _invalid()
+    verified = _check_head_summary(check, head_review, body["backup_fingerprint"])
+    if head_review and head_review["schema"] == 2:
+        # For the head model neither main-board wireless test is optional. Verify
+        # both associations before a report/notification can be created.
+        _check_wireless_receipt(check, body, matched=True, required=True)
     body["plan_digest"] = check["plan_digest"]
-    return _check_head_summary(check, head_review, body["backup_fingerprint"])
+    return verified
 
 
 def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, tester=None, uploader=None,
@@ -1389,7 +1446,8 @@ def final_submit(store, client, sn, *, acknowledged, note="", station_id=None, t
         if checked is None or any(k not in line or line[k] != checked[k] for k in ("original", "display", "head")):
             raise _invalid()
     if wireless:
-        _check_wireless_receipt(receipt, wireless, matched=current["wireless_review"]["scope"] == "matched")
+        _check_wireless_receipt(receipt, wireless, matched=current["wireless_review"]["scope"] == "matched",
+                                required=bool(current.get("head_gate")))
     _newer_receipt(receipt, last_receipt(store, sn))
     remember_cycle(store, sn, current["cycle_id"], "SUBMITTED", receipt=receipt)
     if owner:
